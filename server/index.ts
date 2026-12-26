@@ -21,8 +21,20 @@ import {
   type LocalSecurityOptions,
 } from './security.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+function getModuleFilename(): string {
+  try {
+    const metaUrl = import.meta.url;
+    if (typeof metaUrl === 'string' && metaUrl.startsWith('file:')) {
+      return fileURLToPath(metaUrl);
+    }
+  } catch {
+    // Bundled CJS portable runtime does not expose import.meta.url
+  }
+  return '';
+}
+
+const __filename = getModuleFilename();
+const __dirname = __filename ? path.dirname(__filename) : process.cwd();
 
 const VALID_XKFW_POOLS = new Set<Exclude<CoursePoolType, 'MANUAL'>>([
   'TJKC',
@@ -39,7 +51,10 @@ function asBoundedString(v: unknown, maxLen: number): string {
   return trimmed.slice(0, maxLen);
 }
 
-export interface CreateAppOptions extends LocalSecurityOptions {}
+export interface CreateAppOptions extends LocalSecurityOptions {
+  /** 显式指定前端静态资源 dist 目录（用于便携版单文件打包运行时） */
+  distDir?: string;
+}
 
 export function createApp(options: CreateAppOptions = {}) {
   const app = express();
@@ -482,7 +497,11 @@ export function createApp(options: CreateAppOptions = {}) {
   });
 
   // 生产构建模式下直接托管前端 dist/ 静态资源（带哈希 /assets 启用长效 immutable 缓存）
-  const distDir = path.resolve(__dirname, '../../dist');
+  const distDir = options.distDir
+    ? path.resolve(options.distDir)
+    : process.env.XJTU_DIST_DIR
+      ? path.resolve(process.env.XJTU_DIST_DIR)
+      : path.resolve(__dirname, '../../dist');
   if (fs.existsSync(distDir)) {
     const assetsDir = path.join(distDir, 'assets');
     if (fs.existsSync(assetsDir)) {
@@ -537,9 +556,11 @@ export function createApp(options: CreateAppOptions = {}) {
 }
 
 // 仅当直接运行本入口文件时启动监听
-const isDirectEntry =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(__filename);
+const isDirectEntry = Boolean(
+  __filename &&
+    process.argv[1] &&
+    path.resolve(process.argv[1]) === path.resolve(__filename),
+);
 
 if (isDirectEntry) {
   const port = parseSafePort(process.env.PORT, 18721);

@@ -1,0 +1,293 @@
+name: Build & Publish Portable Releases
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.0; leave empty to use package.json version)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  NODE_VERSION: '24.12.0'
+  PNPM_VERSION: '11'
+
+jobs:
+  verify:
+    name: Typecheck, Test & Build
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Resolve release version & tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            PKG_VER="$(node -p "require('./package.json').version")"
+            TAG="v${PKG_VER}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=${TAG}, version=${VER}"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Unit tests
+        run: pnpm test
+
+      - name: Production build
+        run: pnpm run build
+
+  package-windows:
+    name: Package Portable (Windows x64)
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Windows portable package
+        run: node scripts/build-portable.mjs --target win-x64 --version "${{ needs.verify.outputs.version }}"
+
+      - name: Smoke-test Windows portable package without global Node/pnpm
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "${{ needs.verify.outputs.version }}"
+          $zipPath = (Resolve-Path "release/XJTU-ClasssSheduleMaster-v$ver-win-x64.zip").Path
+          $smokeRoot = Join-Path $env:TEMP "排课大师测试 (1)"
+          if (Test-Path $smokeRoot) { Remove-Item -Recurse -Force $smokeRoot }
+          New-Item -ItemType Directory -Path $smokeRoot | Out-Null
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $smokeRoot, [System.Text.Encoding]::UTF8)
+
+          $pkgDir = Join-Path $smokeRoot "XJTU-ClasssSheduleMaster-v$ver-win-x64"
+          $batPath = Join-Path $pkgDir "双击启动-仙交排课大师.bat"
+          if (-not (Test-Path $batPath)) {
+            throw "Launcher bat not found at $batPath"
+          }
+
+          $psi = [System.Diagnostics.ProcessStartInfo]::new()
+          $psi.FileName = "C:\Windows\System32\cmd.exe"
+          $psi.Arguments = "/c `"`"$batPath`" --port 19871 --no-browser`""
+          $psi.WorkingDirectory = $pkgDir
+          $psi.UseShellExecute = $false
+          # Strip PATH completely so global node/pnpm/npm are unreachable
+          $psi.EnvironmentVariables['PATH'] = 'C:\Windows\System32;C:\Windows'
+
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 40; $i++) {
+              Start-Sleep -Milliseconds 250
+              try {
+                $health = Invoke-RestMethod -Uri "http://127.0.0.1:19871/api/health" -TimeoutSec 2
+                if ($health.ok -eq $true -and $health.mode -eq 'read-only-planner') {
+                  $ready = $true
+                  break
+                }
+              } catch {}
+            }
+            if (-not $ready) {
+              throw "Portable Windows package failed health check"
+            }
+
+            $html = (Invoke-WebRequest -Uri "http://127.0.0.1:19871/" -TimeoutSec 2).Content
+            if ($html -notmatch '仙交排课大师') {
+              throw "Root HTML missing expected title"
+            }
+            Write-Host "[OK] Windows zero-env smoke test passed!"
+          } finally {
+            try {
+              & C:\Windows\System32\taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
+            } catch {}
+            Remove-Item -Recurse -Force $smokeRoot -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-win-x64
+          path: release/*.zip
+          if-no-files-found: error
+
+  package-unix:
+    name: Package Portable (macOS arm64/x64 & Linux x64)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build macOS & Linux portable packages
+        run: >
+          node scripts/build-portable.mjs
+          --target linux-x64
+          --target mac-arm64
+          --target mac-x64
+          --node-version "${{ env.NODE_VERSION }}"
+          --version "${{ needs.verify.outputs.version }}"
+
+      - name: Verify executable bits & smoke-test Linux portable package without global Node/pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.verify.outputs.version }}"
+
+          # Verify macOS archives preserve executable bits on launcher and embedded node
+          for target in mac-arm64 mac-x64; do
+            ARCHIVE="release/XJTU-ClasssSheduleMaster-v${VER}-${target}.tar.gz"
+            tar -tvzf "$ARCHIVE" | grep -E '^-rwx.*双击启动-仙交排课大师\.command$'
+            tar -tvzf "$ARCHIVE" | grep -E '^-rwx.*start\.sh$'
+            tar -tvzf "$ARCHIVE" | grep -E '^-rwx.*app/runtime/bin/node$'
+          done
+
+          # Smoke-test Linux bundle in a path with Chinese chars, spaces and parentheses and stripped PATH
+          SMOKE_ROOT="/tmp/排课大师测试 (1)"
+          rm -rf "$SMOKE_ROOT"
+          mkdir -p "$SMOKE_ROOT"
+          tar -xzf "release/XJTU-ClasssSheduleMaster-v${VER}-linux-x64.tar.gz" -C "$SMOKE_ROOT"
+
+          PKG_DIR="${SMOKE_ROOT}/XJTU-ClasssSheduleMaster-v${VER}-linux-x64"
+          env -i PATH="/usr/bin:/bin" HOME="$HOME" "$PKG_DIR/start.sh" --port 19872 --no-browser &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true; rm -rf "$SMOKE_ROOT"' EXIT
+
+          READY=0
+          for _ in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:19872/api/health | grep -q '"read-only-planner"'; then
+              READY=1
+              break
+            fi
+            sleep 0.25
+          done
+          if [[ "$READY" -ne 1 ]]; then
+            echo "Linux portable package failed health check"
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:19872/ | grep -q '仙交排课大师'
+          echo "[OK] Linux zero-env smoke test & macOS archive permission checks passed!"
+
+      - name: Upload Unix artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-unix
+          path: release/*.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [verify, package-windows, package-unix]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all portable artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          VER: ${{ needs.verify.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/release-notes.md <<EOF
+          ## 仙交排课大师 · XJTU-ClasssSheduleMaster ${TAG}
+
+          ### 🚀 免环境一键便携傻瓜包（无需安装 Node.js / pnpm / Python）
+
+          已内置官方原版签名 Node.js 运行时与全部前后端依赖，**下载解压即可双击运行**，彻底告别环境配置与 \`pnpm\` 缺失报错！
+
+          | 操作系统 | 下载文件 | 使用方式 |
+          | :--- | :--- | :--- |
+          | **Windows (64位)** | \`XJTU-ClasssSheduleMaster-v${VER}-win-x64.zip\` | 右键「全部解压缩」→ 双击 \`双击启动-仙交排课大师.bat\` |
+          | **macOS (Apple Silicon M1/M2/M3/M4)** | \`XJTU-ClasssSheduleMaster-v${VER}-mac-arm64.tar.gz\` | 双击解压 → 双击 \`双击启动-仙交排课大师.command\`（或终端 \`./start.sh\`） |
+          | **macOS (Intel)** | \`XJTU-ClasssSheduleMaster-v${VER}-mac-x64.tar.gz\` | 双击解压 → 双击 \`双击启动-仙交排课大师.command\`（或终端 \`./start.sh\`） |
+          | **Linux (x64)** | \`XJTU-ClasssSheduleMaster-v${VER}-linux-x64.tar.gz\` | 解压后运行 \`./start.sh\` |
+
+          > **温馨提示**
+          > 1. Windows 请务必先右键压缩包选择**「全部解压缩」**，不要直接在压缩包预览界面中双击运行。
+          > 2. 启动后浏览器会自动打开 \`http://127.0.0.1:18721\`；使用期间请保持黑色命令行窗口开启（可最小化），用完直接关闭窗口即可。
+          > 3. **严格只读保障**：仅监听本机 \`127.0.0.1\`，底层硬拦截一切正式选课 / 退课写入接口，密码不落盘。
+          > 4. 所有压缩包完整性校验值见 \`SHA256SUMS.txt\`。
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --title "仙交排课大师 ${TAG}（内置免环境一键傻瓜包）" --notes-file /tmp/release-notes.md
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "仙交排课大师 ${TAG}（内置免环境一键傻瓜包）" \
+              --notes-file /tmp/release-notes.md
+          fi

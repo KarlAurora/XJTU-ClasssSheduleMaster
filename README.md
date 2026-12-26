@@ -51,11 +51,28 @@
 
 ## 快速开始
 
-### 环境要求
-- Node.js `>= 20`（推荐 22+）
-- pnpm `>= 9`
+### 方式一：免环境一键傻瓜包（强烈推荐 · 无需安装任何环境）
 
-### 一键启动 WebUI（推荐）
+无需安装 Node.js、pnpm 或任何依赖，直接前往 [**GitHub Releases**](https://github.com/KarlAurora/XJTU-ClasssSheduleMaster/releases/latest) 下载对应系统的便携包即可开箱使用：
+
+| 系统 | 下载文件 | 启动方式 |
+| :--- | :--- | :--- |
+| **Windows (64位)** | `XJTU-ClasssSheduleMaster-v*-win-x64.zip` | 右键「**全部解压缩**」→ 双击 `双击启动-仙交排课大师.bat` |
+| **macOS (M 系列芯片)** | `XJTU-ClasssSheduleMaster-v*-mac-arm64.tar.gz` | 双击解压 → 双击 `双击启动-仙交排课大师.command`（或终端 `./start.sh`） |
+| **macOS (Intel 芯片)** | `XJTU-ClasssSheduleMaster-v*-mac-x64.tar.gz` | 双击解压 → 双击 `双击启动-仙交排课大师.command`（或终端 `./start.sh`） |
+| **Linux (x64)** | `XJTU-ClasssSheduleMaster-v*-linux-x64.tar.gz` | 解压后运行 `./start.sh` |
+
+> - Windows 请先**全部解压**后再双击，不要直接在压缩包预览窗口内双击。
+> - 启动后会自动打开默认浏览器访问 `http://127.0.0.1:18721`；使用期间请保持命令行窗口开启（可最小化），用完关闭窗口即可退出。
+
+---
+
+### 方式二：从源码运行（开发者 / 二次开发）
+
+#### 环境要求
+- Node.js `>= 20`（推荐 22+；内置 `npm` 即可直接运行，无需单独安装 `pnpm`，也完全兼容 `pnpm`）
+
+#### 一键启动 WebUI
 
 - **Windows**：直接双击根目录的 [`start.bat`](start.bat) 即可自动检测依赖、按需构建、启动本地只读服务并自动打开浏览器。
   - 可选参数：
@@ -65,10 +82,10 @@
     - `start.bat -NoBrowser`：仅启动服务不自动打开浏览器
 - **macOS / Linux**：运行 `./start.sh`（支持 `--dev`、`--rebuild`、`--port <N>`、`--no-browser`）。
 
-### 手动安装与运行
+#### 手动安装与运行
 
 ```bash
-# 安装依赖
+# 安装依赖（pnpm 或 npm 均可）
 pnpm install
 
 # 同时启动本地只读 API 代理服务端 (127.0.0.1:18721) 与 Vite 前端 (127.0.0.1:18720)
@@ -77,7 +94,7 @@ pnpm dev
 
 打开浏览器访问 `http://127.0.0.1:18720` 即可使用。
 
-### 生产构建与单进程运行
+#### 生产构建与单进程运行
 
 ```bash
 # 构建前端静态资源与后端 TypeScript
@@ -87,7 +104,19 @@ pnpm build
 pnpm start
 ```
 
-### 运行类型检查与自动化测试
+#### 本地打包免环境便携傻瓜包
+
+```bash
+# 为当前系统构建免环境便携包（输出到 release/ 目录）
+pnpm run package:portable
+
+# 指定目标平台（支持 win-x64 / mac-arm64 / mac-x64 / linux-x64）
+node scripts/build-portable.mjs --target win-x64
+```
+
+推送 `v*` 标签（如 `git tag v1.0.0 && git push origin v1.0.0`）时，GitHub Actions 会自动构建并验证全平台免环境便携包并发布到 Releases。
+
+#### 运行类型检查与自动化测试
 
 ```bash
 pnpm typecheck

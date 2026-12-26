@@ -785,4 +785,70 @@ describe('Security hardening checks', () => {
       expect(notFoundApi.headers['content-security-policy']).toContain("default-src 'none'");
     });
   });
+
+  describe('portable launcher CLI & custom distDir hosting', () => {
+    it('parses portable CLI flags and rejects invalid ports', async () => {
+      const { parsePortableArgs } = await import('../server/portable.js');
+
+      expect(parsePortableArgs([], undefined)).toEqual({
+        port: 18721,
+        noBrowser: false,
+        help: false,
+      });
+      expect(parsePortableArgs(['--port', '19000', '--no-browser'], undefined)).toEqual({
+        port: 19000,
+        noBrowser: true,
+        help: false,
+      });
+      expect(parsePortableArgs(['--port=19001', '-NoBrowser'], undefined)).toEqual({
+        port: 19001,
+        noBrowser: true,
+        help: false,
+      });
+      expect(parsePortableArgs(['-Port', '19002'], undefined).port).toBe(19002);
+      expect(parsePortableArgs([], '19003').port).toBe(19003);
+      expect(parsePortableArgs(['--help'], undefined).help).toBe(true);
+      expect(() => parsePortableArgs(['--port', '80'], undefined)).toThrow();
+      expect(() => parsePortableArgs(['--port', 'abc'], undefined)).toThrow();
+    });
+
+    it('serves static index.html from an explicit distDir option', async () => {
+      const fs = await import('node:fs');
+      const os = await import('node:os');
+      const path = await import('node:path');
+      const tmpDist = fs.mkdtempSync(path.join(os.tmpdir(), 'xjtu-portable-dist-'));
+      fs.writeFileSync(
+        path.join(tmpDist, 'index.html'),
+        '<!doctype html><html><title>仙交排课大师便携测试</title></html>',
+        'utf8',
+      );
+
+      const portableApp = createApp({ distDir: tmpDist, allowDevOrigin: false });
+      const srv = await new Promise<http.Server>((resolve) => {
+        const s = portableApp.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      const addr = srv.address() as AddressInfo;
+
+      try {
+        const res = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+          const req = http.request(
+            { host: '127.0.0.1', port: addr.port, path: '/', method: 'GET' },
+            (r) => {
+              let body = '';
+              r.setEncoding('utf8');
+              r.on('data', (c) => (body += c));
+              r.on('end', () => resolve({ status: r.statusCode ?? 0, body }));
+            },
+          );
+          req.on('error', reject);
+          req.end();
+        });
+        expect(res.status).toBe(200);
+        expect(res.body).toContain('仙交排课大师便携测试');
+      } finally {
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+        fs.rmSync(tmpDist, { recursive: true, force: true });
+      }
+    });
+  });
 });
