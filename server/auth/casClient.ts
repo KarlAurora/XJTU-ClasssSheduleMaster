@@ -1,0 +1,711 @@
+import { HttpSessionClient } from '../http/cookieJar.js';
+import { encryptCasPassword, getDeviceFingerprint } from './crypto.js';
+
+export const XKFW_BASE_URL = 'https://xkfw.xjtu.edu.cn';
+export const CAS_BASE_URL = 'https://login.xjtu.edu.cn';
+
+export type MFAFlow = 'mfa' | 'sec';
+
+export interface MFAInfo {
+  type: string; // 'securephone' | 'secureemail'
+  state: string;
+  gid: string;
+  attestServerUrl: string;
+  securePhone?: string;
+  secureEmail?: string;
+  flow: MFAFlow;
+  trustAgent: string;
+}
+
+export interface AccountChoice {
+  name: string;
+  label: string;
+}
+
+export type LoginOutcome =
+  | { success: true; studentCode: string; campus: string }
+  | { captcha_required: true; error?: string }
+  | { mfa_required: true; state: string; isSafetyVerify: boolean }
+  | { account_choice_required: true; choices: AccountChoice[] }
+  | { error: string };
+
+export interface SessionSnapshot {
+  loggedIn: boolean;
+  studentCode: string;
+  campus: string;
+  batchCode: string;
+  batchType: string;
+  hasToken: boolean;
+}
+
+// ── HTML & Response Parsing Helpers (exported for unit tests) ──
+
+export function extractInputValue(html: string, name: string): string {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re1 = new RegExp(`name=["']${escaped}["'][^>]*?value=["']([^"']*)["']`, 'i');
+  const m1 = html.match(re1);
+  if (m1) return m1[1];
+  const re2 = new RegExp(`value=["']([^"']*)["'][^>]*?name=["']${escaped}["']`, 'i');
+  const m2 = html.match(re2);
+  return m2 ? m2[1] : '';
+}
+
+export function extractExecution(html: string): string {
+  return extractInputValue(html, 'execution');
+}
+
+export function extractAlertMessage(html: string): string {
+  const idx = html.indexOf('el-alert');
+  if (idx < 0) return '';
+  const slice = html.slice(idx, idx + 800);
+  const m = slice.match(/title=["']([^"']+)["']/i);
+  return m ? m[1].trim() : '';
+}
+
+export function isSafetyVerifyPage(html: string): boolean {
+  return (
+    html.includes('secState') &&
+    html.includes('execution') &&
+    html.includes('_eventId') &&
+    (html.includes('Safety Verify') ||
+      html.includes('/cas/sec/initByType') ||
+      html.includes('选择安全认证') ||
+      html.includes('二次认证'))
+  );
+}
+
+export function extractAccountChoices(html: string): AccountChoice[] | null {
+  if (!html.includes('account-wrap')) return null;
+  const choices: AccountChoice[] = [];
+  let cursor = html;
+
+  while (true) {
+    const wrapIdx = cursor.indexOf('account-wrap');
+    if (wrapIdx < 0) break;
+    cursor = cursor.slice(wrapIdx);
+
+    const nameMatch = cursor.match(/class=["']name["'][^>]*>([^<]+)</i);
+    const labelMatch = cursor.match(/label=["']([^"']+)["']/i);
+    if (!nameMatch || !labelMatch) break;
+
+    choices.push({
+      name: nameMatch[1].trim(),
+      label: labelMatch[1].trim(),
+    });
+
+    const advance = Math.max(
+      (nameMatch.index ?? 0) + nameMatch[0].length,
+      (labelMatch.index ?? 0) + labelMatch[0].length,
+    );
+    cursor = cursor.slice(advance);
+    if (cursor.length < 40) break;
+  }
+
+  return choices.length > 0 ? choices : null;
+}
+
+export function codeIsOK(code: unknown): boolean {
+  return code === 0 || code === 1 || code === '0' || code === '1';
+}
+
+export function extractEmployeeNoFromChain(redirectChain: string[]): string {
+  for (const u of redirectChain) {
+    const m = u.match(/[?&]employeeNo=([^&#]+)/);
+    if (m && m[1]) return decodeURIComponent(m[1]);
+  }
+  return '';
+}
+
+/**
+ * 西安交通大学 CAS + xkfw.xjtu.edu.cn 会话管理器。
+ * 参考 Hz162/XJTU-Course-Genius 的完整认证状态机实现：
+ * RSA 密码加密、设备指纹、验证码复用会话、MFA 手机/邮箱验证、Safety Verify、本研身份选择与 Token 注册。
+ */
+export class XjtuCasSession {
+  public readonly http = new HttpSessionClient();
+
+  public account = '';
+  public password = '';
+  public studentCode = '';
+  public token = '';
+  public campus = '';
+  public batchCode = '';
+  public batchType = '';
+  public fpVisitorId = getDeviceFingerprint();
+
+  private pubKeyPem = '';
+  private failCount = 0;
+
+  // 验证码重试会话缓存（避免刷新 CAS execution）
+  private captchaCASURL = '';
+  private captchaExecution = '';
+  private captchaFpID = '';
+
+  // MFA / Safety Verify 状态
+  private currentMFA: MFAInfo | null = null;
+  private pendingMFAState = '';
+  private safetyVerifyURL = '';
+  private safetyVerifyExecution = '';
+  private safetyVerifySecState = '';
+
+  // 账户身份选择状态
+  private accountChoiceExecution = '';
+  private accountChoices: AccountChoice[] = [];
+
+  public getStatus(): SessionSnapshot {
+    return {
+      loggedIn: Boolean(this.token && this.studentCode),
+      studentCode: this.studentCode,
+      campus: this.campus,
+      batchCode: this.batchCode,
+      batchType: this.batchType,
+      hasToken: Boolean(this.token),
+    };
+  }
+
+  public logout(): void {
+    this.http.reset();
+    this.account = '';
+    this.password = '';
+    this.studentCode = '';
+    this.token = '';
+    this.campus = '';
+    this.batchCode = '';
+    this.batchType = '';
+    this.failCount = 0;
+    this.clearTransientFlows();
+  }
+
+  private clearTransientFlows(): void {
+    this.captchaCASURL = '';
+    this.captchaExecution = '';
+    this.captchaFpID = '';
+    this.currentMFA = null;
+    this.pendingMFAState = '';
+    this.clearSafetyVerify();
+    this.accountChoiceExecution = '';
+    this.accountChoices = [];
+  }
+
+  private clearSafetyVerify(): void {
+    this.safetyVerifyURL = '';
+    this.safetyVerifyExecution = '';
+    this.safetyVerifySecState = '';
+  }
+
+  private resetFailCount(): void {
+    this.failCount = 0;
+    this.captchaCASURL = '';
+    this.captchaExecution = '';
+    this.captchaFpID = '';
+  }
+
+  public async isSessionAlive(): Promise<boolean> {
+    if (!this.token) return false;
+    try {
+      const url = `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/publicinfo/dictionary.do?timestamp=${Date.now()}`;
+      const resp = await this.http.request(url, {
+        headers: { Token: this.token },
+      });
+      if (resp.finalUrl.includes('login.xjtu.edu.cn') || resp.finalUrl.includes('/cas/')) {
+        return false;
+      }
+      if (resp.status !== 200) return false;
+      const j = JSON.parse(resp.bodyText) as {
+        data?: { dictionaryList?: { XQ?: Array<{ code: string }> } };
+      };
+      return Boolean(j?.data?.dictionaryList?.XQ && j.data.dictionaryList.XQ.length > 0);
+    } catch {
+      return false;
+    }
+  }
+
+  public async reloginIfNeeded(): Promise<boolean> {
+    if (await this.isSessionAlive()) return true;
+    // 1. 先尝试直接用现有 cookie 调用 register.do 续期
+    try {
+      await this.doRegister(this.studentCode || 'null');
+      if (await this.isSessionAlive()) return true;
+    } catch {
+      // fall through
+    }
+    // 2. 若内存中有凭据，尝试重新静默登录（若需 MFA/验证码则返回 false 交由前端处理）
+    if (this.account && this.password) {
+      const res = await this.login(this.account, this.password);
+      return 'success' in res && res.success;
+    }
+    return false;
+  }
+
+  public async login(account: string, password: string, captcha = ''): Promise<LoginOutcome> {
+    this.account = account.trim();
+    this.password = password;
+
+    let casURL = '';
+    let execution = '';
+    let mfaState = '';
+    let fpID = '';
+    let encPwd = '';
+
+    const isCaptchaRetry = Boolean(captcha && this.captchaCASURL);
+
+    try {
+      if (isCaptchaRetry) {
+        casURL = this.captchaCASURL;
+        execution = this.captchaExecution;
+        fpID = this.captchaFpID || getDeviceFingerprint();
+        if (!this.pubKeyPem) {
+          await this.fetchPublicKey();
+        }
+        encPwd = encryptCasPassword(this.pubKeyPem, this.password);
+
+        const mfaDetect = await this.detectMFA(this.account, encPwd, fpID);
+        if (mfaDetect) {
+          mfaState = mfaDetect.state;
+          if (mfaDetect.need) {
+            this.pendingMFAState = mfaState;
+            this.currentMFA = {
+              type: 'securephone',
+              state: mfaState,
+              gid: '',
+              attestServerUrl: '',
+              flow: 'mfa',
+              trustAgent: 'true',
+            };
+            this.clearSafetyVerify();
+            return { mfa_required: true, state: mfaState, isSafetyVerify: false };
+          }
+        }
+      } else {
+        // 新登录会话：重置 cookie jar 与失败计数
+        this.http.reset();
+        this.token = '';
+        this.failCount = 0;
+        this.clearTransientFlows();
+        fpID = getDeviceFingerprint();
+        this.fpVisitorId = fpID;
+
+        // Step 1: GET xkfw -> 重定向至 CAS 登录页（写入 CAS Session Cookie）
+        const initResp = await this.http.request(XKFW_BASE_URL, { method: 'GET' });
+        casURL = initResp.finalUrl;
+        execution = extractExecution(initResp.bodyText);
+
+        // 若已经因特殊网络环境直接在 xkfw 页面，直接尝试注册
+        if (!casURL.includes('login.xjtu.edu.cn') && casURL.includes('xkfw.xjtu.edu.cn')) {
+          const emp = extractEmployeeNoFromChain(initResp.redirectChain);
+          await this.doRegister(emp);
+          return { success: true, studentCode: this.studentCode, campus: this.campus };
+        }
+
+        if (!execution) {
+          return { error: '未能从西交 CAS 登录页提取 execution 参数，请检查校园网连接' };
+        }
+
+        // Step 2: 获取 RSA 公钥并加密密码
+        await this.fetchPublicKey();
+        encPwd = encryptCasPassword(this.pubKeyPem, this.password);
+
+        // Step 3: 检测 MFA
+        const mfaDetect = await this.detectMFA(this.account, encPwd, fpID);
+        if (mfaDetect) {
+          mfaState = mfaDetect.state;
+          if (mfaDetect.need) {
+            this.pendingMFAState = mfaState;
+            this.currentMFA = {
+              type: 'securephone',
+              state: mfaState,
+              gid: '',
+              attestServerUrl: '',
+              flow: 'mfa',
+              trustAgent: 'true',
+            };
+            this.clearSafetyVerify();
+            return { mfa_required: true, state: mfaState, isSafetyVerify: false };
+          }
+        }
+
+        // 缓存当前 CAS 会话供验证码重试复用
+        this.captchaCASURL = casURL;
+        this.captchaExecution = execution;
+        this.captchaFpID = fpID;
+      }
+
+      // 预检：连续失败 >= 3 次且未传验证码时，不向 CAS 发 POST 以避免触发 reCAPTCHA
+      if (this.failCount >= 3 && !captcha) {
+        return { captcha_required: true };
+      }
+
+      return await this.postCASForm(casURL, encPwd, execution, mfaState, fpID, captcha, '');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { error: `连接西交认证服务失败：${msg}` };
+    }
+  }
+
+  public async getCaptchaImage(): Promise<Buffer> {
+    const resp = await this.http.request(`${CAS_BASE_URL}/cas/captcha.jpg`, {
+      method: 'GET',
+      followRedirects: true,
+    });
+    if (resp.status !== 200) {
+      throw new Error(`获取验证码图片失败 (HTTP ${resp.status})`);
+    }
+    return resp.bodyBuffer;
+  }
+
+  public async initMFA(method: 'securephone' | 'secureemail'): Promise<{ target: string; type: string }> {
+    const mfaState = this.pendingMFAState || this.currentMFA?.state || '';
+    if (!mfaState) {
+      throw new Error('没有可用的 MFA 状态，请先提交账号密码登录');
+    }
+    const flow: MFAFlow = this.currentMFA?.flow === 'sec' ? 'sec' : 'mfa';
+    const url = `${CAS_BASE_URL}/cas/${flow}/initByType/${method}?state=${encodeURIComponent(mfaState)}`;
+    const resp = await this.http.request(url, { method: 'GET' });
+    const j = JSON.parse(resp.bodyText) as {
+      code: number;
+      data?: {
+        gid?: string;
+        attestServerUrl?: string;
+        securePhone?: string;
+        secureEmail?: string;
+      };
+    };
+
+    if (j.code !== 0 || !j.data?.gid) {
+      throw new Error(`MFA 初始化失败 (code=${j.code})`);
+    }
+
+    this.currentMFA = {
+      type: method,
+      state: mfaState,
+      gid: j.data.gid,
+      attestServerUrl: j.data.attestServerUrl || `${CAS_BASE_URL}/attest`,
+      securePhone: j.data.securePhone,
+      secureEmail: j.data.secureEmail,
+      flow,
+      trustAgent: 'true',
+    };
+
+    return {
+      type: method,
+      target: method === 'securephone' ? j.data.securePhone || '' : j.data.secureEmail || '',
+    };
+  }
+
+  public async sendMFACode(): Promise<void> {
+    if (!this.currentMFA || !this.currentMFA.gid) {
+      throw new Error('MFA 尚未初始化');
+    }
+    const url = `${this.currentMFA.attestServerUrl}/api/guard/${this.currentMFA.type}/send`;
+    const resp = await this.http.request(url, {
+      method: 'POST',
+      json: { gid: this.currentMFA.gid }, // 关键：attest 接口必须使用 application/json
+    });
+    const j = JSON.parse(resp.bodyText) as { code?: number; data?: { result?: string } };
+    if (j.code !== 0) {
+      if (j.data?.result === 'expired') {
+        await new Promise((r) => setTimeout(r, 500));
+        await this.initMFA(this.currentMFA.type as 'securephone' | 'secureemail');
+        await this.sendMFACode();
+        return;
+      }
+      throw new Error('发送验证码失败，请稍后重试');
+    }
+  }
+
+  public async verifyMFACode(code: string): Promise<LoginOutcome> {
+    if (!this.currentMFA || !this.currentMFA.gid) {
+      return { error: 'MFA 尚未初始化，请重新开始验证' };
+    }
+    const url = `${this.currentMFA.attestServerUrl}/api/guard/${this.currentMFA.type}/valid`;
+    const resp = await this.http.request(url, {
+      method: 'POST',
+      json: { gid: this.currentMFA.gid, code: code.trim() },
+    });
+
+    let j: { code?: number; data?: { status?: number | string } };
+    try {
+      j = JSON.parse(resp.bodyText) as { code?: number; data?: { status?: number | string } };
+    } catch {
+      return { error: '解析验证码校验响应失败' };
+    }
+
+    // 关键坑点（见 CAS-LOGIN-GUIDE.md）：status 可能是数字 2 或字符串 "2"
+    const statusOK = j.data?.status === 2 || j.data?.status === '2';
+    if (j.code !== 0 || !statusOK) {
+      return { error: '验证码错误' };
+    }
+
+    this.currentMFA.trustAgent = 'true';
+
+    try {
+      if (this.currentMFA.flow === 'sec') {
+        const outcome = await this.finishSafetyVerifyLogin();
+        this.currentMFA = null;
+        return outcome;
+      }
+
+      const outcome = await this.completeMFALogin();
+      this.currentMFA = null;
+      return outcome;
+    } catch (err) {
+      this.currentMFA = null;
+      const msg = err instanceof Error ? err.message : String(err);
+      return { error: `MFA 验证通过但完成登录失败：${msg}` };
+    }
+  }
+
+  public async chooseAccount(accountType: 'undergraduate' | 'postgraduate'): Promise<LoginOutcome> {
+    if (this.accountChoices.length === 0 || !this.accountChoiceExecution) {
+      return { error: '没有待处理的账户身份选择' };
+    }
+    const keyword = accountType === 'undergraduate' ? '本科' : '研究';
+    const picked =
+      this.accountChoices.find((c) => c.name.includes(keyword)) ?? this.accountChoices[0];
+
+    const resp = await this.http.request(`${CAS_BASE_URL}/cas/login`, {
+      method: 'POST',
+      form: {
+        execution: this.accountChoiceExecution,
+        _eventId: 'submit',
+        geolocation: '',
+        fpVisitorId: this.fpVisitorId,
+        trustAgent: 'true',
+        username: picked.label,
+        useDefault: 'false',
+      },
+    });
+
+    this.accountChoiceExecution = '';
+    this.accountChoices = [];
+
+    const alertMsg = extractAlertMessage(resp.bodyText);
+    if (alertMsg) {
+      return { error: `账户身份选择失败：${alertMsg}` };
+    }
+
+    const emp = extractEmployeeNoFromChain(resp.redirectChain);
+    await this.doRegister(emp);
+    return { success: true, studentCode: this.studentCode, campus: this.campus };
+  }
+
+  private async fetchPublicKey(): Promise<void> {
+    const resp = await this.http.request(`${CAS_BASE_URL}/cas/jwt/publicKey`, { method: 'GET' });
+    if (resp.status !== 200 || !resp.bodyText.trim()) {
+      throw new Error('获取 CAS RSA 公钥失败');
+    }
+    this.pubKeyPem = resp.bodyText.trim();
+  }
+
+  private async detectMFA(
+    account: string,
+    encPwd: string,
+    fpID: string,
+  ): Promise<{ need: boolean; state: string } | null> {
+    try {
+      const resp = await this.http.request(`${CAS_BASE_URL}/cas/mfa/detect`, {
+        method: 'POST',
+        form: {
+          loginType: 'passwordLogin',
+          username: account,
+          password: encPwd,
+          fpVisitorId: fpID,
+        },
+      });
+      const j = JSON.parse(resp.bodyText) as {
+        code?: number;
+        data?: { need?: boolean; state?: string };
+      };
+      return {
+        need: Boolean(j.data?.need),
+        state: j.data?.state || '',
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async postCASForm(
+    casURL: string,
+    encPwd: string,
+    execution: string,
+    mfaState: string,
+    fpID: string,
+    captcha: string,
+    trustAgent: string,
+  ): Promise<LoginOutcome> {
+    const resp = await this.http.request(casURL, {
+      method: 'POST',
+      form: {
+        username: this.account,
+        password: encPwd,
+        captcha,
+        currentMenu: '1',
+        failN: String(this.failCount),
+        mfaState,
+        execution,
+        _eventId: 'submit',
+        geolocation: '',
+        fpVisitorId: fpID,
+        trustAgent,
+        submit1: 'Login1',
+      },
+    });
+
+    if (resp.status === 401) {
+      this.failCount++;
+      return { error: '登录失败：用户名或密码错误' };
+    }
+
+    const body = resp.bodyText;
+    const isCASPage = body.includes('fm1') && body.includes('execution');
+    const alertMsg = extractAlertMessage(body);
+
+    if (isCASPage) {
+      const newExec = extractExecution(body);
+      if (newExec) {
+        this.captchaExecution = newExec;
+        this.captchaCASURL = resp.finalUrl;
+      }
+    }
+
+    const captchaLikely = this.failCount >= 3 || Boolean(captcha) || !alertMsg;
+    if (isCASPage && captchaLikely) {
+      this.failCount++;
+      let reason = alertMsg;
+      if (reason.includes('reCAPTCHA')) {
+        reason = '验证码错误，请重试';
+      } else if (!reason && captcha) {
+        reason = '验证码错误，请重试';
+      }
+      return { captcha_required: true, ...(reason ? { error: reason } : {}) };
+    }
+
+    if (alertMsg) {
+      this.failCount++;
+      return { error: `登录失败：${alertMsg}` };
+    }
+
+    if (isSafetyVerifyPage(body)) {
+      const secState = extractInputValue(body, 'secState');
+      const secExec = extractExecution(body);
+      this.safetyVerifyURL = resp.finalUrl;
+      this.safetyVerifyExecution = secExec;
+      this.safetyVerifySecState = secState;
+      this.pendingMFAState = secState;
+      this.currentMFA = {
+        type: 'securephone',
+        state: secState,
+        gid: '',
+        attestServerUrl: '',
+        flow: 'sec',
+        trustAgent: 'true',
+      };
+      return { mfa_required: true, state: secState, isSafetyVerify: true };
+    }
+
+    const choices = extractAccountChoices(body);
+    if (choices) {
+      this.accountChoiceExecution = extractExecution(body);
+      this.accountChoices = choices;
+      this.failCount++;
+      return { account_choice_required: true, choices };
+    }
+
+    const emp = extractEmployeeNoFromChain(resp.redirectChain);
+    await this.doRegister(emp);
+    return { success: true, studentCode: this.studentCode, campus: this.campus };
+  }
+
+  /**
+   * MFA 校验通过后直接向 CAS 提交表单，不再次调用 detectMFA（避免 mfaFirstNeed=true 死循环）
+   */
+  private async completeMFALogin(): Promise<LoginOutcome> {
+    const mfaState = this.currentMFA?.state || '';
+    const trustAgent = this.currentMFA?.trustAgent || 'true';
+
+    const initResp = await this.http.request(XKFW_BASE_URL, { method: 'GET' });
+    const casURL = initResp.finalUrl;
+    const execution = extractExecution(initResp.bodyText);
+
+    if (!casURL.includes('login.xjtu.edu.cn') && casURL.includes('xkfw.xjtu.edu.cn')) {
+      const emp = extractEmployeeNoFromChain(initResp.redirectChain);
+      await this.doRegister(emp);
+      return { success: true, studentCode: this.studentCode, campus: this.campus };
+    }
+
+    if (!this.pubKeyPem) {
+      await this.fetchPublicKey();
+    }
+    const encPwd = encryptCasPassword(this.pubKeyPem, this.password);
+
+    return this.postCASForm(casURL, encPwd, execution, mfaState, this.fpVisitorId, '', trustAgent);
+  }
+
+  private async finishSafetyVerifyLogin(): Promise<LoginOutcome> {
+    if (!this.safetyVerifyURL) {
+      return { error: '没有待处理的 Safety Verify 二次认证' };
+    }
+    const resp = await this.http.request(this.safetyVerifyURL, {
+      method: 'POST',
+      form: {
+        secState: this.safetyVerifySecState,
+        execution: this.safetyVerifyExecution,
+        _eventId: 'submit',
+        geolocation: '',
+        fpVisitorId: this.fpVisitorId,
+        submit: 'Login1',
+      },
+    });
+    this.clearSafetyVerify();
+
+    if (resp.status === 401 || isSafetyVerifyPage(resp.bodyText)) {
+      return { error: '二次安全认证未通过，请重试' };
+    }
+    const alertMsg = extractAlertMessage(resp.bodyText);
+    if (alertMsg) {
+      return { error: `二次安全认证失败：${alertMsg}` };
+    }
+
+    const emp = extractEmployeeNoFromChain(resp.redirectChain);
+    await this.doRegister(emp);
+    return { success: true, studentCode: this.studentCode, campus: this.campus };
+  }
+
+  private async doRegister(employeeNo = ''): Promise<void> {
+    const candidates = Array.from(
+      new Set([employeeNo, 'null', this.account].filter((x) => Boolean(x))),
+    );
+    let lastBody = '';
+
+    for (const num of candidates) {
+      const regUrl = `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/student/register.do?number=${encodeURIComponent(num)}`;
+      const resp = await this.http.request(regUrl, { method: 'GET' });
+      lastBody = resp.bodyText;
+
+      try {
+        const j = JSON.parse(resp.bodyText) as {
+          code?: number | string;
+          data?: { token?: string; number?: string };
+        };
+        if (codeIsOK(j.code) && j.data?.token) {
+          this.token = j.data.token;
+          this.http.setDefaultHeader('Token', this.token);
+          if (j.data.number) {
+            this.studentCode = j.data.number;
+          } else if (employeeNo) {
+            this.studentCode = employeeNo;
+          } else if (this.account) {
+            this.studentCode = this.account;
+          }
+          this.resetFailCount();
+          return;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+
+    throw new Error(`注册选课会话失败（无法获取 Token）：${lastBody.slice(0, 200)}`);
+  }
+}

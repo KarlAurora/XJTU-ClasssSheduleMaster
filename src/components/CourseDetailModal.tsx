@@ -1,0 +1,392 @@
+import { useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRightLeft,
+  Bookmark,
+  BookmarkCheck,
+  Building2,
+  Check,
+  Clock,
+  Flag,
+  Lock,
+  MapPin,
+  RefreshCw,
+  Trash2,
+  Unlock,
+  User,
+  X,
+} from 'lucide-react';
+import {
+  COURSE_POOL_META,
+  type CourseClass,
+  type PlanSelection,
+} from '@shared/types';
+import { evaluateCandidateAgainstPlan } from '@shared/conflictEngine';
+import { dayLabel } from '@shared/scheduleParser';
+
+interface CourseDetailModalProps {
+  course: CourseClass | null;
+  allCourses: CourseClass[];
+  selectedClasses: CourseClass[];
+  selectionMeta: PlanSelection | undefined;
+  inTrainingPlan: boolean;
+  isLiveConnected: boolean;
+  onClose: () => void;
+  onToggleClass: (cls: CourseClass) => void;
+  onToggleLock: (teachingClassId: string) => void;
+  onSetVolunteerRank: (teachingClassId: string, rank: string) => void;
+  onToggleTrainingPlan: (cls: CourseClass) => void;
+  onDeleteManualCourse?: (teachingClassId: string) => void;
+  onRefreshCapacity: (teachingClassId: string) => Promise<void>;
+}
+
+export function CourseDetailModal({
+  course,
+  allCourses,
+  selectedClasses,
+  selectionMeta,
+  inTrainingPlan,
+  isLiveConnected,
+  onClose,
+  onToggleClass,
+  onToggleLock,
+  onSetVolunteerRank,
+  onToggleTrainingPlan,
+  onDeleteManualCourse,
+  onRefreshCapacity,
+}: CourseDetailModalProps) {
+  const [refreshing, setRefreshing] = useState(false);
+
+  if (!course) return null;
+
+  const meta = COURSE_POOL_META[course.classType];
+  const isSelected = Boolean(selectionMeta);
+  const siblings = allCourses.filter((c) => c.courseKey === course.courseKey);
+
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await onRefreshCapacity(course.teachingClassId);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-xl bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden max-h-[88vh] flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* 顶栏 */}
+        <div className="px-5 py-4 border-b border-slate-100 flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span
+                className="text-[11px] font-semibold px-2 py-0.5 rounded"
+                style={{
+                  backgroundColor: meta.bgLight,
+                  color: meta.textDark,
+                  border: `1px solid ${meta.borderLight}`,
+                }}
+              >
+                {course.courseTypeName || meta.label}
+              </span>
+              <span className="text-xs font-semibold text-slate-600 tabular-nums">
+                {course.credit} 学分
+              </span>
+              {course.courseNumber && (
+                <span className="text-xs font-mono text-slate-400">{course.courseNumber}</span>
+              )}
+            </div>
+            <h2 className="text-lg font-bold text-slate-900 mt-1">{course.courseName}</h2>
+          </div>
+
+          <button
+            onClick={onClose}
+            className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* 内容区 */}
+        <div className="p-5 overflow-y-auto space-y-4">
+          {/* 基本信息网格 */}
+          <div className="grid grid-cols-2 gap-3 text-xs bg-slate-50 rounded-xl p-3.5 border border-slate-100">
+            <div className="flex items-center gap-2 text-slate-700">
+              <User className="w-4 h-4 text-slate-400 shrink-0" />
+              <div>
+                <div className="text-[10.5px] text-slate-400">授课教师</div>
+                <div className="font-semibold">{course.teacherName || '待定'}</div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 text-slate-700">
+              <Building2 className="w-4 h-4 text-slate-400 shrink-0" />
+              <div>
+                <div className="text-[10.5px] text-slate-400">校区 / 开课学院</div>
+                <div className="font-semibold truncate">
+                  {course.campusName || course.campus}
+                  {course.departmentName ? ` · ${course.departmentName}` : ''}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 text-slate-700">
+              <MapPin className="w-4 h-4 text-slate-400 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-[10.5px] text-slate-400">教学班号</div>
+                <div className="font-mono text-[11px] font-medium truncate">
+                  {course.teachingClassId}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 text-slate-700">
+              <Clock className="w-4 h-4 text-slate-400 shrink-0" />
+              <div className="flex items-center gap-2">
+                <div>
+                  <div className="text-[10.5px] text-slate-400">容量与选课热度</div>
+                  <div className="font-semibold tabular-nums">
+                    {typeof course.capacity === 'number' && course.capacity > 0
+                      ? `${course.selectedCount ?? 0} / ${course.capacity}`
+                      : '暂无容量数据'}
+                    {typeof course.firstVolunteerCount === 'number'
+                      ? `（一志愿 ${course.firstVolunteerCount}）`
+                      : ''}
+                  </div>
+                </div>
+                {isLiveConnected && course.classType !== 'MANUAL' && (
+                  <button
+                    onClick={handleRefresh}
+                    className="p-1 rounded-md text-blue-600 hover:bg-blue-50 cursor-pointer"
+                    title="实时刷新该教学班最新容量"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* 详细时间表 */}
+          <div className="space-y-1.5">
+            <div className="text-xs font-bold text-slate-700">上课时间与地点</div>
+            {course.sessions.length === 0 ? (
+              <p className="text-xs text-slate-400">
+                {course.teachingPlace || '暂无结构化排课时间'}
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {course.sessions.map((s, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white border border-slate-200 text-xs"
+                  >
+                    <span className="font-semibold text-slate-800">
+                      {dayLabel(s.dayOfWeek)} 第{s.startPeriod}-{s.endPeriod}节
+                    </span>
+                    <span className="text-blue-700 bg-blue-50 px-2 py-0.5 rounded font-medium">
+                      {s.weekText}
+                    </span>
+                    <span className="text-slate-600 truncate max-w-[180px]">
+                      {s.location || '教室待定'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {course.remark && (
+              <p className="text-xs text-slate-500 bg-amber-50/70 border border-amber-200/70 rounded-lg px-3 py-2">
+                备注：{course.remark}
+              </p>
+            )}
+          </div>
+
+          {/* 当前已选配置：锁定 + 预选志愿 */}
+          {isSelected && (
+            <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-blue-50/70 border border-blue-200/80 text-xs flex-wrap">
+              <div className="flex items-center gap-2">
+                <Flag className="w-3.5 h-3.5 text-blue-600" />
+                <span className="font-semibold text-blue-900">预选志愿标注</span>
+                <select
+                  value={selectionMeta?.volunteerRank || ''}
+                  onChange={(e) => onSetVolunteerRank(course.teachingClassId, e.target.value)}
+                  className="bg-white border border-blue-200 rounded-md px-2 py-1 text-xs font-medium text-slate-800 outline-none cursor-pointer"
+                >
+                  <option value="">不标注</option>
+                  <option value="1">第一志愿</option>
+                  <option value="2">第二志愿</option>
+                  <option value="3">第三志愿</option>
+                  <option value="4">第四志愿</option>
+                  <option value="5">第五志愿</option>
+                  <option value="backup">捡漏备选</option>
+                </select>
+              </div>
+
+              <button
+                onClick={() => onToggleLock(course.teachingClassId)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold border transition cursor-pointer ${
+                  selectionMeta?.locked
+                    ? 'bg-amber-100 text-amber-800 border-amber-300'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                {selectionMeta?.locked ? (
+                  <>
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>已锁定</span>
+                  </>
+                ) : (
+                  <>
+                    <Unlock className="w-3.5 h-3.5" />
+                    <span>锁定此班</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+
+          {/* 同门课其他平行教学班快速切换 */}
+          {siblings.length > 1 && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-700">
+                  同门课全部教学班（共 {siblings.length} 个 · 点击一键换班）
+                </span>
+              </div>
+              <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                {siblings.map((sib) => {
+                  const evalRes = evaluateCandidateAgainstPlan(sib, selectedClasses, true);
+                  const currentPicked = evalRes.isSelected;
+                  const hasConflict = !currentPicked && evalRes.conflictsWith.length > 0;
+                  return (
+                    <div
+                      key={sib.teachingClassId}
+                      className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 text-xs ${
+                        currentPicked
+                          ? 'bg-blue-50 border-blue-300'
+                          : hasConflict
+                            ? 'bg-rose-50/40 border-rose-200'
+                            : 'bg-white border-slate-200'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-semibold text-slate-900">
+                            {sib.teacherName || '待定'}
+                          </span>
+                          {sib.sportName && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-700">
+                              {sib.sportName}
+                            </span>
+                          )}
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                            {sib.campusName}
+                          </span>
+                          {typeof sib.capacity === 'number' && sib.capacity > 0 && (
+                            <span className="text-[10px] text-slate-500 tabular-nums">
+                              {sib.selectedCount ?? 0}/{sib.capacity}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-600 mt-0.5 truncate">
+                          {sib.classTime}
+                        </div>
+                        {hasConflict && (
+                          <div className="text-[10.5px] text-rose-600 mt-0.5 inline-flex items-center gap-1">
+                            <AlertTriangle className="w-3 h-3" />
+                            <span>与《{evalRes.conflictsWith[0].courseName}》冲突</span>
+                          </div>
+                        )}
+                      </div>
+
+                      {currentPicked ? (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 text-white text-[11px] font-semibold shrink-0">
+                          <Check className="w-3 h-3" />
+                          当前班
+                        </span>
+                      ) : (
+                        <button
+                          onClick={() => {
+                            onToggleClass(sib);
+                            onClose();
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 text-[11px] font-semibold shrink-0 cursor-pointer"
+                        >
+                          <ArrowRightLeft className="w-3 h-3" />
+                          <span>切换到此班</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* 底部操作栏 */}
+        <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => onToggleTrainingPlan(course)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                inTrainingPlan
+                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              {inTrainingPlan ? (
+                <>
+                  <BookmarkCheck className="w-3.5 h-3.5" />
+                  <span>已在培养计划清单</span>
+                </>
+              ) : (
+                <>
+                  <Bookmark className="w-3.5 h-3.5" />
+                  <span>加入培养计划清单</span>
+                </>
+              )}
+            </button>
+
+            {course.classType === 'MANUAL' && onDeleteManualCourse && (
+              <button
+                onClick={() => {
+                  onDeleteManualCourse(course.teachingClassId);
+                  onClose();
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>删除自定义课</span>
+              </button>
+            )}
+          </div>
+
+          <button
+            disabled={Boolean(selectionMeta?.locked)}
+            onClick={() => {
+              onToggleClass(course);
+              onClose();
+            }}
+            className={`px-4 py-1.5 rounded-lg text-xs font-semibold transition ${
+              selectionMeta?.locked
+                ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                : isSelected
+                  ? 'bg-rose-600 text-white hover:bg-rose-700 cursor-pointer'
+                  : 'bg-blue-600 text-white hover:bg-blue-700 cursor-pointer'
+            }`}
+          >
+            {selectionMeta?.locked
+              ? '已锁定（需先解锁）'
+              : isSelected
+                ? '从当前课表移除'
+                : '加入当前模拟课表'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

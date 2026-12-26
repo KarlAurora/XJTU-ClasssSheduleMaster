@@ -1,0 +1,109 @@
+import type { BatchInfo, CampusInfo, CatalogSnapshot, CoursePoolType } from '@shared/types';
+
+export interface LoginResponse {
+  success?: boolean;
+  studentCode?: string;
+  campus?: string;
+  captcha_required?: boolean;
+  mfa_required?: boolean;
+  state?: string;
+  isSafetyVerify?: boolean;
+  account_choice_required?: boolean;
+  choices?: Array<{ name: string; label: string }>;
+  error?: string;
+}
+
+export interface SessionStatusResponse {
+  alive: boolean;
+  loggedIn: boolean;
+  studentCode: string;
+  campus: string;
+  batchCode: string;
+  batchType: string;
+  hasToken: boolean;
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  const data = (await resp.json().catch(() => ({}))) as T & { error?: string };
+  if (!resp.ok && data?.error) {
+    throw new Error(data.error);
+  }
+  if (!resp.ok) {
+    throw new Error(`请求失败 (HTTP ${resp.status})`);
+  }
+  return data;
+}
+
+export const xkfwApi = {
+  health: () => requestJson<{ ok: boolean; session: SessionStatusResponse }>('/api/health'),
+
+  login: (account: string, password: string, captcha = '') =>
+    requestJson<LoginResponse>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ account, password, captcha }),
+    }),
+
+  captchaUrl: () => `/api/auth/captcha?t=${Date.now()}`,
+
+  mfaInit: (method: 'securephone' | 'secureemail') =>
+    requestJson<{ target: string; type: string }>('/api/auth/mfa/init', {
+      method: 'POST',
+      body: JSON.stringify({ method }),
+    }),
+
+  mfaSend: () =>
+    requestJson<{ status: string }>('/api/auth/mfa/send', {
+      method: 'POST',
+    }),
+
+  mfaVerify: (code: string) =>
+    requestJson<LoginResponse>('/api/auth/mfa/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+
+  chooseAccount: (accountType: 'undergraduate' | 'postgraduate') =>
+    requestJson<LoginResponse>('/api/auth/account/choose', {
+      method: 'POST',
+      body: JSON.stringify({ accountType }),
+    }),
+
+  session: () => requestJson<SessionStatusResponse>('/api/auth/session'),
+
+  logout: () => requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  getBatches: () => requestJson<{ batches: BatchInfo[] }>('/api/xkfw/batches'),
+
+  enterRound: (batchCode: string) =>
+    requestJson<{
+      success: boolean;
+      campus: string;
+      campuses: CampusInfo[];
+      batchName: string;
+      batchType: string;
+    }>('/api/xkfw/batches/enter', {
+      method: 'POST',
+      body: JSON.stringify({ batchCode }),
+    }),
+
+  syncCatalog: (
+    campuses: string[],
+    pools: Array<Exclude<CoursePoolType, 'MANUAL'>>,
+  ) =>
+    requestJson<{ snapshot: CatalogSnapshot }>('/api/xkfw/sync', {
+      method: 'POST',
+      body: JSON.stringify({ campuses, pools }),
+    }),
+
+  checkCapacity: (teachingClassId: string) =>
+    requestJson<{ teachingClassId: string; selectedCount: number; capacity: number }>(
+      `/api/xkfw/capacity/${encodeURIComponent(teachingClassId)}`,
+    ),
+};
