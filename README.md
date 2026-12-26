@@ -53,7 +53,17 @@
 - Node.js `>= 20`（推荐 22+）
 - pnpm `>= 9`
 
-### 安装与开发运行
+### 一键启动 WebUI（推荐）
+
+- **Windows**：直接双击根目录的 [`start.bat`](start.bat) 即可自动检测依赖、按需构建、启动本地只读服务并自动打开浏览器。
+  - 可选参数：
+    - `start.bat -Dev`：开发热重载模式（前端 `http://localhost:5173` + 代理 `127.0.0.1:18721`）
+    - `start.bat -Rebuild`：强制重新构建后启动
+    - `start.bat -Port 18888`：自定义监听端口（默认 `18721`，被占用时自动顺延）
+    - `start.bat -NoBrowser`：仅启动服务不自动打开浏览器
+- **macOS / Linux**：运行 `./start.sh`（支持 `--dev`、`--rebuild`、`--port <N>`、`--no-browser`）。
+
+### 手动安装与运行
 
 ```bash
 # 安装依赖
