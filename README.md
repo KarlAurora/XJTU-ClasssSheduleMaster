@@ -1,0 +1,2 @@
+# XJTU-ClasssSheduleMaster
+在西交正式选课之前模拟选课并预览可能的课表的工具
