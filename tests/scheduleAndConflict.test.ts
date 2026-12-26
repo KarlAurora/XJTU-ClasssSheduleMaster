@@ -172,6 +172,7 @@ describe('autoScheduler', () => {
         credit: c.credit,
         classType: c.classType,
         courseTypeName: c.courseTypeName,
+        courseNature: c.courseNature ?? 'unknown',
         departmentName: c.departmentName || '',
         classes: [c],
       });
@@ -241,6 +242,7 @@ describe('autoScheduler', () => {
         credit: 2,
         classType: 'FAWKC',
         courseTypeName: '跨选',
+        courseNature: 'cross_elective',
         departmentName: '',
         classes: [cls],
       };

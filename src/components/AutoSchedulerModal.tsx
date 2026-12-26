@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  COURSE_NATURE_META,
   COURSE_POOL_META,
   type CampusInfo,
   type CourseClass,
@@ -17,6 +18,7 @@ import {
   type SchedulerResult,
   type SchedulerSolution,
 } from '@shared/types';
+import { resolveCourseNature } from '@shared/courseClassification';
 import { solveSchedules } from '@shared/autoScheduler';
 
 interface AutoSchedulerModalProps {
@@ -74,6 +76,7 @@ export function AutoSchedulerModal({
           credit: c.credit,
           classType: c.classType,
           courseTypeName: c.courseTypeName,
+          courseNature: resolveCourseNature(c),
           departmentName: c.departmentName || '',
           classes: [c],
         });
@@ -306,7 +309,8 @@ export function AutoSchedulerModal({
                             {g.courseName}
                           </div>
                           <div className="text-[10.5px] text-slate-500">
-                            {meta.shortLabel} · {g.credit}分 · {g.classes.length}个班
+                            {COURSE_NATURE_META[g.courseNature].shortLabel} · {meta.shortLabel} ·{' '}
+                            {g.credit}分 · {g.classes.length}个班
                           </div>
                         </div>
                       </div>

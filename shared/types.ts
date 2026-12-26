@@ -1,6 +1,111 @@
 export type CoursePoolType = 'TJKC' | 'FANKC' | 'FAWKC' | 'XGXK' | 'TYKC' | 'MANUAL';
 
+export type CourseNature =
+  | 'major_required'
+  | 'major_elective'
+  | 'general_core'
+  | 'general_elective'
+  | 'public_required'
+  | 'cross_elective'
+  | 'unknown';
+
+export type CourseNatureSource = 'xkfw' | 'jwxt' | 'inferred' | 'manual';
+
+export type CourseDataSource = 'xkfw' | 'jwxt' | 'manual' | 'demo';
+
 export type SeasonSchedule = 'winter' | 'summer';
+
+export interface CourseNatureMeta {
+  code: CourseNature;
+  label: string;
+  shortLabel: string;
+  description: string;
+  isRequired: boolean;
+  color: string;
+  bgLight: string;
+  borderLight: string;
+  textDark: string;
+}
+
+export const COURSE_NATURE_META: Record<CourseNature, CourseNatureMeta> = {
+  major_required: {
+    code: 'major_required',
+    label: '专业必修',
+    shortLabel: '专必',
+    description: '专业核心课、学科大类基础必修及培养方案必选主干课',
+    isRequired: true,
+    color: '#1D4ED8',
+    bgLight: '#EFF6FF',
+    borderLight: '#93C5FD',
+    textDark: '#1E3A8A',
+  },
+  major_elective: {
+    code: 'major_elective',
+    label: '专业选修',
+    shortLabel: '专选',
+    description: '专业模块选修、专业方向选修及方案内专业任选/限选课',
+    isRequired: false,
+    color: '#0D9488',
+    bgLight: '#F0FDFA',
+    borderLight: '#99F6E4',
+    textDark: '#115E59',
+  },
+  general_core: {
+    code: 'general_core',
+    label: '通识核心',
+    shortLabel: '通核',
+    description: '基础通识类核心课（如人文/艺术/哲学/科学素养核心模块）',
+    isRequired: false,
+    color: '#7C3AED',
+    bgLight: '#F5F3FF',
+    borderLight: '#C4B5FD',
+    textDark: '#5B21B6',
+  },
+  general_elective: {
+    code: 'general_elective',
+    label: '通识选修',
+    shortLabel: '通选',
+    description: '基础通识类选修课、通识拓展课及钱学森学院特色课',
+    isRequired: false,
+    color: '#C026D3',
+    bgLight: '#FDF4FF',
+    borderLight: '#F0ABFC',
+    textDark: '#86198F',
+  },
+  public_required: {
+    code: 'public_required',
+    label: '公共必修',
+    shortLabel: '公必',
+    description: '公共基础必修课、思想政治理论课及公共体育必修课',
+    isRequired: true,
+    color: '#0284C7',
+    bgLight: '#F0F9FF',
+    borderLight: '#BAE6FD',
+    textDark: '#075985',
+  },
+  cross_elective: {
+    code: 'cross_elective',
+    label: '跨专业选修',
+    shortLabel: '跨选',
+    description: '方案外跨专业选修课或来自教务全校课表的提前跨选规划课',
+    isRequired: false,
+    color: '#D97706',
+    bgLight: '#FFFBEB',
+    borderLight: '#FCD34D',
+    textDark: '#92400E',
+  },
+  unknown: {
+    code: 'unknown',
+    label: '待细分性质',
+    shortLabel: '待分',
+    description: '教务/选课接口未提供明确必修/选修或核心/选修标识，可在详情中一键标注',
+    isRequired: false,
+    color: '#64748B',
+    bgLight: '#F8FAFC',
+    borderLight: '#CBD5E1',
+    textDark: '#475569',
+  },
+};
 
 export interface PoolMeta {
   code: CoursePoolType;
@@ -145,8 +250,14 @@ export interface CourseClass {
   credit: number;
   hours?: number;
   classType: CoursePoolType;   // TJKC / FANKC / FAWKC / XGXK / TYKC / MANUAL
-  courseTypeName: string;      // 如 "专业核心课" / "通识核心课" / "方案外跨选"
+  courseTypeName: string;      // 如 "专业核心必修" / "通识核心课" / "方案外跨选"
   courseTypeCode?: string;
+  courseNature?: CourseNature; // 结构化细分性质：专业必修/专业选修/通识核心/通识选修/公共必修/跨专业选修
+  courseNatureSource?: CourseNatureSource; // 性质来源：官方字段 / 启发式推断 / 手动标注
+  rawNatureLabel?: string;     // 上游返回的原始性质/类别文本（便于核对）
+  dataSource?: CourseDataSource; // 数据来源：xkfw选课系统 / jwxt全校课表 / manual / demo
+  sectionNumber?: string;      // 课序号 (KXH)
+  classGroup?: string;         // 上课班级 (SKBJ，跨选查看归属专业很有用)
   departmentName?: string;     // 开课学院
   campus: string;              // 校区代码，如 "1"
   campusName: string;          // 校区名，如 "兴庆校区"
@@ -169,6 +280,7 @@ export interface CourseGroup {
   credit: number;
   classType: CoursePoolType;
   courseTypeName: string;
+  courseNature: CourseNature;
   departmentName: string;
   classes: CourseClass[];
 }
@@ -195,6 +307,7 @@ export interface TrainingPlanEntry {
   courseName: string;
   credit: number;
   category: CoursePoolType;
+  courseNature?: CourseNature;
   required: boolean;           // true = 必修/计划必排, false = 选修/跨选意向
   completed?: boolean;         // 已往学期已修完（可选标记）
   note?: string;
@@ -229,6 +342,7 @@ export interface CreditSummary {
   crossSelect: number;// FAWKC + MANUAL
   general: number;    // XGXK
   byPool: Record<CoursePoolType, number>;
+  byNature: Record<CourseNature, number>;
   courseCount: number;
 }
 
@@ -243,6 +357,46 @@ export interface PlanAnalysis {
 export interface CampusInfo {
   code: string;
   name: string;
+}
+
+export interface TermOption {
+  code: string; // e.g. "2025-2026-2"
+  name: string; // e.g. "2025-2026学年 第二学期"
+}
+
+export interface DepartmentOption {
+  code: string;
+  name: string;
+}
+
+export interface ElectiveCategoryOption {
+  code: string;
+  name: string;
+}
+
+export interface SchoolCourseSearchParams {
+  termCode: string;
+  courseName?: string;
+  courseCode?: string;
+  teacher?: string;
+  departmentCode?: string;
+  className?: string;
+  campusCode?: string;
+  isPublicElective?: boolean | null;
+  electiveCategoryCode?: string;
+  weekday?: number;
+  startSection?: number;
+  endSection?: number;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface SchoolCourseSearchResult {
+  totalSize: number;
+  pageNumber: number;
+  pageSize: number;
+  termCode: string;
+  courses: CourseClass[];
 }
 
 export interface BatchInfo {

@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Clock,
   Filter,
+  Globe,
   MapPin,
   Plus,
   RefreshCw,
@@ -19,12 +20,15 @@ import {
   X,
 } from 'lucide-react';
 import {
+  COURSE_NATURE_META,
   COURSE_POOL_META,
   type CampusInfo,
   type CourseClass,
   type CourseGroup,
+  type CourseNature,
   type CoursePoolType,
 } from '@shared/types';
+import { resolveCourseNature } from '@shared/courseClassification';
 import { evaluateCandidateAgainstPlan } from '@shared/conflictEngine';
 import { dayLabel } from '@shared/scheduleParser';
 
@@ -48,9 +52,11 @@ interface CourseExplorerProps {
   onHoverClass: (cls: CourseClass | null) => void;
   onInspectClass: (cls: CourseClass) => void;
   onRefreshCapacity: (teachingClassId: string) => Promise<void>;
+  onOpenSchoolCourseSearch: () => void;
 }
 
 type PoolFilter = 'ALL' | 'PRESELECTED' | CoursePoolType;
+type NatureFilter = 'ALL' | CourseNature;
 
 const POOL_TABS: Array<{ key: PoolFilter; label: string }> = [
   { key: 'ALL', label: '全部' },
@@ -61,6 +67,17 @@ const POOL_TABS: Array<{ key: PoolFilter; label: string }> = [
   { key: 'TYKC', label: '体育' },
   { key: 'MANUAL', label: '自定义' },
   { key: 'PRESELECTED', label: '系统已选' },
+];
+
+const NATURE_TABS: Array<{ key: NatureFilter; label: string }> = [
+  { key: 'ALL', label: '全部性质' },
+  { key: 'major_required', label: '专业必修' },
+  { key: 'major_elective', label: '专业选修' },
+  { key: 'general_core', label: '通识核心' },
+  { key: 'general_elective', label: '通识选修' },
+  { key: 'public_required', label: '公共必修' },
+  { key: 'cross_elective', label: '跨专业选修' },
+  { key: 'unknown', label: '待细分' },
 ];
 
 export function CourseExplorer({
@@ -78,8 +95,10 @@ export function CourseExplorer({
   onHoverClass,
   onInspectClass,
   onRefreshCapacity,
+  onOpenSchoolCourseSearch,
 }: CourseExplorerProps) {
   const [poolFilter, setPoolFilter] = useState<PoolFilter>('ALL');
+  const [natureFilter, setNatureFilter] = useState<NatureFilter>('ALL');
   const [campusFilter, setCampusFilter] = useState<string>('ALL');
   const [onlyConflictFree, setOnlyConflictFree] = useState(false);
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
@@ -104,6 +123,29 @@ export function CourseExplorer({
     return counts;
   }, [allCourses]);
 
+  // 统计当前选课池下各细分性质课程数（便于精准区分专业必修/专业选修、通识核心/通识选修）
+  const natureCounts = useMemo(() => {
+    const counts: Record<NatureFilter, number> = {
+      ALL: 0,
+      major_required: 0,
+      major_elective: 0,
+      general_core: 0,
+      general_elective: 0,
+      public_required: 0,
+      cross_elective: 0,
+      unknown: 0,
+    };
+    for (const c of allCourses) {
+      if (poolFilter === 'PRESELECTED' && !c.isPreselected) continue;
+      if (poolFilter !== 'ALL' && poolFilter !== 'PRESELECTED' && c.classType !== poolFilter) {
+        continue;
+      }
+      counts.ALL++;
+      counts[resolveCourseNature(c)]++;
+    }
+    return counts;
+  }, [allCourses, poolFilter]);
+
   // 过滤并按课程归组
   const groups = useMemo(() => {
     const kw = searchKeyword.trim().toLowerCase();
@@ -113,6 +155,11 @@ export function CourseExplorer({
       if (poolFilter === 'PRESELECTED') {
         if (!c.isPreselected) continue;
       } else if (poolFilter !== 'ALL' && c.classType !== poolFilter) {
+        continue;
+      }
+
+      const nature = resolveCourseNature(c);
+      if (natureFilter !== 'ALL' && nature !== natureFilter) {
         continue;
       }
 
@@ -139,6 +186,8 @@ export function CourseExplorer({
           c.departmentName || '',
           c.teachingPlace,
           c.courseTypeName,
+          COURSE_NATURE_META[nature].label,
+          c.classGroup || '',
           c.campusName,
         ]
           .join(' ')
@@ -164,14 +213,15 @@ export function CourseExplorer({
           credit: c.credit,
           classType: c.classType,
           courseTypeName: c.courseTypeName,
+          courseNature: nature,
           departmentName: c.departmentName || '',
           classes: [c],
         });
       }
     }
 
-    // 排序：培养计划内/主修优先，其次按课程名
-    const order: Record<CoursePoolType, number> = {
+    // 排序：培养计划内/主修优先，同池内必修优先于选修，通识核心优先于通识选修
+    const poolOrder: Record<CoursePoolType, number> = {
       TJKC: 0,
       FANKC: 1,
       FAWKC: 2,
@@ -179,14 +229,35 @@ export function CourseExplorer({
       TYKC: 4,
       MANUAL: 5,
     };
+    const natureOrder: Record<CourseNature, number> = {
+      major_required: 0,
+      public_required: 1,
+      major_elective: 2,
+      general_core: 3,
+      general_elective: 4,
+      cross_elective: 5,
+      unknown: 6,
+    };
 
     return Array.from(map.values()).sort((a, b) => {
-      if (order[a.classType] !== order[b.classType]) {
-        return order[a.classType] - order[b.classType];
+      if (poolOrder[a.classType] !== poolOrder[b.classType]) {
+        return poolOrder[a.classType] - poolOrder[b.classType];
+      }
+      if (natureOrder[a.courseNature] !== natureOrder[b.courseNature]) {
+        return natureOrder[a.courseNature] - natureOrder[b.courseNature];
       }
       return a.courseName.localeCompare(b.courseName, 'zh-CN');
     });
-  }, [allCourses, poolFilter, campusFilter, slotFilter, searchKeyword, onlyConflictFree, selectedClasses]);
+  }, [
+    allCourses,
+    poolFilter,
+    natureFilter,
+    campusFilter,
+    slotFilter,
+    searchKeyword,
+    onlyConflictFree,
+    selectedClasses,
+  ]);
 
   const toggleExpand = (courseKey: string) => {
     setExpandedKeys((prev) => {
@@ -230,14 +301,19 @@ export function CourseExplorer({
           )}
         </div>
 
-        {/* 选课池分类标签 */}
+        {/* 选课池分类标签（始终保留「方案外跨选」以便第一轮快速进入全校跨选检索） */}
         <div className="flex flex-wrap gap-1">
-          {POOL_TABS.filter((t) => t.key === 'ALL' || poolCounts[t.key] > 0).map((tab) => {
+          {POOL_TABS.filter(
+            (t) => t.key === 'ALL' || t.key === 'FAWKC' || poolCounts[t.key] > 0,
+          ).map((tab) => {
             const active = poolFilter === tab.key;
             return (
               <button
                 key={tab.key}
-                onClick={() => setPoolFilter(tab.key)}
+                onClick={() => {
+                  setPoolFilter(tab.key);
+                  setNatureFilter('ALL');
+                }}
                 className={`px-2 py-1 rounded-md text-[11px] font-medium transition cursor-pointer flex items-center gap-1 ${
                   active
                     ? 'bg-blue-600 text-white shadow-2xs'
@@ -251,6 +327,43 @@ export function CourseExplorer({
                   }`}
                 >
                   {poolCounts[tab.key]}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* 课程性质细分标签：精准区分 专业必修 / 专业选修、通识核心 / 通识选修 */}
+        <div className="flex flex-wrap gap-1 pt-0.5">
+          {NATURE_TABS.filter((t) => t.key === 'ALL' || natureCounts[t.key] > 0).map((tab) => {
+            const active = natureFilter === tab.key;
+            const meta = tab.key === 'ALL' ? null : COURSE_NATURE_META[tab.key];
+            return (
+              <button
+                key={tab.key}
+                onClick={() => setNatureFilter(tab.key)}
+                style={
+                  active && meta
+                    ? { backgroundColor: meta.color, color: '#FFFFFF', borderColor: meta.color }
+                    : meta
+                      ? {
+                          backgroundColor: meta.bgLight,
+                          color: meta.textDark,
+                          borderColor: meta.borderLight,
+                        }
+                      : undefined
+                }
+                className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold border transition cursor-pointer flex items-center gap-1 ${
+                  !meta
+                    ? active
+                      ? 'bg-slate-800 text-white border-slate-800'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                    : 'hover:brightness-95'
+                }`}
+              >
+                <span>{tab.label}</span>
+                <span className="text-[9.5px] opacity-80 tabular-nums">
+                  {natureCounts[tab.key]}
                 </span>
               </button>
             );
@@ -306,16 +419,46 @@ export function CourseExplorer({
 
       {/* 归组课程列表 */}
       <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
-        {groups.length === 0 ? (
-          <div className="py-16 text-center px-4">
-            <p className="text-sm font-medium text-slate-500">没有符合筛选条件的课程</p>
-            <p className="text-xs text-slate-400 mt-1">
-              试试切换校区为「全部校区」、关闭「仅无冲突」或清空关键词
+        {/* 选课第一轮跨选提示条：当处于方案外跨选页签或跨选池为空时提供直达教务全校课表入口 */}
+        {(poolFilter === 'FAWKC' || poolCounts.FAWKC === 0) && (
+          <div className="p-2.5 rounded-xl bg-amber-50/90 border border-amber-200 text-[11.5px] text-amber-900 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold flex items-center gap-1.5">
+                <Globe className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                第一轮想提前排跨选课？
+              </span>
+              <button
+                onClick={onOpenSchoolCourseSearch}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold cursor-pointer shrink-0 transition"
+              >
+                查全校开课
+              </button>
+            </div>
+            <p className="text-[11px] text-amber-800/90 leading-relaxed">
+              选课系统第一轮通常不开放方案外跨选（FAWKC）。可直接从本科教务系统检索全校所有学院开课并导入此池提前排课，或在「导入导出」中合并其他专业同学的课表快照。
             </p>
+          </div>
+        )}
+
+        {groups.length === 0 ? (
+          <div className="py-12 text-center px-4 space-y-2">
+            <p className="text-sm font-medium text-slate-500">没有符合筛选条件的课程</p>
+            <p className="text-xs text-slate-400">
+              试试切换校区/课程性质、关闭「仅无冲突」，或检索教务全校开课添加跨选候选
+            </p>
+            <button
+              onClick={onOpenSchoolCourseSearch}
+              className="mt-1 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-semibold cursor-pointer"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>前往全校开课检索跨选课</span>
+            </button>
           </div>
         ) : (
           groups.map((group) => {
             const meta = COURSE_POOL_META[group.classType];
+            const natureMeta = COURSE_NATURE_META[group.courseNature];
+            const hasJwxtPreview = group.classes.some((c) => c.dataSource === 'jwxt');
             const selectedInGroup = group.classes.find((c) =>
               selectedClasses.some((s) => s.teachingClassId === c.teachingClassId),
             );
@@ -347,17 +490,32 @@ export function CourseExplorer({
                   </span>
 
                   <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-1.5 flex-wrap">
+                    <div className="flex items-center gap-1 flex-wrap">
                       <span
                         className="text-[10px] font-semibold px-1.5 py-0.5 rounded"
                         style={{
+                          backgroundColor: natureMeta.bgLight,
+                          color: natureMeta.textDark,
+                          border: `1px solid ${natureMeta.borderLight}`,
+                        }}
+                        title={group.courseTypeName || natureMeta.description}
+                      >
+                        {natureMeta.label}
+                      </span>
+                      <span
+                        className="text-[10px] font-medium px-1.5 py-0.5 rounded"
+                        style={{
                           backgroundColor: meta.bgLight,
                           color: meta.textDark,
-                          border: `1px solid ${meta.borderLight}`,
                         }}
                       >
                         {meta.shortLabel}
                       </span>
+                      {hasJwxtPreview && (
+                        <span className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded bg-amber-100/80 text-amber-800 border border-amber-200">
+                          教务跨选
+                        </span>
+                      )}
                       <span className="text-[13px] font-semibold text-slate-900 truncate">
                         {group.courseName}
                       </span>

@@ -11,16 +11,21 @@ import {
   Lock,
   MapPin,
   RefreshCw,
+  Tag,
   Trash2,
   Unlock,
   User,
+  Users,
   X,
 } from 'lucide-react';
 import {
+  COURSE_NATURE_META,
   COURSE_POOL_META,
   type CourseClass,
+  type CourseNature,
   type PlanSelection,
 } from '@shared/types';
+import { resolveCourseNature } from '@shared/courseClassification';
 import { evaluateCandidateAgainstPlan } from '@shared/conflictEngine';
 import { dayLabel } from '@shared/scheduleParser';
 
@@ -31,14 +36,26 @@ interface CourseDetailModalProps {
   selectionMeta: PlanSelection | undefined;
   inTrainingPlan: boolean;
   isLiveConnected: boolean;
+  manualNatureOverride?: CourseNature;
   onClose: () => void;
   onToggleClass: (cls: CourseClass) => void;
   onToggleLock: (teachingClassId: string) => void;
   onSetVolunteerRank: (teachingClassId: string, rank: string) => void;
   onToggleTrainingPlan: (cls: CourseClass) => void;
+  onSetCourseNature: (courseKey: string, nature: CourseNature | null) => void;
   onDeleteManualCourse?: (teachingClassId: string) => void;
+  onDeleteCrossCourse?: (teachingClassId: string) => void;
   onRefreshCapacity: (teachingClassId: string) => Promise<void>;
 }
+
+const EDITABLE_NATURES: CourseNature[] = [
+  'major_required',
+  'major_elective',
+  'general_core',
+  'general_elective',
+  'public_required',
+  'cross_elective',
+];
 
 export function CourseDetailModal({
   course,
@@ -47,12 +64,15 @@ export function CourseDetailModal({
   selectionMeta,
   inTrainingPlan,
   isLiveConnected,
+  manualNatureOverride,
   onClose,
   onToggleClass,
   onToggleLock,
   onSetVolunteerRank,
   onToggleTrainingPlan,
+  onSetCourseNature,
   onDeleteManualCourse,
+  onDeleteCrossCourse,
   onRefreshCapacity,
 }: CourseDetailModalProps) {
   const [refreshing, setRefreshing] = useState(false);
@@ -60,6 +80,8 @@ export function CourseDetailModal({
   if (!course) return null;
 
   const meta = COURSE_POOL_META[course.classType];
+  const resolvedNature = resolveCourseNature(course);
+  const natureMeta = COURSE_NATURE_META[resolvedNature];
   const isSelected = Boolean(selectionMeta);
   const siblings = allCourses.filter((c) => c.courseKey === course.courseKey);
 
@@ -84,22 +106,40 @@ export function CourseDetailModal({
         {/* 顶栏 */}
         <div className="px-5 py-4 border-b border-slate-100 flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 flex-wrap">
               <span
                 className="text-[11px] font-semibold px-2 py-0.5 rounded"
+                style={{
+                  backgroundColor: natureMeta.bgLight,
+                  color: natureMeta.textDark,
+                  border: `1px solid ${natureMeta.borderLight}`,
+                }}
+              >
+                {natureMeta.label}
+              </span>
+              <span
+                className="text-[11px] font-medium px-2 py-0.5 rounded"
                 style={{
                   backgroundColor: meta.bgLight,
                   color: meta.textDark,
                   border: `1px solid ${meta.borderLight}`,
                 }}
               >
-                {course.courseTypeName || meta.label}
+                {meta.label}
               </span>
+              {course.dataSource === 'jwxt' && (
+                <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                  教务全校课表 · 提前跨选
+                </span>
+              )}
               <span className="text-xs font-semibold text-slate-600 tabular-nums">
                 {course.credit} 学分
               </span>
               {course.courseNumber && (
-                <span className="text-xs font-mono text-slate-400">{course.courseNumber}</span>
+                <span className="text-xs font-mono text-slate-400">
+                  {course.courseNumber}
+                  {course.sectionNumber ? `-${course.sectionNumber}` : ''}
+                </span>
               )}
             </div>
             <h2 className="text-lg font-bold text-slate-900 mt-1">{course.courseName}</h2>
@@ -157,7 +197,7 @@ export function CourseDetailModal({
                       : ''}
                   </div>
                 </div>
-                {isLiveConnected && course.classType !== 'MANUAL' && (
+                {isLiveConnected && course.classType !== 'MANUAL' && course.dataSource !== 'jwxt' && (
                   <button
                     onClick={handleRefresh}
                     className="p-1 rounded-md text-blue-600 hover:bg-blue-50 cursor-pointer"
@@ -167,6 +207,63 @@ export function CourseDetailModal({
                   </button>
                 )}
               </div>
+            </div>
+            {course.classGroup && (
+              <div className="col-span-2 flex items-center gap-2 text-slate-700 pt-1 border-t border-slate-200/70">
+                <Users className="w-4 h-4 text-slate-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[10.5px] text-slate-400">面向行政班 / 归属专业</div>
+                  <div className="font-medium truncate">{course.classGroup}</div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 课程细分性质核对与手动标注（解决接口未提供细分性质或需按本专业培养方案校正的问题） */}
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                <Tag className="w-3.5 h-3.5 text-slate-500" />
+                <span>课程性质细分（同门课所有班同步生效）</span>
+              </span>
+              <span className="text-[10.5px] text-slate-500">
+                原始标注：{course.rawNatureLabel || course.courseTypeName || '系统未提供'}
+                {manualNatureOverride ? ' · 已手动校正' : ''}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {EDITABLE_NATURES.map((nat) => {
+                const nm = COURSE_NATURE_META[nat];
+                const active = resolvedNature === nat;
+                return (
+                  <button
+                    key={nat}
+                    type="button"
+                    onClick={() => onSetCourseNature(course.courseKey, nat)}
+                    style={
+                      active
+                        ? { backgroundColor: nm.color, color: '#FFFFFF', borderColor: nm.color }
+                        : {
+                            backgroundColor: nm.bgLight,
+                            color: nm.textDark,
+                            borderColor: nm.borderLight,
+                          }
+                    }
+                    className="px-2 py-1 rounded-lg text-[11px] font-semibold border transition cursor-pointer hover:brightness-95"
+                  >
+                    {nm.label}
+                  </button>
+                );
+              })}
+              {manualNatureOverride && (
+                <button
+                  type="button"
+                  onClick={() => onSetCourseNature(course.courseKey, null)}
+                  className="px-2 py-1 rounded-lg text-[11px] font-medium text-slate-500 bg-white border border-slate-200 hover:bg-slate-100 cursor-pointer"
+                >
+                  恢复默认
+                </button>
+              )}
             </div>
           </div>
 
@@ -361,6 +458,19 @@ export function CourseDetailModal({
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>删除自定义课</span>
+              </button>
+            )}
+
+            {course.dataSource === 'jwxt' && onDeleteCrossCourse && (
+              <button
+                onClick={() => {
+                  onDeleteCrossCourse(course.teachingClassId);
+                  onClose();
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>移出跨选候选</span>
               </button>
             )}
           </div>

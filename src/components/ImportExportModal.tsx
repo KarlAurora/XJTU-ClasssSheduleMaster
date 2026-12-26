@@ -3,24 +3,33 @@ import {
   Calendar,
   Download,
   FileJson,
+  GitMerge,
   ImageDown,
   Rocket,
   RotateCcw,
+  ShieldCheck,
   Upload,
   X,
 } from 'lucide-react';
 import type {
   CatalogSnapshot,
   CourseClass,
+  CoursePoolType,
   SchedulePlan,
   SeasonSchedule,
+  TrainingPlanEntry,
 } from '@shared/types';
 import {
   exportToCourseGeniusConfig,
   exportToICS,
+  sanitizeCourseClass,
+  sanitizeFilename,
+  sanitizeSnapshotForSharing,
   validateCatalogSnapshot,
 } from '@shared/exporters';
-import type { PersistedWorkspace } from '../lib/storage';
+import { sanitizeNatureOverrides, type PersistedWorkspace } from '../lib/storage';
+
+const MAX_IMPORT_FILE_BYTES = 20 * 1024 * 1024; // 20 MB 安全上限
 
 interface ImportExportModalProps {
   open: boolean;
@@ -32,6 +41,7 @@ interface ImportExportModalProps {
   onExportPng: () => void;
   onUpdateTermStartMonday: (date: string) => void;
   onImportSnapshot: (snapshot: CatalogSnapshot) => void;
+  onMergeCrossSnapshot: (snapshot: CatalogSnapshot) => void;
   onImportWorkspace: (ws: PersistedWorkspace) => void;
   onResetToDemo: () => void;
 }
@@ -46,6 +56,129 @@ function downloadTextFile(filename: string, content: string, mime = 'application
   URL.revokeObjectURL(url);
 }
 
+function sanitizeWorkspaceImport(raw: unknown): PersistedWorkspace {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('不是有效的完整工作区备份文件');
+  }
+  const obj = raw as Record<string, unknown>;
+  const catalog = validateCatalogSnapshot(obj.catalog);
+
+  const crossSelectCourses = Array.isArray(obj.crossSelectCourses)
+    ? obj.crossSelectCourses
+        .slice(0, 5000)
+        .map(sanitizeCourseClass)
+        .filter((c): c is CourseClass => Boolean(c))
+    : [];
+
+  const manualCourses = Array.isArray(obj.manualCourses)
+    ? obj.manualCourses
+        .slice(0, 500)
+        .map(sanitizeCourseClass)
+        .filter((c): c is CourseClass => Boolean(c))
+    : [];
+
+  const rawPlans = Array.isArray(obj.plans) ? obj.plans.slice(0, 50) : [];
+  const plans: SchedulePlan[] = rawPlans
+    .map((p, idx) => {
+      if (!p || typeof p !== 'object' || Array.isArray(p)) return null;
+      const pr = p as Record<string, unknown>;
+      const id = typeof pr.id === 'string' && pr.id.trim() ? pr.id.trim().slice(0, 64) : `plan-${idx + 1}`;
+      const name = typeof pr.name === 'string' && pr.name.trim() ? pr.name.trim().slice(0, 60) : `方案 ${idx + 1}`;
+      const rawSels = Array.isArray(pr.selections) ? pr.selections.slice(0, 200) : [];
+      const selections = rawSels
+        .map((s) => {
+          if (!s || typeof s !== 'object' || Array.isArray(s)) return null;
+          const sr = s as Record<string, unknown>;
+          const tid = typeof sr.teachingClassId === 'string' ? sr.teachingClassId.trim().slice(0, 100) : '';
+          if (!tid) return null;
+          return {
+            teachingClassId: tid,
+            locked: Boolean(sr.locked),
+            volunteerRank: typeof sr.volunteerRank === 'string' ? sr.volunteerRank.slice(0, 16) : '',
+            note: typeof sr.note === 'string' ? sr.note.slice(0, 200) : undefined,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+      return {
+        id,
+        name,
+        description: typeof pr.description === 'string' ? pr.description.slice(0, 200) : undefined,
+        createdAt: typeof pr.createdAt === 'string' ? pr.createdAt.slice(0, 40) : new Date().toISOString(),
+        updatedAt: typeof pr.updatedAt === 'string' ? pr.updatedAt.slice(0, 40) : new Date().toISOString(),
+        selections,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+  if (plans.length === 0) {
+    throw new Error('工作区备份缺少有效的排课方案列表');
+  }
+
+  const validPools = new Set<CoursePoolType>(['TJKC', 'FANKC', 'FAWKC', 'XGXK', 'TYKC', 'MANUAL']);
+  const trainingPlan: TrainingPlanEntry[] = Array.isArray(obj.trainingPlan)
+    ? obj.trainingPlan
+        .slice(0, 500)
+        .map((t) => {
+          if (!t || typeof t !== 'object' || Array.isArray(t)) return null;
+          const tr = t as Record<string, unknown>;
+          const courseKey = typeof tr.courseKey === 'string' ? tr.courseKey.trim().slice(0, 120) : '';
+          const courseName = typeof tr.courseName === 'string' ? tr.courseName.trim().slice(0, 140) : '';
+          if (!courseKey || !courseName) return null;
+          const cat = typeof tr.category === 'string' && validPools.has(tr.category as CoursePoolType)
+            ? (tr.category as CoursePoolType)
+            : 'TJKC';
+          return {
+            courseKey,
+            courseNumber: typeof tr.courseNumber === 'string' ? tr.courseNumber.slice(0, 40) : '',
+            courseName,
+            credit: typeof tr.credit === 'number' && Number.isFinite(tr.credit) ? Math.max(0, Math.min(30, tr.credit)) : 0,
+            category: cat,
+            required: Boolean(tr.required),
+            completed: Boolean(tr.completed),
+            note: typeof tr.note === 'string' ? tr.note.slice(0, 200) : undefined,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x))
+    : [];
+
+  const activePlanId =
+    typeof obj.activePlanId === 'string' && plans.some((p) => p.id === obj.activePlanId)
+      ? obj.activePlanId
+      : plans[0].id;
+
+  const rawGoal = (obj.creditGoal && typeof obj.creditGoal === 'object' ? obj.creditGoal : {}) as Record<
+    string,
+    unknown
+  >;
+  const toSafeCredit = (v: unknown, def: number) =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 60 ? v : def;
+
+  const termStart =
+    typeof obj.termStartMonday === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.termStartMonday)
+      ? obj.termStartMonday
+      : '2026-03-02';
+
+  return {
+    version: 2,
+    catalog,
+    crossSelectCourses,
+    manualCourses,
+    natureOverrides: sanitizeNatureOverrides(obj.natureOverrides),
+    plans,
+    activePlanId,
+    trainingPlan,
+    creditGoal: {
+      minCredits: toSafeCredit(rawGoal.minCredits, 16),
+      targetCredits: toSafeCredit(rawGoal.targetCredits, 22),
+      maxCredits: toSafeCredit(rawGoal.maxCredits, 28),
+    },
+    season: obj.season === 'summer' ? 'summer' : 'winter',
+    showWeekend: Boolean(obj.showWeekend),
+    termStartMonday: termStart,
+  };
+}
+
 export function ImportExportModal({
   open,
   workspace,
@@ -56,11 +189,14 @@ export function ImportExportModal({
   onExportPng,
   onUpdateTermStartMonday,
   onImportSnapshot,
+  onMergeCrossSnapshot,
   onImportWorkspace,
   onResetToDemo,
 }: ImportExportModalProps) {
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [anonymizeSnapshot, setAnonymizeSnapshot] = useState(true);
   const snapshotInputRef = useRef<HTMLInputElement>(null);
+  const mergeCrossInputRef = useRef<HTMLInputElement>(null);
   const workspaceInputRef = useRef<HTMLInputElement>(null);
 
   if (!open) return null;
@@ -76,8 +212,9 @@ export function ImportExportModal({
       workspace.termStartMonday,
       workspace.season as SeasonSchedule,
     );
-    downloadTextFile(`${activePlan.name}.ics`, ics, 'text/calendar');
-    setFeedback({ type: 'ok', text: `已导出「${activePlan.name}.ics」，可直接导入系统日历或 WakeUp 课程表` });
+    const fname = `${sanitizeFilename(activePlan.name, 'schedule')}.ics`;
+    downloadTextFile(fname, ics, 'text/calendar');
+    setFeedback({ type: 'ok', text: `已导出「${fname}」，可直接导入系统日历或 WakeUp 课程表` });
   };
 
   const handleExportCourseGenius = () => {
@@ -94,13 +231,16 @@ export function ImportExportModal({
   };
 
   const handleExportSnapshot = () => {
-    downloadTextFile(
-      `xjtu-catalog-${workspace.catalog.batchCode || 'snapshot'}.json`,
-      JSON.stringify(workspace.catalog, null, 2),
-    );
+    const payload = anonymizeSnapshot
+      ? sanitizeSnapshotForSharing(workspace.catalog)
+      : workspace.catalog;
+    const fname = `xjtu-catalog-${sanitizeFilename(workspace.catalog.batchCode || 'snapshot')}.json`;
+    downloadTextFile(fname, JSON.stringify(payload, null, 2));
     setFeedback({
       type: 'ok',
-      text: `已导出离线课程池快照（共 ${workspace.catalog.courses.length} 个教学班），断网也能随时规划或分享给同学`,
+      text: anonymizeSnapshot
+        ? `已脱敏导出离线课程池快照（共 ${payload.courses.length} 个教学班，已隐藏学号与个人已选）`
+        : `已导出离线课程池快照（共 ${payload.courses.length} 个教学班）`,
     });
   };
 
@@ -109,20 +249,39 @@ export function ImportExportModal({
       `xjtu-schedule-backup-${new Date().toISOString().slice(0, 10)}.json`,
       JSON.stringify(workspace, null, 2),
     );
-    setFeedback({ type: 'ok', text: '已导出完整工作区存档（含所有多套模拟方案与培养计划）' });
+    setFeedback({ type: 'ok', text: '已导出完整工作区存档（含所有多套模拟方案、跨选候选与培养计划）' });
   };
 
-  const handleReadSnapshot = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const readJsonFileSafely = async (file: File): Promise<unknown> => {
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      throw new Error('导入文件过大（超过 20MB 安全限制）');
+    }
+    const text = await file.text();
+    return JSON.parse(text);
+  };
+
+  const handleReadSnapshot = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    mode: 'replace' | 'merge-cross',
+  ) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const text = await file.text();
-      const snapshot = validateCatalogSnapshot(JSON.parse(text));
-      onImportSnapshot(snapshot);
-      setFeedback({
-        type: 'ok',
-        text: `成功导入课程快照「${snapshot.termLabel}」（共 ${snapshot.courses.length} 个教学班）`,
-      });
+      const parsed = await readJsonFileSafely(file);
+      const snapshot = validateCatalogSnapshot(parsed);
+      if (mode === 'merge-cross') {
+        onMergeCrossSnapshot(snapshot);
+        setFeedback({
+          type: 'ok',
+          text: `已将快照「${snapshot.termLabel}」中的课程合并为跨选候选（不影响本专业原目录与已排课表）`,
+        });
+      } else {
+        onImportSnapshot(snapshot);
+        setFeedback({
+          type: 'ok',
+          text: `成功导入课程快照「${snapshot.termLabel}」（共 ${snapshot.courses.length} 个教学班）`,
+        });
+      }
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -137,13 +296,10 @@ export function ImportExportModal({
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as PersistedWorkspace;
-      if (!parsed.catalog || !Array.isArray(parsed.plans) || parsed.plans.length === 0) {
-        throw new Error('不是有效的完整工作区备份文件');
-      }
-      onImportWorkspace(parsed);
-      setFeedback({ type: 'ok', text: `成功恢复工作区备份（包含 ${parsed.plans.length} 套方案）` });
+      const parsed = await readJsonFileSafely(file);
+      const safeWs = sanitizeWorkspaceImport(parsed);
+      onImportWorkspace(safeWs);
+      setFeedback({ type: 'ok', text: `成功恢复工作区备份（包含 ${safeWs.plans.length} 套方案）` });
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -167,7 +323,7 @@ export function ImportExportModal({
           <div>
             <h2 className="text-base font-bold text-slate-900">导入与导出中心</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              导出高清课表图 / 系统日历 / 抢课配置，或保存离线课程快照
+              导出高清课表图 / 系统日历 / 抢课配置，或保存与合并离线课程快照
             </p>
           </div>
           <button
@@ -248,9 +404,9 @@ export function ImportExportModal({
             </div>
           </div>
 
-          {/* 离线课程快照与备份 */}
+          {/* 离线课程快照与跨专业拼课合并 */}
           <div className="space-y-2 pt-2 border-t border-slate-100">
-            <div className="text-xs font-bold text-slate-700">离线课程池快照 & 完整存档</div>
+            <div className="text-xs font-bold text-slate-700">离线课程池快照 & 跨专业快照拼课</div>
             <div className="grid sm:grid-cols-2 gap-2.5">
               <div className="p-3.5 rounded-xl border border-slate-200 space-y-2">
                 <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
@@ -258,42 +414,70 @@ export function ImportExportModal({
                   <span>课程池快照 JSON</span>
                 </div>
                 <p className="text-[11px] text-slate-500">
-                  保存从 xkfw 拉取的全校开课数据，离线排课或分享给同专业同学
+                  保存课表快照离线排课，或将其他专业同学的快照「合并为跨选候选」
                 </p>
-                <div className="flex gap-2">
+                <label className="flex items-center gap-1.5 text-[11px] text-emerald-800 bg-emerald-50/70 px-2 py-1 rounded-md border border-emerald-200/70 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={anonymizeSnapshot}
+                    onChange={(e) => setAnonymizeSnapshot(e.target.checked)}
+                    className="rounded border-emerald-300 text-emerald-600"
+                  />
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span>导出脱敏（隐藏学号与个人已选）</span>
+                </label>
+                <div className="flex gap-1.5">
                   <button
                     onClick={handleExportSnapshot}
                     className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    导出快照
+                    导出
                   </button>
                   <button
                     onClick={() => snapshotInputRef.current?.click()}
                     className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-xs font-semibold text-blue-700 cursor-pointer"
+                    title="用新快照替换当前主目录"
                   >
                     <Upload className="w-3.5 h-3.5" />
-                    导入快照
+                    导入替换
                   </button>
-                  <input
-                    ref={snapshotInputRef}
-                    type="file"
-                    accept=".json"
-                    className="hidden"
-                    onChange={handleReadSnapshot}
-                  />
                 </div>
+                <button
+                  onClick={() => mergeCrossInputRef.current?.click()}
+                  className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-xs font-semibold text-amber-800 cursor-pointer"
+                  title="把其他专业同学分享的快照课程追加到方案外跨选池，不覆盖你的本专业课表"
+                >
+                  <GitMerge className="w-3.5 h-3.5" />
+                  <span>合并同学快照为跨选候选</span>
+                </button>
+                <input
+                  ref={snapshotInputRef}
+                  type="file"
+                  accept=".json"
+                  className="hidden"
+                  onChange={(e) => void handleReadSnapshot(e, 'replace')}
+                />
+                <input
+                  ref={mergeCrossInputRef}
+                  type="file"
+                  accept=".json"
+                  className="hidden"
+                  onChange={(e) => void handleReadSnapshot(e, 'merge-cross')}
+                />
               </div>
 
-              <div className="p-3.5 rounded-xl border border-slate-200 space-y-2">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
-                  <FileJson className="w-4 h-4 text-blue-600" />
-                  <span>完整规划存档</span>
+              <div className="p-3.5 rounded-xl border border-slate-200 space-y-2 flex flex-col justify-between">
+                <div className="space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                    <FileJson className="w-4 h-4 text-blue-600" />
+                    <span>完整规划存档</span>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    包含全部多套模拟方案、志愿标注、教务跨选候选、手动性质标注与培养计划清单
+                  </p>
                 </div>
-                <p className="text-[11px] text-slate-500">
-                  包含全部多套模拟方案、志愿标注、自定义课程与培养计划清单
-                </p>
-                <div className="flex gap-2">
+                <div className="flex gap-2 pt-2">
                   <button
                     onClick={handleExportWorkspace}
                     className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
@@ -313,7 +497,7 @@ export function ImportExportModal({
                     type="file"
                     accept=".json"
                     className="hidden"
-                    onChange={handleReadWorkspace}
+                    onChange={(e) => void handleReadWorkspace(e)}
                   />
                 </div>
               </div>

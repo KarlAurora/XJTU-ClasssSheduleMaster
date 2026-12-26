@@ -1,11 +1,44 @@
 import type {
+  CampusInfo,
   CatalogSnapshot,
   CourseClass,
+  CourseDataSource,
+  CourseNature,
+  CourseNatureSource,
+  CoursePoolType,
   PlanSelection,
   SeasonSchedule,
+  TeachingSession,
 } from './types.js';
 import { XJTU_BELL_SCHEDULE } from './types.js';
+import { classifyCourseNature } from './courseClassification.js';
 import { hasTimeConflict } from './conflictEngine.js';
+import { formatLocationsSummary, formatSessionsSummary, formatWeeks } from './scheduleParser.js';
+
+const VALID_POOL_TYPES = new Set<CoursePoolType>([
+  'TJKC',
+  'FANKC',
+  'FAWKC',
+  'XGXK',
+  'TYKC',
+  'MANUAL',
+]);
+
+const VALID_NATURES = new Set<CourseNature>([
+  'major_required',
+  'major_elective',
+  'general_core',
+  'general_elective',
+  'public_required',
+  'cross_elective',
+  'unknown',
+]);
+
+const VALID_DATA_SOURCES = new Set<CourseDataSource>(['xkfw', 'jwxt', 'manual', 'demo']);
+const VALID_NATURE_SOURCES = new Set<CourseNatureSource>(['xkfw', 'jwxt', 'inferred', 'manual']);
+
+const MAX_SNAPSHOT_COURSES = 20000;
+const MAX_SESSIONS_PER_COURSE = 24;
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -17,6 +50,20 @@ function escapeICS(text: string): string {
     .replace(/;/g, '\\;')
     .replace(/,/g, '\\,')
     .replace(/\r?\n/g, '\\n');
+}
+
+function sanitizeICSIdentifier(text: string): string {
+  return text.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120) || 'course';
+}
+
+export function sanitizeFilename(name: string, fallback = 'schedule'): string {
+  const cleaned = name
+    .replace(/[\\/:*?"<>|\x00-\x1F]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^\.+/, '')
+    .trim()
+    .slice(0, 80);
+  return cleaned || fallback;
 }
 
 function formatICSDateTime(date: Date, hhmm: string): string {
@@ -50,6 +97,7 @@ export function exportToICS(
 
   let seq = 0;
   for (const c of classes) {
+    const safeId = sanitizeICSIdentifier(c.teachingClassId);
     for (const s of c.sessions) {
       const startTime = bell[s.startPeriod - 1]?.start ?? '08:00';
       const endTime = bell[s.endPeriod - 1]?.end ?? '09:50';
@@ -60,7 +108,7 @@ export function exportToICS(
         const eventDate = new Date(baseMonday.getTime());
         eventDate.setDate(baseMonday.getDate() + offsetDays);
 
-        const uid = `${c.teachingClassId}-w${week}-d${s.dayOfWeek}-p${s.startPeriod}-${seq}@xjtu-schedule-master`;
+        const uid = `${safeId}-w${week}-d${s.dayOfWeek}-p${s.startPeriod}-${seq}@xjtu-schedule-master`;
         const desc = [
           `教师: ${c.teacherName || '待定'}`,
           `教学班号: ${c.teachingClassId}`,
@@ -142,25 +190,206 @@ export function exportToCourseGeniusConfig(
   return { course, delcourses };
 }
 
+/**
+ * 脱敏导出课程池快照：移除学号、个人已选列表及预置标记，安全分享给同学。
+ */
+export function sanitizeSnapshotForSharing(snapshot: CatalogSnapshot): CatalogSnapshot {
+  return {
+    ...snapshot,
+    studentCode: undefined,
+    selectedIds: [],
+    courses: snapshot.courses.map((c) => ({
+      ...c,
+      isPreselected: false,
+    })),
+  };
+}
+
+function asSafeStr(v: unknown, maxLen: number): string {
+  if (typeof v !== 'string') return '';
+  return v.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').trim().slice(0, maxLen);
+}
+
+function asSafeOptNumber(v: unknown, min: number, max: number): number | undefined {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
+  if (v < min || v > max) return undefined;
+  return v;
+}
+
+function sanitizeTeachingSession(raw: unknown): TeachingSession | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const day = Number(obj.dayOfWeek);
+  const startP = Number(obj.startPeriod);
+  const endP = Number(obj.endPeriod);
+  if (!Number.isInteger(day) || day < 1 || day > 7) return null;
+  if (!Number.isInteger(startP) || startP < 1 || startP > 11) return null;
+  const safeEnd = Number.isInteger(endP) ? Math.max(startP, Math.min(11, endP)) : startP;
+
+  const rawWeeks = Array.isArray(obj.weeks) ? obj.weeks : [];
+  const weeks = Array.from(
+    new Set(
+      rawWeeks
+        .map((w) => Number(w))
+        .filter((w) => Number.isInteger(w) && w >= 1 && w <= 30),
+    ),
+  ).sort((a, b) => a - b);
+
+  if (weeks.length === 0) return null;
+
+  return {
+    dayOfWeek: day,
+    startPeriod: startP,
+    endPeriod: safeEnd,
+    weeks,
+    weekText: asSafeStr(obj.weekText, 64) || formatWeeks(weeks),
+    location: asSafeStr(obj.location, 120),
+  };
+}
+
+export function sanitizeCourseClass(raw: unknown): CourseClass | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+
+  const teachingClassId = asSafeStr(obj.teachingClassId, 100);
+  const courseName = asSafeStr(obj.courseName, 140);
+  if (!teachingClassId || !courseName) return null;
+
+  const rawPool = asSafeStr(obj.classType, 16) as CoursePoolType;
+  const classType: CoursePoolType = VALID_POOL_TYPES.has(rawPool) ? rawPool : 'FAWKC';
+
+  const courseNumber = asSafeStr(obj.courseNumber, 40);
+  const courseKey =
+    asSafeStr(obj.courseKey, 120) ||
+    (courseNumber ? `${courseNumber}::NO` : `${courseName}::${classType}`);
+
+  const rawSessions = Array.isArray(obj.sessions) ? obj.sessions.slice(0, MAX_SESSIONS_PER_COURSE) : [];
+  const sessions = rawSessions
+    .map(sanitizeTeachingSession)
+    .filter((s): s is TeachingSession => Boolean(s));
+
+  const courseTypeName = asSafeStr(obj.courseTypeName, 80) || classType;
+  const courseTypeCode = asSafeStr(obj.courseTypeCode, 32) || undefined;
+  const rawNatureLabel = asSafeStr(obj.rawNatureLabel, 100) || undefined;
+  const rawDataSource = asSafeStr(obj.dataSource, 16) as CourseDataSource;
+  const dataSource = VALID_DATA_SOURCES.has(rawDataSource) ? rawDataSource : undefined;
+
+  const rawNature = asSafeStr(obj.courseNature, 32) as CourseNature;
+  const rawNatureSource = asSafeStr(obj.courseNatureSource, 16) as CourseNatureSource;
+
+  let courseNature: CourseNature;
+  let courseNatureSource: CourseNatureSource;
+  if (VALID_NATURES.has(rawNature)) {
+    courseNature = rawNature;
+    courseNatureSource = VALID_NATURE_SOURCES.has(rawNatureSource) ? rawNatureSource : 'inferred';
+  } else {
+    const classified = classifyCourseNature({
+      classType,
+      courseTypeName,
+      courseTypeCode,
+      courseNatureName: rawNatureLabel,
+      courseNumber,
+      courseName,
+      fromJwxt: dataSource === 'jwxt',
+    });
+    courseNature = classified.nature;
+    courseNatureSource = classified.source;
+  }
+
+  const campus = asSafeStr(obj.campus, 16) || '1';
+  const campusName = asSafeStr(obj.campusName, 40) || campus;
+  const teachingPlace = asSafeStr(obj.teachingPlace, 200) || formatLocationsSummary(sessions);
+  const classTime = asSafeStr(obj.classTime, 240) || formatSessionsSummary(sessions);
+
+  return {
+    teachingClassId,
+    courseNumber,
+    courseKey,
+    courseName,
+    teacherName: asSafeStr(obj.teacherName, 80),
+    credit: asSafeOptNumber(obj.credit, 0, 30) ?? 0,
+    hours: asSafeOptNumber(obj.hours, 0, 500),
+    classType,
+    courseTypeName,
+    courseTypeCode,
+    courseNature,
+    courseNatureSource,
+    rawNatureLabel,
+    dataSource,
+    sectionNumber: asSafeStr(obj.sectionNumber, 24) || undefined,
+    classGroup: asSafeStr(obj.classGroup, 160) || undefined,
+    departmentName: asSafeStr(obj.departmentName, 80) || undefined,
+    campus,
+    campusName,
+    sportName: asSafeStr(obj.sportName, 40) || undefined,
+    teachingPlace,
+    classTime,
+    sessions,
+    capacity: asSafeOptNumber(obj.capacity, 0, 10000),
+    selectedCount: asSafeOptNumber(obj.selectedCount, 0, 10000),
+    firstVolunteerCount: asSafeOptNumber(obj.firstVolunteerCount, 0, 50000),
+    isPreselected: Boolean(obj.isPreselected),
+    conflictDesc: asSafeStr(obj.conflictDesc, 160) || undefined,
+    remark: asSafeStr(obj.remark, 300) || undefined,
+  };
+}
+
 export function validateCatalogSnapshot(raw: unknown): CatalogSnapshot {
-  if (!raw || typeof raw !== 'object') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('快照文件格式无效：不是有效的 JSON 对象');
   }
   const obj = raw as Record<string, unknown>;
   if (!Array.isArray(obj.courses)) {
     throw new Error('快照文件缺少 courses 课程数组');
   }
+  if (obj.courses.length > MAX_SNAPSHOT_COURSES) {
+    throw new Error(`快照课程数量超过安全上限 (${MAX_SNAPSHOT_COURSES})`);
+  }
+
+  const courses: CourseClass[] = [];
+  const seenIds = new Set<string>();
+  for (const item of obj.courses) {
+    const clean = sanitizeCourseClass(item);
+    if (!clean || seenIds.has(clean.teachingClassId)) continue;
+    seenIds.add(clean.teachingClassId);
+    courses.push(clean);
+  }
+
+  const campuses: CampusInfo[] = Array.isArray(obj.campuses)
+    ? obj.campuses
+        .slice(0, 30)
+        .map((cp) => {
+          if (!cp || typeof cp !== 'object') return null;
+          const r = cp as Record<string, unknown>;
+          const code = asSafeStr(r.code, 16);
+          const name = asSafeStr(r.name, 40);
+          return code && name ? { code, name } : null;
+        })
+        .filter((x): x is CampusInfo => Boolean(x))
+    : [];
+
+  const selectedIds = Array.isArray(obj.selectedIds)
+    ? Array.from(
+        new Set(
+          obj.selectedIds
+            .slice(0, 200)
+            .map((id) => asSafeStr(id, 100))
+            .filter(Boolean),
+        ),
+      )
+    : [];
+
   return {
-    version: typeof obj.version === 'number' ? obj.version : 1,
-    exportedAt: typeof obj.exportedAt === 'string' ? obj.exportedAt : new Date().toISOString(),
+    version: typeof obj.version === 'number' && Number.isFinite(obj.version) ? obj.version : 1,
+    exportedAt: asSafeStr(obj.exportedAt, 40) || new Date().toISOString(),
     source: 'snapshot',
-    termLabel: typeof obj.termLabel === 'string' ? obj.termLabel : '导入快照',
-    batchCode: typeof obj.batchCode === 'string' ? obj.batchCode : undefined,
-    batchName: typeof obj.batchName === 'string' ? obj.batchName : undefined,
-    studentCode: typeof obj.studentCode === 'string' ? obj.studentCode : undefined,
-    defaultCampus: typeof obj.defaultCampus === 'string' ? obj.defaultCampus : '1',
-    campuses: Array.isArray(obj.campuses) ? (obj.campuses as CatalogSnapshot['campuses']) : [],
-    courses: obj.courses as CourseClass[],
-    selectedIds: Array.isArray(obj.selectedIds) ? (obj.selectedIds as string[]) : [],
+    termLabel: asSafeStr(obj.termLabel, 100) || '导入快照',
+    batchCode: asSafeStr(obj.batchCode, 64) || undefined,
+    batchName: asSafeStr(obj.batchName, 120) || undefined,
+    studentCode: asSafeStr(obj.studentCode, 32) || undefined,
+    defaultCampus: asSafeStr(obj.defaultCampus, 16) || '1',
+    campuses,
+    courses,
+    selectedIds,
   };
 }

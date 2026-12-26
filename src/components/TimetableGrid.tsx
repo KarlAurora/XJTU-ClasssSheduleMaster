@@ -11,6 +11,7 @@ import {
   Snowflake,
 } from 'lucide-react';
 import {
+  COURSE_NATURE_META,
   COURSE_POOL_META,
   XJTU_BELL_SCHEDULE,
   type CourseClass,
@@ -18,6 +19,7 @@ import {
   type PlanSelection,
   type SeasonSchedule,
 } from '@shared/types';
+import { resolveCourseNature } from '@shared/courseClassification';
 import { DAY_LABELS, dayLabel, formatWeeks } from '@shared/scheduleParser';
 import { checkSessionOverlap } from '@shared/conflictEngine';
 import type { SlotFilter } from './CourseExplorer';
@@ -571,6 +573,8 @@ export function TimetableGrid({
                   {/* 课程卡片叠加层 */}
                   {dayBlocks.map((block) => {
                     const meta = COURSE_POOL_META[block.cls.classType];
+                    const nature = resolveCourseNature(block.cls);
+                    const natureMeta = COURSE_NATURE_META[nature];
                     const selMeta = selectionMetaMap.get(block.cls.teachingClassId);
                     const topPx = (block.startPeriod - 1) * ROW_HEIGHT + 2;
                     const heightPx =
@@ -641,6 +645,18 @@ export function TimetableGrid({
                             </span>
 
                             <div className="flex items-center gap-0.5">
+                              {nature !== 'unknown' && (
+                                <span
+                                  className="text-[8.5px] font-semibold px-1 rounded border"
+                                  style={{
+                                    backgroundColor: '#FFFFFFCC',
+                                    color: natureMeta.textDark,
+                                    borderColor: natureMeta.borderLight,
+                                  }}
+                                >
+                                  {natureMeta.shortLabel}
+                                </span>
+                              )}
                               {block.isGhost && (
                                 <span className="text-[9px] font-bold px-1 rounded bg-indigo-600 text-white">
                                   预览

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
-import type { CampusInfo, CourseClass, CoursePoolType } from '@shared/types';
+import type { CampusInfo, CourseClass, CourseNature, CoursePoolType } from '@shared/types';
+import { COURSE_NATURE_META } from '@shared/types';
 import {
   DAY_LABELS,
   formatLocationsSummary,
@@ -35,6 +36,7 @@ export function ManualCourseModal({
   const [teacherName, setTeacherName] = useState('');
   const [credit, setCredit] = useState('2.0');
   const [classType, setClassType] = useState<CoursePoolType>('MANUAL');
+  const [courseNature, setCourseNature] = useState<CourseNature>('cross_elective');
   const [campus, setCampus] = useState(campuses[0]?.code || '1');
   const [addToPlan, setAddToPlan] = useState(true);
   const [sessions, setSessions] = useState<SessionDraft[]>([
@@ -77,7 +79,11 @@ export function ManualCourseModal({
       teacherName: teacherName.trim() || '自定义教师',
       credit: Number(credit) || 2,
       classType,
-      courseTypeName: classType === 'MANUAL' ? '自定义规划课程' : classType,
+      courseTypeName: COURSE_NATURE_META[courseNature].label,
+      courseNature,
+      courseNatureSource: 'manual',
+      rawNatureLabel: COURSE_NATURE_META[courseNature].label,
+      dataSource: 'manual',
       campus,
       campusName: campusObj?.name || '兴庆校区',
       teachingPlace: formatLocationsSummary(parsedSessions),
@@ -142,7 +148,7 @@ export function ManualCourseModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">授课教师</label>
               <input
@@ -153,11 +159,11 @@ export function ManualCourseModal({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">课程归类</label>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">选课池</label>
               <select
                 value={classType}
                 onChange={(e) => setClassType(e.target.value as CoursePoolType)}
-                className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-lg bg-white outline-none"
+                className="w-full px-2 py-2 text-xs border border-slate-200 rounded-lg bg-white outline-none"
               >
                 <option value="MANUAL">自定义课程</option>
                 <option value="TJKC">主修推荐</option>
@@ -168,11 +174,26 @@ export function ManualCourseModal({
               </select>
             </div>
             <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">课程性质</label>
+              <select
+                value={courseNature}
+                onChange={(e) => setCourseNature(e.target.value as CourseNature)}
+                className="w-full px-2 py-2 text-xs border border-slate-200 rounded-lg bg-white outline-none"
+              >
+                <option value="major_required">专业必修</option>
+                <option value="major_elective">专业选修</option>
+                <option value="general_core">通识核心</option>
+                <option value="general_elective">通识选修</option>
+                <option value="public_required">公共/体育必修</option>
+                <option value="cross_elective">跨专业选修</option>
+              </select>
+            </div>
+            <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">校区</label>
               <select
                 value={campus}
                 onChange={(e) => setCampus(e.target.value)}
-                className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-lg bg-white outline-none"
+                className="w-full px-2 py-2 text-xs border border-slate-200 rounded-lg bg-white outline-none"
               >
                 {(campuses.length > 0
                   ? campuses

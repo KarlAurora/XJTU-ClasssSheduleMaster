@@ -1,45 +1,74 @@
-import cors from 'cors';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { CoursePoolType } from '../shared/types.js';
-import { XjtuCasSession } from './auth/casClient.js';
+import type { CoursePoolType, SchoolCourseSearchParams } from '../shared/types.js';
+import { XjtuCasSession, type LoginTarget } from './auth/casClient.js';
+import { JwxtSchoolCourseClient } from './course/jwxtClient.js';
 import { XkfwReadOnlyClient } from './course/xkfwClient.js';
+import {
+  createLocalSecurityMiddleware,
+  hasControlChars,
+  parseSafePort,
+  sanitizeErrorMessage,
+} from './security.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const VALID_XKFW_POOLS = new Set<Exclude<CoursePoolType, 'MANUAL'>>([
+  'TJKC',
+  'FANKC',
+  'FAWKC',
+  'XGXK',
+  'TYKC',
+]);
+
+function asBoundedString(v: unknown, maxLen: number): string {
+  if (typeof v !== 'string') return '';
+  const trimmed = v.trim();
+  if (hasControlChars(trimmed)) return '';
+  return trimmed.slice(0, maxLen);
+}
 
 export function createApp() {
   const app = express();
   const cas = new XjtuCasSession();
   const xkfw = new XkfwReadOnlyClient(cas);
+  const jwxt = new JwxtSchoolCourseClient(cas);
 
-  app.use(cors({ origin: true, credentials: true }));
-  app.use(express.json({ limit: '10mb' }));
+  app.disable('x-powered-by');
+  app.use(createLocalSecurityMiddleware());
+  app.use(express.json({ limit: '512kb' }));
 
-  // 健康检查
+  // 健康检查（不透出学号等个人敏感字段，仅返回只读模式与登录布尔态）
   app.get('/api/health', (_req, res) => {
+    const st = cas.getStatus();
     res.json({
       ok: true,
       mode: 'read-only-planner',
-      session: cas.getStatus(),
+      session: {
+        loggedIn: st.loggedIn,
+        jwxtLoggedIn: st.jwxtLoggedIn,
+        hasToken: st.hasToken,
+      },
     });
   });
 
-  // ── 认证 API（严格对标 XJTU-Course-Genius CAS 流程） ──
+  // ── 认证 API（支持 xkfw 选课系统与 jwxt 本科教务系统 CAS 统一认证） ──
 
   app.post('/api/auth/login', async (req, res) => {
-    const { account, password, captcha } = (req.body ?? {}) as {
-      account?: string;
-      password?: string;
-      captcha?: string;
-    };
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const account = asBoundedString(body.account, 64);
+    const password = typeof body.password === 'string' ? body.password.slice(0, 256) : '';
+    const captcha = asBoundedString(body.captcha, 32);
+    const target: LoginTarget = body.target === 'jwxt' ? 'jwxt' : 'xkfw';
+
     if (!account || !password) {
       res.status(400).json({ error: 'NetID / 学号与密码不能为空' });
       return;
     }
-    const result = await cas.login(account, password, captcha || '');
+    const result = await cas.login(account, password, captcha, target);
     res.json(result);
   });
 
@@ -50,17 +79,18 @@ export function createApp() {
       res.setHeader('Cache-Control', 'no-store');
       res.send(buf);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ error: sanitizeErrorMessage(err, '获取验证码失败') });
     }
   });
 
   app.post('/api/auth/mfa/init', async (req, res) => {
-    const { method } = (req.body ?? {}) as { method?: 'securephone' | 'secureemail' };
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const method = body.method === 'secureemail' ? 'secureemail' : 'securephone';
     try {
-      const result = await cas.initMFA(method === 'secureemail' ? 'secureemail' : 'securephone');
+      const result = await cas.initMFA(method);
       res.json(result);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ error: sanitizeErrorMessage(err, 'MFA 初始化失败') });
     }
   });
 
@@ -69,12 +99,13 @@ export function createApp() {
       await cas.sendMFACode();
       res.json({ status: 'ok' });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ error: sanitizeErrorMessage(err, '发送验证码失败') });
     }
   });
 
   app.post('/api/auth/mfa/verify', async (req, res) => {
-    const { code } = (req.body ?? {}) as { code?: string };
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const code = asBoundedString(body.code, 32);
     if (!code) {
       res.status(400).json({ error: '请输入验证码' });
       return;
@@ -88,12 +119,10 @@ export function createApp() {
   });
 
   app.post('/api/auth/account/choose', async (req, res) => {
-    const { accountType } = (req.body ?? {}) as {
-      accountType?: 'undergraduate' | 'postgraduate';
-    };
-    const result = await cas.chooseAccount(
-      accountType === 'postgraduate' ? 'postgraduate' : 'undergraduate',
-    );
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const accountType =
+      body.accountType === 'postgraduate' ? 'postgraduate' : 'undergraduate';
+    const result = await cas.chooseAccount(accountType);
     if ('error' in result) {
       res.status(400).json(result);
       return;
@@ -102,29 +131,34 @@ export function createApp() {
   });
 
   app.get('/api/auth/session', async (_req, res) => {
-    const alive = await cas.isSessionAlive();
-    res.json({ alive, ...cas.getStatus() });
+    const [alive, jwxtAlive] = await Promise.all([
+      cas.isSessionAlive(),
+      cas.jwxtLoggedIn ? cas.isJwxtAlive() : Promise.resolve(false),
+    ]);
+    res.json({ alive, jwxtAlive, ...cas.getStatus() });
   });
 
   app.post('/api/auth/logout', (_req, res) => {
     cas.logout();
     xkfw.clearCache();
+    jwxt.clearCache();
     res.json({ ok: true });
   });
 
-  // ── 选课轮次与只读课程拉取 API ──
+  // ── 选课轮次与只读课程拉取 API (xkfw.xjtu.edu.cn) ──
 
   app.get('/api/xkfw/batches', async (_req, res) => {
     try {
       const batches = await xkfw.getBatches();
       res.json({ batches });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ error: sanitizeErrorMessage(err, '获取选课轮次失败') });
     }
   });
 
   app.post('/api/xkfw/batches/enter', async (req, res) => {
-    const { batchCode } = (req.body ?? {}) as { batchCode?: string };
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const batchCode = asBoundedString(body.batchCode, 64);
     if (!batchCode) {
       res.status(400).json({ error: 'batchCode 不能为空' });
       return;
@@ -133,7 +167,7 @@ export function createApp() {
       const result = await xkfw.enterRound(batchCode);
       res.json({ success: true, ...result });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ error: sanitizeErrorMessage(err, '进入选课轮次失败') });
     }
   });
 
@@ -146,47 +180,133 @@ export function createApp() {
       const courses = await xkfw.querySelected();
       res.json({ courses });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ error: sanitizeErrorMessage(err, '查询已选课程失败') });
     }
   });
 
   app.get('/api/xkfw/courses/pool/:type', async (req, res) => {
-    const type = String(req.params.type || '').toUpperCase() as Exclude<CoursePoolType, 'MANUAL'>;
-    if (!['TJKC', 'FANKC', 'FAWKC', 'XGXK', 'TYKC'].includes(type)) {
+    const type = asBoundedString(req.params.type, 16).toUpperCase() as Exclude<
+      CoursePoolType,
+      'MANUAL'
+    >;
+    if (!VALID_XKFW_POOLS.has(type)) {
       res.status(400).json({ error: `不支持的课程池类型：${type}` });
       return;
     }
-    const campus = typeof req.query.campus === 'string' ? req.query.campus : undefined;
-    const keyword = typeof req.query.keyword === 'string' ? req.query.keyword : '';
+    const campus = typeof req.query.campus === 'string' ? asBoundedString(req.query.campus, 16) : undefined;
+    const keyword = typeof req.query.keyword === 'string' ? asBoundedString(req.query.keyword, 80) : '';
     const refresh = req.query.refresh === '1';
 
     try {
-      const courses = await xkfw.queryPool(type, campus, keyword, refresh);
+      const courses = await xkfw.queryPool(type, campus || undefined, keyword, refresh);
       res.json({ total: courses.length, courses });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ error: sanitizeErrorMessage(err, '查询课程池失败') });
     }
   });
 
   app.post('/api/xkfw/sync', async (req, res) => {
-    const { campuses, pools } = (req.body ?? {}) as {
-      campuses?: string[];
-      pools?: Array<Exclude<CoursePoolType, 'MANUAL'>>;
-    };
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const campuses = Array.isArray(body.campuses)
+      ? body.campuses
+          .map((c) => asBoundedString(c, 16))
+          .filter(Boolean)
+          .slice(0, 10)
+      : undefined;
+    const pools = Array.isArray(body.pools)
+      ? body.pools
+          .map((p) => asBoundedString(p, 16).toUpperCase() as Exclude<CoursePoolType, 'MANUAL'>)
+          .filter((p) => VALID_XKFW_POOLS.has(p))
+      : undefined;
+
+    if (Array.isArray(body.pools) && (!pools || pools.length === 0)) {
+      res.status(400).json({ error: '至少需要选择一个合法的选课分类' });
+      return;
+    }
+
     try {
       const snapshot = await xkfw.syncCatalog(campuses, pools);
       res.json({ snapshot });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ error: sanitizeErrorMessage(err, '同步课程池失败') });
     }
   });
 
   app.get('/api/xkfw/capacity/:teachingClassId', async (req, res) => {
+    const teachingClassId = asBoundedString(req.params.teachingClassId, 80);
+    if (!teachingClassId || !/^[A-Za-z0-9_.-]+$/.test(teachingClassId)) {
+      res.status(400).json({ error: '教学班编号格式不合法' });
+      return;
+    }
     try {
-      const result = await xkfw.checkCapacity(req.params.teachingClassId);
+      const result = await xkfw.checkCapacity(teachingClassId);
       res.json(result);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ error: sanitizeErrorMessage(err, '刷新教学班容量失败') });
+    }
+  });
+
+  // ── 本科教务系统全校开课只读查询 API (jwxt.xjtu.edu.cn，用于提前规划跨选) ──
+
+  app.get('/api/jwxt/status', async (_req, res) => {
+    try {
+      const ready = await cas.ensureJwxtSso();
+      res.json({
+        ready,
+        studentCode: cas.studentCode,
+      });
+    } catch {
+      res.json({ ready: false, studentCode: cas.studentCode });
+    }
+  });
+
+  app.get('/api/jwxt/meta', async (_req, res) => {
+    try {
+      const meta = await jwxt.getMetadata();
+      res.json(meta);
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err, '获取全校课表元数据失败') });
+    }
+  });
+
+  app.post('/api/jwxt/courses/search', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const termCode = asBoundedString(body.termCode, 32);
+    if (!termCode || !/^[0-9A-Za-z-]+$/.test(termCode)) {
+      res.status(400).json({ error: '请选择有效的学年学期代码' });
+      return;
+    }
+
+    const toOptInt = (v: unknown, min: number, max: number): number | undefined => {
+      if (v === undefined || v === null || v === '') return undefined;
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < min || n > max) return undefined;
+      return n;
+    };
+
+    const params: SchoolCourseSearchParams = {
+      termCode,
+      courseName: asBoundedString(body.courseName, 80) || undefined,
+      courseCode: asBoundedString(body.courseCode, 40) || undefined,
+      teacher: asBoundedString(body.teacher, 40) || undefined,
+      departmentCode: asBoundedString(body.departmentCode, 32) || undefined,
+      className: asBoundedString(body.className, 64) || undefined,
+      campusCode: asBoundedString(body.campusCode, 16) || undefined,
+      isPublicElective:
+        typeof body.isPublicElective === 'boolean' ? body.isPublicElective : null,
+      electiveCategoryCode: asBoundedString(body.electiveCategoryCode, 16) || undefined,
+      weekday: toOptInt(body.weekday, 1, 7),
+      startSection: toOptInt(body.startSection, 1, 11),
+      endSection: toOptInt(body.endSection, 1, 11),
+      page: toOptInt(body.page, 1, 200) ?? 1,
+      pageSize: toOptInt(body.pageSize, 1, 100) ?? 30,
+    };
+
+    try {
+      const result = await jwxt.searchCourses(params);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err, '全校开课查询失败') });
     }
   });
 
@@ -208,7 +328,7 @@ const isDirectEntry =
   path.resolve(process.argv[1]) === path.resolve(__filename);
 
 if (isDirectEntry) {
-  const port = Number(process.env.PORT || 18721);
+  const port = parseSafePort(process.env.PORT, 18721);
   const app = createApp();
   app.listen(port, '127.0.0.1', () => {
     console.log(`[XJTU-Schedule-Master] Read-only proxy listening on http://127.0.0.1:${port}`);

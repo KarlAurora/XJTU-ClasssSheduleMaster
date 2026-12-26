@@ -7,11 +7,13 @@ import {
   Unlock,
 } from 'lucide-react';
 import {
+  COURSE_NATURE_META,
   COURSE_POOL_META,
   type CourseClass,
   type PlanAnalysis,
   type PlanSelection,
 } from '@shared/types';
+import { resolveCourseNature } from '@shared/courseClassification';
 
 interface SelectedListPanelProps {
   selections: PlanSelection[];
@@ -89,6 +91,7 @@ export function SelectedListPanel({
         ) : (
           items.map(({ sel, cls }) => {
             const meta = COURSE_POOL_META[cls.classType];
+            const natureMeta = COURSE_NATURE_META[resolveCourseNature(cls)];
             const isConflicted = analysis.conflictingClassIds.has(cls.teachingClassId);
             const altCount = (siblingsCountMap.get(cls.courseKey) ?? 1) - 1;
 
@@ -106,13 +109,22 @@ export function SelectedListPanel({
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5 flex-wrap">
+                    <div className="flex items-center gap-1 flex-wrap">
                       <span
                         className="text-[10px] font-semibold px-1.5 py-0.5 rounded"
                         style={{
+                          backgroundColor: natureMeta.bgLight,
+                          color: natureMeta.textDark,
+                          border: `1px solid ${natureMeta.borderLight}`,
+                        }}
+                      >
+                        {natureMeta.shortLabel}
+                      </span>
+                      <span
+                        className="text-[10px] font-medium px-1.5 py-0.5 rounded"
+                        style={{
                           backgroundColor: meta.bgLight,
                           color: meta.textDark,
-                          border: `1px solid ${meta.borderLight}`,
                         }}
                       >
                         {meta.shortLabel}

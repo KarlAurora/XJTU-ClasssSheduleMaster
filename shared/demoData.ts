@@ -1,4 +1,12 @@
-import type { CatalogSnapshot, CourseClass, CoursePoolType, TrainingPlanEntry } from './types.js';
+import type {
+  CatalogSnapshot,
+  CourseClass,
+  CourseDataSource,
+  CourseNature,
+  CoursePoolType,
+  TrainingPlanEntry,
+} from './types.js';
+import { classifyCourseNature, resolveCourseNature } from './courseClassification.js';
 import {
   formatLocationsSummary,
   formatSessionsSummary,
@@ -14,6 +22,10 @@ interface DemoSeed {
   hours?: number;
   classType: CoursePoolType;
   courseTypeName: string;
+  courseNature?: CourseNature;
+  dataSource?: CourseDataSource;
+  sectionNumber?: string;
+  classGroup?: string;
   departmentName: string;
   campus: string;
   campusName: string;
@@ -34,6 +46,14 @@ function buildDemoClass(seed: DemoSeed): CourseClass {
       : seed.courseName;
   const courseKey = `${seed.courseNumber || fullName}::${seed.classType === 'TYKC' ? 'TYKC' : seed.courseNumber ? 'NO' : seed.classType}`;
 
+  const classified = classifyCourseNature({
+    classType: seed.classType,
+    courseTypeName: seed.courseTypeName,
+    courseNumber: seed.courseNumber,
+    courseName: fullName,
+    fromJwxt: seed.dataSource === 'jwxt',
+  });
+
   return {
     teachingClassId: seed.teachingClassId,
     courseNumber: seed.courseNumber,
@@ -44,6 +64,12 @@ function buildDemoClass(seed: DemoSeed): CourseClass {
     hours: seed.hours,
     classType: seed.classType,
     courseTypeName: seed.courseTypeName,
+    courseNature: seed.courseNature ?? classified.nature,
+    courseNatureSource: seed.dataSource === 'jwxt' ? 'jwxt' : 'xkfw',
+    rawNatureLabel: seed.courseTypeName,
+    dataSource: seed.dataSource ?? 'demo',
+    sectionNumber: seed.sectionNumber,
+    classGroup: seed.classGroup,
     departmentName: seed.departmentName,
     campus: seed.campus,
     campusName: seed.campusName,
@@ -217,6 +243,24 @@ const DEMO_SEEDS: DemoSeed[] = [
     scheduleRaw: '1-12周 星期四 7-8节 中2-3201,9-16周 星期五 3-4节 中2-3201',
     capacity: 150,
     selectedCount: 132,
+  },
+  {
+    teachingClassId: '202520262COMP305201',
+    courseNumber: 'COMP3052',
+    courseName: '软件工程导论',
+    teacherName: '胡志敏',
+    credit: 2.0,
+    hours: 32,
+    classType: 'TJKC',
+    courseTypeName: '专业选修课',
+    courseNature: 'major_elective',
+    departmentName: '计算机科学与技术学院',
+    campus: '1',
+    campusName: '兴庆校区',
+    scheduleRaw: '1-16周 星期五 1-2节 中2-1204',
+    capacity: 110,
+    selectedCount: 66,
+    remark: '同在主修推荐(TJKC)池中的专业选修课示例，与专业必修清晰区分',
   },
 
   // ── FANKC 方案内跨选（培养计划内专业选修 / 方向模块 / 跨班） ──
@@ -469,13 +513,31 @@ const DEMO_SEEDS: DemoSeed[] = [
     credit: 2.0,
     hours: 32,
     classType: 'XGXK',
-    courseTypeName: '通识拓展课 · 历史与文化',
+    courseTypeName: '基础通识类选修课 · 历史与文化',
+    courseNature: 'general_elective',
     departmentName: '人文社会科学学院',
     campus: '1',
     campusName: '兴庆校区',
     scheduleRaw: '1-16周 星期一 9-10节 主楼A-103',
     capacity: 140,
     selectedCount: 110,
+  },
+  {
+    teachingClassId: '202520262GENL209501',
+    courseNumber: 'GENL2095',
+    courseName: '数据新闻与信息可视化',
+    teacherName: '陆思远',
+    credit: 2.0,
+    hours: 32,
+    classType: 'XGXK',
+    courseTypeName: '基础通识类选修课 · 创新与表达',
+    courseNature: 'general_elective',
+    departmentName: '新闻与新媒体学院',
+    campus: '1',
+    campusName: '兴庆校区',
+    scheduleRaw: '1-16周 星期二 9-10节 教二-104',
+    capacity: 100,
+    selectedCount: 78,
   },
 
   // ── TYKC 体育专项 ──
@@ -559,7 +621,160 @@ export function createDemoSnapshot(): CatalogSnapshot {
 }
 
 /**
+ * 演示模式下的全校开课目录（模拟 jwxt.xjtu.edu.cn 全校课表检索结果，覆盖多学院跨选课程）
+ */
+const DEMO_SCHOOL_SEEDS: DemoSeed[] = [
+  {
+    teachingClassId: '202520262MATH310801',
+    courseNumber: 'MATH3108',
+    courseName: '随机过程与应用',
+    teacherName: '唐致远',
+    credit: 3.0,
+    hours: 48,
+    classType: 'FAWKC',
+    courseTypeName: '全校开课 · 跨选预览',
+    courseNature: 'cross_elective',
+    dataSource: 'jwxt',
+    sectionNumber: '01',
+    classGroup: '数学试验2301-2302',
+    departmentName: '数学与统计学院',
+    campus: '1',
+    campusName: '兴庆校区',
+    scheduleRaw: '1-16周 星期一 1-2节 中2-3204,1-16周 星期三 1-2节 中2-3204',
+    capacity: 90,
+    selectedCount: 68,
+    remark: '数学与统计学院高年级主干课，适合计算机/经管/人工智能跨选提前规划',
+  },
+  {
+    teachingClassId: '202520262MGMT220401',
+    courseNumber: 'MGMT2204',
+    courseName: '博弈论与信息经济学',
+    teacherName: '周明德',
+    credit: 2.0,
+    hours: 32,
+    classType: 'FAWKC',
+    courseTypeName: '全校开课 · 跨选预览',
+    courseNature: 'cross_elective',
+    dataSource: 'jwxt',
+    sectionNumber: '01',
+    classGroup: '大数据管理2301',
+    departmentName: '管理学院',
+    campus: '1',
+    campusName: '兴庆校区',
+    scheduleRaw: '1-16周 星期五 3-4节 管院-305',
+    capacity: 80,
+    selectedCount: 54,
+    remark: '管理学院精品跨专业选修，可与理工专业课错峰安排',
+  },
+  {
+    teachingClassId: '202520262LAWS201601',
+    courseNumber: 'LAWS2016',
+    courseName: '知识产权法与数据合规',
+    teacherName: '范晓岚',
+    credit: 2.0,
+    hours: 32,
+    classType: 'FAWKC',
+    courseTypeName: '全校开课 · 跨选预览',
+    courseNature: 'cross_elective',
+    dataSource: 'jwxt',
+    sectionNumber: '01',
+    classGroup: '法学2301-2302',
+    departmentName: '法学院',
+    campus: '1',
+    campusName: '兴庆校区',
+    scheduleRaw: '1-16周 星期二 7-8节 主楼E-502',
+    capacity: 70,
+    selectedCount: 49,
+  },
+  {
+    teachingClassId: '202520262AUTO331201',
+    courseNumber: 'AUTO3312',
+    courseName: '现代控制理论与机器人导航',
+    teacherName: '梁志成',
+    credit: 2.5,
+    hours: 40,
+    classType: 'FAWKC',
+    courseTypeName: '全校开课 · 跨选预览',
+    courseNature: 'cross_elective',
+    dataSource: 'jwxt',
+    sectionNumber: '01',
+    classGroup: '自动化2301-2303',
+    departmentName: '自动化科学与工程学院',
+    campus: '1',
+    campusName: '兴庆校区',
+    scheduleRaw: '1-16周 星期四 1-2节 西二-西201,1-15周(单) 星期二 5-6节 西二-西201',
+    capacity: 110,
+    selectedCount: 92,
+  },
+  {
+    teachingClassId: '202520262FLAN204501',
+    courseNumber: 'FLAN2045',
+    courseName: '第二外语（日语初级）',
+    teacherName: '高桥玲子',
+    credit: 2.0,
+    hours: 32,
+    classType: 'FAWKC',
+    courseTypeName: '全校开课 · 跨选预览',
+    courseNature: 'cross_elective',
+    dataSource: 'jwxt',
+    sectionNumber: '01',
+    classGroup: '全校跨选班',
+    departmentName: '外国语学院',
+    campus: '1',
+    campusName: '兴庆校区',
+    scheduleRaw: '1-16周 星期三 9-10节 外文楼B-402',
+    capacity: 45,
+    selectedCount: 42,
+  },
+  {
+    teachingClassId: '202520262CORE108801',
+    courseNumber: 'CORE1088',
+    courseName: '中国古代建筑与营造智慧',
+    teacherName: '冯敬轩',
+    credit: 2.0,
+    hours: 32,
+    classType: 'XGXK',
+    courseTypeName: '基础通识类核心课',
+    courseNature: 'general_core',
+    dataSource: 'jwxt',
+    sectionNumber: '01',
+    classGroup: '校公选班',
+    departmentName: '人居环境与建筑工程学院',
+    campus: '1',
+    campusName: '兴庆校区',
+    scheduleRaw: '1-16周 星期四 7-8节 教二-100',
+    capacity: 160,
+    selectedCount: 148,
+  },
+  {
+    teachingClassId: '202520262GENL211001',
+    courseNumber: 'GENL2110',
+    courseName: '心理学与压力管理',
+    teacherName: '苏婉清',
+    credit: 2.0,
+    hours: 32,
+    classType: 'XGXK',
+    courseTypeName: '基础通识类选修课',
+    courseNature: 'general_elective',
+    dataSource: 'jwxt',
+    sectionNumber: '01',
+    classGroup: '校公选班',
+    departmentName: '人文社会科学学院',
+    campus: '2',
+    campusName: '雁塔校区',
+    scheduleRaw: '1-16周 星期五 5-6节 财经主楼-201',
+    capacity: 120,
+    selectedCount: 86,
+  },
+];
+
+export function createDemoSchoolCourses(): CourseClass[] {
+  return DEMO_SCHOOL_SEEDS.map(buildDemoClass);
+}
+
+/**
  * 根据课程目录自动推导默认的培养计划清单（主修推荐 + 方案内 + 体育）
+ * 优先根据 courseNature 精准判断必修/选修，而非一刀切按池区分。
  */
 export function deriveTrainingPlanFromCatalog(courses: CourseClass[]): TrainingPlanEntry[] {
   const seen = new Map<string, TrainingPlanEntry>();
@@ -568,13 +783,20 @@ export function deriveTrainingPlanFromCatalog(courses: CourseClass[]): TrainingP
       continue;
     }
     if (seen.has(c.courseKey)) continue;
+    const nature = resolveCourseNature(c);
+    const isRequired =
+      nature === 'major_required' ||
+      nature === 'public_required' ||
+      (nature === 'unknown' && (c.classType === 'TJKC' || c.classType === 'TYKC'));
+
     seen.set(c.courseKey, {
       courseKey: c.courseKey,
       courseNumber: c.courseNumber,
       courseName: c.classType === 'TYKC' ? c.courseName.split('-')[0] || c.courseName : c.courseName,
       credit: c.credit,
       category: c.classType,
-      required: c.classType === 'TJKC' || c.classType === 'TYKC',
+      courseNature: nature,
+      required: isRequired,
     });
   }
   return Array.from(seen.values());

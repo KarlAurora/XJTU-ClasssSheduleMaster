@@ -1,3 +1,9 @@
+import {
+  assertSafeXjtuUrl,
+  hasControlChars,
+  isSafeCookieDomain,
+} from '../security.js';
+
 export interface StoredCookie {
   name: string;
   value: string;
@@ -31,6 +37,7 @@ export class CookieJar {
     if (eqIdx <= 0) return;
     const name = parts[0].slice(0, eqIdx).trim();
     const value = parts[0].slice(eqIdx + 1).trim();
+    if (!name || hasControlChars(name) || hasControlChars(value)) return;
 
     let domain = requestUrl.hostname.toLowerCase();
     let hostOnly = true;
@@ -48,11 +55,14 @@ export class CookieJar {
 
       if (attrName === 'domain' && attrVal) {
         const cleaned = attrVal.replace(/^\./, '').toLowerCase();
-        if (domainMatches(requestUrl.hostname.toLowerCase(), cleaned)) {
+        if (isSafeCookieDomain(requestUrl.hostname.toLowerCase(), cleaned)) {
           domain = cleaned;
           hostOnly = false;
+        } else {
+          // 非法或过宽的 Domain 属性，按 RFC 6265 丢弃该 Cookie
+          return;
         }
-      } else if (attrName === 'path' && attrVal.startsWith('/')) {
+      } else if (attrName === 'path' && attrVal.startsWith('/') && !hasControlChars(attrVal)) {
         path = attrVal;
       } else if (attrName === 'secure') {
         secure = true;
@@ -226,13 +236,16 @@ export class HttpSessionClient {
     const redirectChain: string[] = [currentUrl.toString()];
 
     for (let hop = 0; hop <= maxRedirects; hop++) {
+      // 安全边界：每一跳（含初始请求与所有重定向目标）均强制校验 HTTPS + *.xjtu.edu.cn + 严禁写入接口
+      assertSafeXjtuUrl(currentUrl, method);
+
       const reqHeaders: Record<string, string> = { ...baseHeaders };
       const cookieHeader = this.jar.getCookieHeader(currentUrl);
       if (cookieHeader) {
         reqHeaders['Cookie'] = cookieHeader;
       }
-      // 跨域跳转时不要把 xkfw 专用 Token 泄漏给 login.xjtu.edu.cn
-      if (currentUrl.hostname !== 'xkfw.xjtu.edu.cn') {
+      // 仅在 HTTPS 且域名严格为 xkfw.xjtu.edu.cn 时附带选课专用 Token
+      if (currentUrl.protocol !== 'https:' || currentUrl.hostname.toLowerCase() !== 'xkfw.xjtu.edu.cn') {
         delete reqHeaders['Token'];
         delete reqHeaders['token'];
       }

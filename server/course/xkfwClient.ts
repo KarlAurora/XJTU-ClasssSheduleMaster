@@ -5,6 +5,7 @@ import type {
   CourseClass,
   CoursePoolType,
 } from '../../shared/types.js';
+import { classifyCourseNature } from '../../shared/courseClassification.js';
 import {
   formatLocationsSummary,
   formatSessionsSummary,
@@ -58,6 +59,126 @@ function buildCourseKey(courseNumber: string, courseName: string, classType: Cou
   return `${courseName}::${classType}`;
 }
 
+function asBooleanFlag(v: unknown): boolean | undefined {
+  if (typeof v === 'boolean') return v;
+  const s = asString(v).toLowerCase();
+  if (!s) return undefined;
+  if (s === '1' || s === 'true' || s === 'y' || s === 'yes' || s === '是') return true;
+  if (s === '0' || s === 'false' || s === 'n' || s === 'no' || s === '否') return false;
+  return undefined;
+}
+
+function firstNonEmpty(...values: unknown[]): string {
+  for (const v of values) {
+    const s = asString(v);
+    if (s) return s;
+  }
+  return '';
+}
+
+function lookupDictionaryName(
+  dictMaps: Map<string, Map<string, string>> | undefined,
+  keys: string[],
+  code: string,
+): string {
+  if (!dictMaps || !code) return '';
+  for (const k of keys) {
+    const table = dictMaps.get(k);
+    const hit = table?.get(code);
+    if (hit) return hit;
+  }
+  return '';
+}
+
+function extractNatureHints(
+  primary: Record<string, unknown>,
+  fallback?: Record<string, unknown>,
+  dictMaps?: Map<string, Map<string, string>>,
+) {
+  const get = (...fields: string[]) => {
+    for (const f of fields) {
+      const a = asString(primary[f]);
+      if (a) return a;
+      if (fallback) {
+        const b = asString(fallback[f]);
+        if (b) return b;
+      }
+    }
+    return '';
+  };
+
+  const publicCourseTypeCode = get(
+    'publicCourseType',
+    'xgxklb',
+    'XGXKLBDM',
+    'xgxklbCode',
+    'publicType',
+  );
+  const publicCourseTypeName =
+    get(
+      'publicCourseTypeName',
+      'xgxklbName',
+      'XGXKLBDM_DISPLAY',
+      'publicTypeName',
+      'generalCategoryName',
+    ) ||
+    lookupDictionaryName(
+      dictMaps,
+      ['XGXKLB', 'XGXKLBDM', 'PUBLIC_COURSE_TYPE', 'TSLB'],
+      publicCourseTypeCode,
+    );
+
+  const courseNatureCode = get(
+    'courseNature',
+    'nature',
+    'kcxz',
+    'KCXZDM',
+    'courseProperty',
+    'courseKind',
+    'KCLBDM',
+  );
+  const courseNatureName =
+    get(
+      'courseNatureName',
+      'natureName',
+      'kcxzmc',
+      'KCXZDM_DISPLAY',
+      'coursePropertyName',
+      'propertyName',
+      'courseKindName',
+      'KCLBDM_DISPLAY',
+      'moduleName',
+      'programModuleName',
+      'electiveTypeName',
+    ) ||
+    lookupDictionaryName(
+      dictMaps,
+      ['KCXZ', 'KCXZDM', 'KCLB', 'KCLBDM', 'COURSE_NATURE'],
+      courseNatureCode,
+    );
+
+  const typeCode = get('courseType', 'type', 'teachingClassType');
+  const typeName = get('courseTypeName', 'typeName', 'teachingClassTypeName');
+
+  const isCompulsoryRaw = primary.isCompulsory ?? primary.compulsory ?? fallback?.isCompulsory ?? fallback?.compulsory;
+  const sfxxRaw = primary.sfxx ?? fallback?.sfxx;
+  let isCompulsory = asBooleanFlag(isCompulsoryRaw);
+  if (isCompulsory === undefined) {
+    const sfxx = asBooleanFlag(sfxxRaw);
+    if (sfxx !== undefined) isCompulsory = !sfxx;
+  }
+
+  return {
+    publicCourseTypeCode,
+    publicCourseTypeName,
+    courseNatureCode,
+    courseNatureName,
+    typeCode,
+    typeName,
+    isCompulsory,
+  };
+}
+
 /**
  * 将 xkfw.xjtu.edu.cn 五大选课池或已选接口的原始 JSON 归一化为结构化 CourseClass 数组。
  * 导出供单元测试直接验证真实 Wisedu xsxkapp 响应结构。
@@ -67,6 +188,7 @@ export function normalizeXkfwRecords(
   classType: Exclude<CoursePoolType, 'MANUAL'>,
   campusMap: Map<string, string>,
   defaultCampus: string,
+  dictMaps?: Map<string, Map<string, string>>,
 ): CourseClass[] {
   if (!Array.isArray(rawDataList)) return [];
 
@@ -84,12 +206,36 @@ export function normalizeXkfwRecords(
       const teacherName = asString(raw.teacherName);
       const campus = asString(raw.campus) || defaultCampus;
       const campusName = asString(raw.campusName) || campusMap.get(campus) || campus;
+      const hints = extractNatureHints(raw, undefined, dictMaps);
+      const classified = classifyCourseNature({
+        classType,
+        courseTypeName: hints.typeName,
+        courseTypeCode: hints.typeCode,
+        courseNatureName: hints.courseNatureName,
+        courseNatureCode: hints.courseNatureCode,
+        publicCourseTypeName: hints.publicCourseTypeName,
+        publicCourseTypeCode: hints.publicCourseTypeCode,
+        courseNumber,
+        courseName,
+        isCompulsory: hints.isCompulsory,
+        isPublicElective: true,
+      });
+
       const typeName =
-        asString(raw.publicCourseTypeName) ||
-        asString(raw.courseTypeName) ||
-        asString(raw.typeName) ||
-        '基础通识';
-      const typeCode = asString(raw.publicCourseType || raw.courseType || raw.type);
+        firstNonEmpty(
+          hints.publicCourseTypeName,
+          hints.courseNatureName,
+          hints.typeName,
+          classified.displayLabel,
+        ) || '基础通识';
+      const typeCode = firstNonEmpty(
+        hints.publicCourseTypeCode,
+        hints.courseNatureCode,
+        hints.typeCode,
+      );
+      const rawNatureLabel = Array.from(
+        new Set([hints.publicCourseTypeName, hints.courseNatureName, hints.typeName].filter(Boolean)),
+      ).join(' · ');
 
       const rawTimeList = raw.teachingTimeList as RawTeachingTimeItem[] | undefined;
       let sessions = parseTeachingTimeList(rawTimeList);
@@ -109,6 +255,10 @@ export function normalizeXkfwRecords(
         classType,
         courseTypeName: typeName,
         courseTypeCode: typeCode || undefined,
+        courseNature: classified.nature,
+        courseNatureSource: classified.source,
+        rawNatureLabel: rawNatureLabel || undefined,
+        dataSource: 'xkfw',
         departmentName: asString(raw.departmentName ?? raw.collegeName ?? raw.kkdw) || undefined,
         campus,
         campusName,
@@ -131,12 +281,6 @@ export function normalizeXkfwRecords(
     const courseNumber = asString(parent.courseNumber ?? parent.courseNo ?? parent.kch);
     const parentCredit = asNumber(parent.credit ?? parent.xf) ?? 0;
     const parentHours = asNumber(parent.hours ?? parent.courseHour ?? parent.xs);
-    const parentTypeName =
-      asString(parent.typeName) ||
-      asString(parent.courseNatureName) ||
-      asString(parent.courseTypeName) ||
-      classType;
-    const parentTypeCode = asString(parent.type ?? parent.courseType);
     const parentDept = asString(parent.departmentName ?? parent.collegeName ?? parent.kkdw);
 
     const tcList = Array.isArray(parent.tcList)
@@ -155,11 +299,42 @@ export function normalizeXkfwRecords(
 
       if (!courseName) continue;
 
+      const resolvedCourseNumber = courseNumber || asString(tc.courseNumber);
       const campus = asString(tc.campus ?? parent.campus) || defaultCampus;
       const campusName =
         asString(tc.campusName ?? parent.campusName) || campusMap.get(campus) || campus;
       const rawPlace = asString(tc.teachingPlace);
       const rawTimeList = tc.teachingTimeList as RawTeachingTimeItem[] | undefined;
+
+      const hints = extractNatureHints(tc, parent, dictMaps);
+      const classified = classifyCourseNature({
+        classType,
+        courseTypeName: hints.typeName,
+        courseTypeCode: hints.typeCode,
+        courseNatureName: hints.courseNatureName,
+        courseNatureCode: hints.courseNatureCode,
+        publicCourseTypeName: hints.publicCourseTypeName,
+        publicCourseTypeCode: hints.publicCourseTypeCode,
+        courseNumber: resolvedCourseNumber,
+        courseName,
+        isCompulsory: hints.isCompulsory,
+      });
+
+      const resolvedTypeName =
+        firstNonEmpty(
+          hints.courseNatureName,
+          hints.publicCourseTypeName,
+          hints.typeName,
+          classified.displayLabel,
+        ) || classType;
+      const resolvedTypeCode = firstNonEmpty(
+        hints.courseNatureCode,
+        hints.publicCourseTypeCode,
+        hints.typeCode,
+      );
+      const rawNatureLabel = Array.from(
+        new Set([hints.courseNatureName, hints.publicCourseTypeName, hints.typeName].filter(Boolean)),
+      ).join(' · ');
 
       let sessions = parseTeachingTimeList(rawTimeList);
       if (sessions.length === 0 && rawPlace) {
@@ -168,19 +343,19 @@ export function normalizeXkfwRecords(
 
       results.push({
         teachingClassId,
-        courseNumber: courseNumber || asString(tc.courseNumber),
-        courseKey: buildCourseKey(
-          courseNumber || asString(tc.courseNumber),
-          courseName,
-          classType,
-        ),
+        courseNumber: resolvedCourseNumber,
+        courseKey: buildCourseKey(resolvedCourseNumber, courseName, classType),
         courseName,
         teacherName: asString(tc.teacherName),
         credit: asNumber(tc.credit) ?? parentCredit,
         hours: asNumber(tc.hours) ?? parentHours,
         classType,
-        courseTypeName: asString(tc.courseTypeName) || parentTypeName,
-        courseTypeCode: parentTypeCode || undefined,
+        courseTypeName: resolvedTypeName,
+        courseTypeCode: resolvedTypeCode || undefined,
+        courseNature: classified.nature,
+        courseNatureSource: classified.source,
+        rawNatureLabel: rawNatureLabel || undefined,
+        dataSource: 'xkfw',
         departmentName: asString(tc.departmentName) || parentDept || undefined,
         campus,
         campusName,
@@ -203,6 +378,7 @@ export function normalizeXkfwRecords(
 export function normalizeSelectedRecords(
   rawDataList: unknown,
   campusMap: Map<string, string>,
+  dictMaps?: Map<string, Map<string, string>>,
 ): CourseClass[] {
   if (!Array.isArray(rawDataList)) return [];
   const results: CourseClass[] = [];
@@ -228,6 +404,20 @@ export function normalizeSelectedRecords(
       ['TJKC', 'FANKC', 'FAWKC', 'XGXK', 'TYKC'].includes(rawType) ? rawType : 'TJKC'
     ) as CoursePoolType;
 
+    const hints = extractNatureHints(raw, undefined, dictMaps);
+    const classified = classifyCourseNature({
+      classType,
+      courseTypeName: hints.typeName,
+      courseTypeCode: hints.typeCode,
+      courseNatureName: hints.courseNatureName,
+      courseNatureCode: hints.courseNatureCode,
+      publicCourseTypeName: hints.publicCourseTypeName,
+      publicCourseTypeCode: hints.publicCourseTypeCode,
+      courseNumber,
+      courseName,
+      isCompulsory: hints.isCompulsory,
+    });
+
     results.push({
       teachingClassId,
       courseNumber,
@@ -236,7 +426,13 @@ export function normalizeSelectedRecords(
       teacherName: asString(raw.teacherName),
       credit: asNumber(raw.credit) ?? 0,
       classType,
-      courseTypeName: asString(raw.courseTypeName) || '已预置/已选课程',
+      courseTypeName:
+        firstNonEmpty(hints.courseNatureName, hints.publicCourseTypeName, hints.typeName) ||
+        '已预置/已选课程',
+      courseNature: classified.nature,
+      courseNatureSource: classified.source,
+      rawNatureLabel: firstNonEmpty(hints.courseNatureName, hints.publicCourseTypeName, hints.typeName) || undefined,
+      dataSource: 'xkfw',
       departmentName: asString(raw.departmentName) || undefined,
       campus,
       campusName,
@@ -256,6 +452,7 @@ export function normalizeSelectedRecords(
  */
 export class XkfwReadOnlyClient {
   private campusList: CampusInfo[] = [];
+  private dictionaryMaps = new Map<string, Map<string, string>>();
   private batchTypeMap = new Map<string, string>();
   private batchNameMap = new Map<string, string>();
   private poolCache = new Map<string, CourseClass[]>();
@@ -264,6 +461,7 @@ export class XkfwReadOnlyClient {
 
   public clearCache(): void {
     this.poolCache.clear();
+    this.dictionaryMaps.clear();
   }
 
   public getCampuses(): CampusInfo[] {
@@ -371,14 +569,31 @@ export class XkfwReadOnlyClient {
 
     try {
       const dj = JSON.parse(dictResp.bodyText) as {
-        data?: { dictionaryList?: { XQ?: Array<{ code?: string; name?: string }> } };
+        data?: {
+          dictionaryList?: Record<string, Array<{ code?: string; name?: string }>>;
+        };
       };
-      const xq = dj.data?.dictionaryList?.XQ ?? [];
+      const dictList = dj.data?.dictionaryList ?? {};
+      this.dictionaryMaps.clear();
+      for (const [dictKey, entries] of Object.entries(dictList)) {
+        if (!Array.isArray(entries)) continue;
+        const map = new Map<string, string>();
+        for (const item of entries) {
+          const code = asString(item?.code);
+          const name = asString(item?.name);
+          if (code && name) map.set(code, name);
+        }
+        if (map.size > 0) {
+          this.dictionaryMaps.set(dictKey.toUpperCase(), map);
+        }
+      }
+      const xq = dictList.XQ ?? [];
       this.campusList = xq
         .map((item) => ({ code: asString(item.code), name: asString(item.name) }))
         .filter((item) => Boolean(item.code));
     } catch {
       this.campusList = [];
+      this.dictionaryMaps.clear();
     }
 
     if (!this.cas.campus && this.campusList.length > 0) {
@@ -407,7 +622,7 @@ export class XkfwReadOnlyClient {
     });
 
     const j = JSON.parse(resp.bodyText) as { dataList?: unknown };
-    return normalizeSelectedRecords(j.dataList, this.getCampusMap());
+    return normalizeSelectedRecords(j.dataList, this.getCampusMap(), this.dictionaryMaps);
   }
 
   public async queryPool(
@@ -474,7 +689,7 @@ export class XkfwReadOnlyClient {
     };
 
     const all: CourseClass[] = [
-      ...normalizeXkfwRecords(firstJson.dataList, classType, campusMap, campus),
+      ...normalizeXkfwRecords(firstJson.dataList, classType, campusMap, campus, this.dictionaryMaps),
     ];
 
     const totalCount = Number(firstJson.totalCount ?? 0);
@@ -488,7 +703,9 @@ export class XkfwReadOnlyClient {
       });
       try {
         const pj = JSON.parse(pageResp.bodyText) as { dataList?: unknown };
-        all.push(...normalizeXkfwRecords(pj.dataList, classType, campusMap, campus));
+        all.push(
+          ...normalizeXkfwRecords(pj.dataList, classType, campusMap, campus, this.dictionaryMaps),
+        );
       } catch {
         break;
       }

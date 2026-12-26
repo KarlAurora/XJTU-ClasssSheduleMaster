@@ -14,7 +14,12 @@ while [[ $# -gt 0 ]]; do
     --dev) DEV_MODE=1; shift ;;
     --rebuild) REBUILD=1; shift ;;
     --no-browser) NO_BROWSER=1; shift ;;
-    --port) PORT="$2"; shift 2 ;;
+    --port)
+      if [[ $# -lt 2 ]] || ! [[ "$2" =~ ^[0-9]+$ ]] || (( "$2" < 1024 || "$2" > 65535 )); then
+        echo "[ERR ] --port 必须为 1024-65535 之间的整数"
+        exit 1
+      fi
+      PORT="$2"; shift 2 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done

@@ -1,0 +1,523 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { classifyCourseNature, resolveCourseNature } from '../shared/courseClassification';
+import { computeCreditSummary } from '../shared/conflictEngine';
+import {
+  exportToICS,
+  sanitizeFilename,
+  sanitizeSnapshotForSharing,
+  validateCatalogSnapshot,
+} from '../shared/exporters';
+import { parseTeachingPlaceString } from '../shared/scheduleParser';
+import { createDemoSnapshot } from '../shared/demoData';
+import { normalizeXkfwRecords } from '../server/course/xkfwClient';
+import {
+  buildJwxtQuerySetting,
+  normalizeJwxtSchoolCourseRows,
+} from '../server/course/jwxtClient';
+import { CookieJar } from '../server/http/cookieJar';
+import {
+  assertSafeXjtuUrl,
+  isAllowedLocalHost,
+  isAllowedLocalOrigin,
+  isSafeCookieDomain,
+  parseSafePort,
+  sanitizeErrorMessage,
+} from '../server/security';
+import { createApp } from '../server/index';
+
+describe('Course nature classification (专业必修/选修 & 通识核心/选修)', () => {
+  it('distinguishes 专业必修 vs 专业选修 even when generic pool typeName is present', () => {
+    const campusMap = new Map([['1', '兴庆校区']]);
+    const raw = [
+      {
+        courseNumber: 'COMP3012',
+        courseName: '操作系统原理',
+        credit: 3.5,
+        typeName: '方案内课程', // 泛化池名不应掩盖真实的 courseNatureName
+        courseNatureName: '专业必修',
+        tcList: [
+          {
+            teachingClassID: 'TC-REQ-1',
+            teacherName: '张老师',
+            campus: '1',
+            teachingPlace: '1-16周 星期一 3-4节 中2-1200',
+          },
+        ],
+      },
+      {
+        courseNumber: 'COMP4102',
+        courseName: '编译原理',
+        credit: 3,
+        typeName: '方案内课程',
+        courseNatureName: '专业方向选修',
+        tcList: [
+          {
+            teachingClassID: 'TC-ELEC-1',
+            teacherName: '吴老师',
+            campus: '1',
+            teachingPlace: '1-16周 星期二 3-4节 西一-302',
+          },
+        ],
+      },
+      {
+        courseNumber: 'COMP4199',
+        courseName: '前沿研讨',
+        credit: 2,
+        typeName: 'TJKC',
+        sfxx: '1', // 布尔/标记字段：是否选修=1 -> 专业选修
+        tcList: [
+          {
+            teachingClassID: 'TC-ELEC-2',
+            teacherName: '李老师',
+            campus: '1',
+            teachingPlace: '1-16周 星期五 3-4节 中2-1204',
+          },
+        ],
+      },
+    ];
+
+    const list = normalizeXkfwRecords(raw, 'FANKC', campusMap, '1');
+    expect(list[0].courseNature).toBe('major_required');
+    expect(list[1].courseNature).toBe('major_elective');
+    expect(list[2].courseNature).toBe('major_elective');
+  });
+
+  it('distinguishes 通识核心 (07) vs 通识选修 (06/08) via codes, names, and dictionary maps', () => {
+    const campusMap = new Map([['1', '兴庆校区']]);
+    const dictMaps = new Map([
+      [
+        'XGXKLB',
+        new Map([
+          ['07', '基础通识类核心课'],
+          ['06', '基础通识类选修课'],
+          ['08', '钱学森学院特色课'],
+        ]),
+      ],
+    ]);
+
+    const raw = [
+      {
+        teachingClassID: 'GE-CORE-1',
+        courseNumber: 'CORE1015',
+        courseName: '音乐鉴赏',
+        teacherName: '韩老师',
+        credit: 2,
+        campus: '1',
+        xgxklb: '07',
+        teachingTimeList: [{ weekName: '1-16周', dayOfWeek: '3', beginSection: '9', endSection: '10', teachingPlace: '宪梓堂' }],
+      },
+      {
+        teachingClassID: 'GE-ELEC-1',
+        courseNumber: 'GENL2088',
+        courseName: '长安历史文化',
+        teacherName: '秦老师',
+        credit: 2,
+        campus: '1',
+        xgxklb: '06',
+        teachingTimeList: [{ weekName: '1-16周', dayOfWeek: '1', beginSection: '9', endSection: '10', teachingPlace: '主楼A-103' }],
+      },
+      {
+        teachingClassID: 'GE-UNKNOWN-1',
+        courseNumber: 'XXXX1001',
+        courseName: '未标注类别的通识课',
+        teacherName: '王老师',
+        credit: 2,
+        campus: '1',
+        courseTypeName: '基础通识',
+        teachingTimeList: [{ weekName: '1-16周', dayOfWeek: '5', beginSection: '9', endSection: '10', teachingPlace: '教二-100' }],
+      },
+    ];
+
+    const list = normalizeXkfwRecords(raw, 'XGXK', campusMap, '1', dictMaps);
+    expect(list[0].courseNature).toBe('general_core');
+    expect(list[1].courseNature).toBe('general_elective');
+    expect(list[2].courseNature).toBe('unknown');
+
+    // 手动覆盖优先级高于自动识别
+    expect(resolveCourseNature(list[2], { [list[2].courseKey]: 'general_core' })).toBe(
+      'general_core',
+    );
+  });
+
+  it('computes granular byNature credit summary accurately', () => {
+    const demo = createDemoSnapshot();
+    const byId = new Map(demo.courses.map((c) => [c.teachingClassId, c]));
+    const summary = computeCreditSummary([
+      byId.get('202520262COMP301201')!, // 专业必修 3.5
+      byId.get('202520262COMP410201')!, // 专业选修 3.0
+      byId.get('202520262CORE101501')!, // 通识核心 2.0
+      byId.get('202520262GENL208801')!, // 通识选修 2.0
+      byId.get('202520262PHYS320801')!, // 跨专业选修 2.0
+      byId.get('202520262PE100401')!,   // 公共/体育必修 1.0
+    ]);
+    expect(summary.byNature.major_required).toBe(3.5);
+    expect(summary.byNature.major_elective).toBe(3);
+    expect(summary.byNature.general_core).toBe(2);
+    expect(summary.byNature.general_elective).toBe(2);
+    expect(summary.byNature.cross_elective).toBe(2);
+    expect(summary.byNature.public_required).toBe(1);
+    expect(summary.total).toBe(13.5);
+  });
+
+  it('keeps unknown honest when TJKC has no nature clue', () => {
+    const res = classifyCourseNature({
+      classType: 'TJKC',
+      courseTypeName: '主修推荐',
+      courseNumber: 'COMP9999',
+    });
+    expect(res.nature).toBe('unknown');
+  });
+});
+
+describe('JWXT full-school cross-selection parser & normalizer', () => {
+  it('parses diverse jwxt YPSJDD time/location string formats', () => {
+    // 1) 地点前置 + 无显式周次
+    const s1 = parseTeachingPlaceString('兴庆校区 中2楼1200 周三 3-4节');
+    expect(s1).toHaveLength(1);
+    expect(s1[0]).toMatchObject({
+      dayOfWeek: 3,
+      startPeriod: 3,
+      endPeriod: 4,
+      location: '兴庆校区 中2楼1200',
+    });
+
+    // 2) 地点前置 + 带周次
+    const s2 = parseTeachingPlaceString('兴庆校区 主楼A101 1-16周 周一 1-2节');
+    expect(s2).toHaveLength(1);
+    expect(s2[0]).toMatchObject({
+      dayOfWeek: 1,
+      startPeriod: 1,
+      endPeriod: 2,
+      weekText: '1-16周',
+      location: '兴庆校区 主楼A101',
+    });
+
+    // 3) 第3节-第4节 + 括号教室 + 多段逗号分隔
+    const s3 = parseTeachingPlaceString(
+      '1-15周(单) 星期三 第3节-第4节 兴庆校区 主楼B-103,第1-16周 星期五 5-6节(中2-1200)',
+    );
+    expect(s3).toHaveLength(2);
+    expect(s3[0]).toMatchObject({
+      dayOfWeek: 3,
+      startPeriod: 3,
+      endPeriod: 4,
+      weekText: '1-15周(单)',
+      location: '兴庆校区 主楼B-103',
+    });
+    expect(s3[1]).toMatchObject({
+      dayOfWeek: 5,
+      startPeriod: 5,
+      endPeriod: 6,
+      weekText: '1-16周',
+      location: '中2-1200',
+    });
+  });
+
+  it('normalizes jwxt qxfbkccx rows into cross-select and general core/elective CourseClass', () => {
+    const rows = [
+      {
+        JXBID: '202520262MATH310801',
+        KCH: 'MATH3108',
+        KCM: '随机过程',
+        KXH: '01',
+        SKJS: '唐老师',
+        KKDWDM_DISPLAY: '数学与统计学院',
+        XF: '3',
+        XS: '48',
+        XXXQDM: '1',
+        XXXQDM_DISPLAY: '兴庆校区',
+        KRL: '90',
+        XKZRS: '60',
+        SKBJ: '数学2301-2302',
+        YPSJDD: '1-16周 星期一 1-2节 兴庆校区 中2-3204',
+        SFXGXK: '0',
+        XNXQDM: '2025-2026-2',
+      },
+      {
+        JXBID: '202520262CORE108801',
+        KCH: 'CORE1088',
+        KCM: '中国古代建筑',
+        KXH: '01',
+        SKJS: '冯老师',
+        KKDWDM_DISPLAY: '人居学院',
+        XF: '2',
+        XXXQDM: '1',
+        XXXQDM_DISPLAY: '兴庆校区',
+        YPSJDD: '兴庆校区 教二-100 周四 7-8节',
+        SFXGXK: '1',
+        XGXKLBDM: '07',
+        XGXKLBDM_DISPLAY: '基础通识类核心课',
+        XNXQDM: '2025-2026-2',
+      },
+      {
+        JXBID: '202520262GENL211001',
+        KCH: 'GENL2110',
+        KCM: '心理学与压力管理',
+        KXH: '01',
+        SKJS: '苏老师',
+        KKDWDM_DISPLAY: '人文学院',
+        XF: '2',
+        XXXQDM: '2',
+        XXXQDM_DISPLAY: '雁塔校区',
+        YPSJDD: '1-16周 星期五 5-6节 财经主楼-201',
+        SFXGXK: '1',
+        XGXKLBDM: '06',
+        XGXKLBDM_DISPLAY: '基础通识类选修课',
+        XNXQDM: '2025-2026-2',
+      },
+    ];
+
+    const normalized = normalizeJwxtSchoolCourseRows(rows, '2025-2026-2');
+    expect(normalized).toHaveLength(3);
+    expect(normalized[0]).toMatchObject({
+      teachingClassId: '202520262MATH310801',
+      classType: 'FAWKC',
+      courseNature: 'cross_elective',
+      dataSource: 'jwxt',
+      classGroup: '数学2301-2302',
+    });
+    expect(normalized[1]).toMatchObject({
+      classType: 'XGXK',
+      courseNature: 'general_core',
+      dataSource: 'jwxt',
+    });
+    expect(normalized[2]).toMatchObject({
+      classType: 'XGXK',
+      courseNature: 'general_elective',
+      dataSource: 'jwxt',
+    });
+
+    const qs = buildJwxtQuerySetting({
+      termCode: '2025-2026-2',
+      courseName: '随机过程',
+      isPublicElective: false,
+    });
+    expect(qs).toContain('"name":"KCM"');
+    expect(qs).toContain('"name":"SFXGXK"');
+    expect(qs).toContain('"name":"XNXQDM"');
+    expect(qs).not.toContain('"name":"SKJS"');
+  });
+});
+
+describe('Security hardening checks', () => {
+  it('enforces HTTPS-only, *.xjtu.edu.cn allowlist, and read-only write-endpoint deny-list', () => {
+    expect(() =>
+      assertSafeXjtuUrl(new URL('https://xkfw.xjtu.edu.cn/xsxkapp/sys/xsxkapp/elective/programCourse.do'), 'POST'),
+    ).not.toThrow();
+    expect(() =>
+      assertSafeXjtuUrl(new URL('https://jwxt.xjtu.edu.cn/jwapp/sys/kcbcx/modules/qxkcb/qxfbkccx.do'), 'POST'),
+    ).not.toThrow();
+
+    // 阻止 HTTP 明文降级
+    expect(() =>
+      assertSafeXjtuUrl(new URL('http://xkfw.xjtu.edu.cn/xsxkapp/sys/xsxkapp/student/register.do')),
+    ).toThrow(/非 HTTPS/);
+
+    // 阻止 SSRF / 域名后缀欺骗
+    expect(() => assertSafeXjtuUrl(new URL('https://evil.com/steal'))).toThrow(/非西交官方域/);
+    expect(() => assertSafeXjtuUrl(new URL('https://169.254.169.254/latest/meta-data/'))).toThrow(
+      /非西交官方域/,
+    );
+    expect(() => assertSafeXjtuUrl(new URL('https://xkfw.xjtu.edu.cn.evil.com/'))).toThrow(
+      /非西交官方域/,
+    );
+
+    // 纵深防御：永久禁止任何选课/退课写入接口
+    expect(() =>
+      assertSafeXjtuUrl(
+        new URL('https://xkfw.xjtu.edu.cn/xsxkapp/sys/xsxkapp/elective/volunteer.do'),
+        'POST',
+      ),
+    ).toThrow(/严格只读模式/);
+    expect(() =>
+      assertSafeXjtuUrl(
+        new URL('https://xkfw.xjtu.edu.cn/xsxkapp/sys/xsxkapp/elective/deleteVolunteer.do'),
+        'GET',
+      ),
+    ).toThrow(/严格只读模式/);
+  });
+
+  it('hardens CookieJar against supercookie scope & CRLF header injection', () => {
+    expect(isSafeCookieDomain('login.xjtu.edu.cn', 'xjtu.edu.cn')).toBe(true);
+    expect(isSafeCookieDomain('login.xjtu.edu.cn', 'edu.cn')).toBe(false);
+    expect(isSafeCookieDomain('login.xjtu.edu.cn', 'cn')).toBe(false);
+    expect(isSafeCookieDomain('login.xjtu.edu.cn', 'evil.com')).toBe(false);
+
+    const jar = new CookieJar();
+    const casUrl = new URL('https://login.xjtu.edu.cn/cas/login');
+    jar.setFromHeader('BAD=1; Domain=.edu.cn; Path=/', casUrl);
+    jar.setFromHeader('INJECT=a\r\nX-Evil: 1; Path=/', casUrl);
+    expect(jar.size()).toBe(0);
+  });
+
+  it('validates local Host/Origin, port, and redacts sensitive tokens in errors', () => {
+    expect(isAllowedLocalHost('127.0.0.1:18721')).toBe(true);
+    expect(isAllowedLocalHost('localhost:5173')).toBe(true);
+    expect(isAllowedLocalHost('evil.com:18721')).toBe(false);
+
+    expect(isAllowedLocalOrigin('http://127.0.0.1:18721')).toBe(true);
+    expect(isAllowedLocalOrigin('http://localhost:5173')).toBe(true);
+    expect(isAllowedLocalOrigin('https://evil.com')).toBe(false);
+    expect(isAllowedLocalOrigin('http://127.0.0.1.evil.com')).toBe(false);
+
+    expect(parseSafePort('18721')).toBe(18721);
+    expect(parseSafePort('80')).toBe(18721);
+    expect(parseSafePort('abc')).toBe(18721);
+
+    const sanitized = sanitizeErrorMessage('upstream failed token=secret123456 cookie=TGC-abc');
+    expect(sanitized).not.toContain('secret123456');
+    expect(sanitized).not.toContain('TGC-abc');
+  });
+
+  it('sanitizes untrusted JSON snapshots, ICS CRLF injection, filenames, and privacy exports', () => {
+    const malicious = JSON.parse(
+      JSON.stringify({
+        version: 1,
+        termLabel: '恶意快照',
+        studentCode: '2233710001',
+        selectedIds: ['ID-1'],
+        courses: [
+          {
+            teachingClassId: 'ID-1\r\nBEGIN:VALARM\r\nACTION:DISPLAY',
+            courseName: '测试课',
+            classType: '__proto__',
+            credit: Number.POSITIVE_INFINITY,
+            sessions: [
+              { dayOfWeek: 1, startPeriod: 1, endPeriod: 2, weeks: [1, 2, 999, -1] },
+              { dayOfWeek: 9, startPeriod: 1, endPeriod: 2, weeks: [1] }, // 非法星期应丢弃
+            ],
+          },
+          { bad: true }, // 缺少必要字段应丢弃
+        ],
+      }),
+    );
+
+    const snap = validateCatalogSnapshot(malicious);
+    expect(snap.courses).toHaveLength(1);
+    // 非法 classType 回退为安全枚举，而非 __proto__
+    expect(snap.courses[0].classType).toBe('FAWKC');
+    expect(snap.courses[0].sessions).toHaveLength(1);
+    expect(snap.courses[0].sessions[0].weeks).toEqual([1, 2]);
+
+    // ICS 导出不得包含未转义 CRLF 注入行
+    const ics = exportToICS('方案\r\nINJECTED', snap.courses, '2026-03-02', 'winter');
+    expect(ics).not.toContain('\r\nBEGIN:VALARM');
+    expect(ics).not.toContain('\r\nINJECTED');
+
+    // 文件名清理
+    expect(sanitizeFilename('../evil/../../a:b*c?.ics')).not.toContain('/');
+    expect(sanitizeFilename('../evil/../../a:b*c?.ics')).not.toContain('..');
+
+    // 脱敏导出隐藏学号与个人已选
+    const shared = sanitizeSnapshotForSharing(createDemoSnapshot());
+    expect(shared.studentCode).toBeUndefined();
+    expect(shared.selectedIds).toEqual([]);
+    expect(shared.courses.every((c) => !c.isPreselected)).toBe(true);
+  });
+
+  describe('Express server security middleware integration', () => {
+    let server: http.Server;
+    let port: number;
+
+    beforeAll(async () => {
+      const app = createApp();
+      server = http.createServer(app);
+      await new Promise<void>((resolve) => {
+        server.listen(0, '127.0.0.1', () => resolve());
+      });
+      port = (server.address() as AddressInfo).port;
+    });
+
+    afterAll(async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    function rawRequest(
+      method: string,
+      reqPath: string,
+      headers: Record<string, string> = {},
+      body?: string,
+    ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+      return new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: reqPath,
+            method,
+            headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString('utf8'),
+              }),
+            );
+          },
+        );
+        req.on('error', reject);
+        if (body) req.write(body);
+        req.end();
+      });
+    }
+
+    it('blocks external Origin CORS, DNS rebinding Host, cross-site Sec-Fetch-Site, and missing CSRF header', async () => {
+      // 1) 外部 Origin 被拒绝（修复原先 cors({ origin: true }) 任意网站可读本地 API 漏洞）
+      const badOrigin = await rawRequest('GET', '/api/health', {
+        Origin: 'https://evil.example',
+      });
+      expect(badOrigin.status).toBe(403);
+      expect(badOrigin.headers['access-control-allow-origin']).toBeUndefined();
+
+      // 2) DNS Rebinding 非法 Host 被拒绝
+      const badHost = await rawRequest('GET', '/api/health', {
+        Host: 'attacker.example:18721',
+      });
+      expect(badHost.status).toBe(403);
+
+      // 3) cross-site API 请求被拒绝
+      const crossSite = await rawRequest('GET', '/api/auth/session', {
+        'Sec-Fetch-Site': 'cross-site',
+      });
+      expect(crossSite.status).toBe(403);
+
+      // 4) POST 缺少自定义 CSRF 头被拒绝
+      const noCsrf = await rawRequest(
+        'POST',
+        '/api/auth/logout',
+        { 'Content-Type': 'application/json' },
+        '{}',
+      );
+      expect(noCsrf.status).toBe(403);
+
+      // 5) 携带合法本地 Origin 与 X-XJTU-Planner 头放行，且响应含安全头、不暴露 studentCode
+      const okHealth = await rawRequest('GET', '/api/health', {
+        Origin: `http://127.0.0.1:${port}`,
+      });
+      expect(okHealth.status).toBe(200);
+      expect(okHealth.headers['x-content-type-options']).toBe('nosniff');
+      expect(okHealth.headers['x-frame-options']).toBe('DENY');
+      expect(okHealth.headers['cache-control']).toContain('no-store');
+      expect(okHealth.headers['x-powered-by']).toBeUndefined();
+      expect(okHealth.body).not.toContain('studentCode');
+
+      // 6) 非法参数被拦截返回 400
+      const badCap = await rawRequest('GET', '/api/xkfw/capacity/bad$id%20inject');
+      expect(badCap.status).toBe(400);
+
+      const badTerm = await rawRequest(
+        'POST',
+        '/api/jwxt/courses/search',
+        { 'Content-Type': 'application/json', 'X-XJTU-Planner': '1' },
+        JSON.stringify({ termCode: '../bad term!' }),
+      );
+      expect(badTerm.status).toBe(400);
+    });
+  });
+});

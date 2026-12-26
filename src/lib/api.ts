@@ -1,9 +1,21 @@
-import type { BatchInfo, CampusInfo, CatalogSnapshot, CoursePoolType } from '@shared/types';
+import type {
+  BatchInfo,
+  CampusInfo,
+  CatalogSnapshot,
+  CoursePoolType,
+  DepartmentOption,
+  ElectiveCategoryOption,
+  SchoolCourseSearchParams,
+  SchoolCourseSearchResult,
+  TermOption,
+} from '@shared/types';
 
 export interface LoginResponse {
   success?: boolean;
   studentCode?: string;
   campus?: string;
+  target?: 'xkfw' | 'jwxt';
+  jwxtLoggedIn?: boolean;
   captcha_required?: boolean;
   mfa_required?: boolean;
   state?: string;
@@ -15,7 +27,9 @@ export interface LoginResponse {
 
 export interface SessionStatusResponse {
   alive: boolean;
+  jwxtAlive: boolean;
   loggedIn: boolean;
+  jwxtLoggedIn: boolean;
   studentCode: string;
   campus: string;
   batchCode: string;
@@ -23,11 +37,20 @@ export interface SessionStatusResponse {
   hasToken: boolean;
 }
 
+export interface JwxtMetadataResponse {
+  currentTerm: string;
+  terms: TermOption[];
+  departments: DepartmentOption[];
+  campuses: CampusInfo[];
+  electiveCategories: ElectiveCategoryOption[];
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      'X-XJTU-Planner': '1',
       ...(init?.headers ?? {}),
     },
   });
@@ -42,12 +65,20 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const xkfwApi = {
-  health: () => requestJson<{ ok: boolean; session: SessionStatusResponse }>('/api/health'),
+  health: () =>
+    requestJson<{ ok: boolean; session: { loggedIn: boolean; jwxtLoggedIn: boolean } }>(
+      '/api/health',
+    ),
 
-  login: (account: string, password: string, captcha = '') =>
+  login: (
+    account: string,
+    password: string,
+    captcha = '',
+    target: 'xkfw' | 'jwxt' = 'xkfw',
+  ) =>
     requestJson<LoginResponse>('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ account, password, captcha }),
+      body: JSON.stringify({ account, password, captcha, target }),
     }),
 
   captchaUrl: () => `/api/auth/captcha?t=${Date.now()}`,
@@ -106,4 +137,14 @@ export const xkfwApi = {
     requestJson<{ teachingClassId: string; selectedCount: number; capacity: number }>(
       `/api/xkfw/capacity/${encodeURIComponent(teachingClassId)}`,
     ),
+
+  jwxtStatus: () => requestJson<{ ready: boolean; studentCode: string }>('/api/jwxt/status'),
+
+  jwxtMeta: () => requestJson<JwxtMetadataResponse>('/api/jwxt/meta'),
+
+  jwxtSearchCourses: (params: SchoolCourseSearchParams) =>
+    requestJson<SchoolCourseSearchResult>('/api/jwxt/courses/search', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
 };

@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   Download,
+  Globe,
   GraduationCap,
   Pencil,
   Plus,
@@ -25,6 +26,7 @@ interface HeaderBarProps {
   onRenamePlan: (id: string, name: string) => void;
   onDeletePlan: (id: string) => void;
   onOpenConnect: () => void;
+  onOpenSchoolCourseSearch: () => void;
   onOpenAutoSchedule: () => void;
   onOpenManualCourse: () => void;
   onOpenImportExport: () => void;
@@ -40,6 +42,7 @@ export function HeaderBar({
   onRenamePlan,
   onDeletePlan,
   onOpenConnect,
+  onOpenSchoolCourseSearch,
   onOpenAutoSchedule,
   onOpenManualCourse,
   onOpenImportExport,
@@ -112,6 +115,15 @@ export function HeaderBar({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            onClick={onOpenSchoolCourseSearch}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 transition cursor-pointer"
+            title="从本科教务系统检索全校开课，提前规划第一轮未开放的跨选课程"
+          >
+            <Globe className="w-3.5 h-3.5 text-amber-600" />
+            <span>全校跨选</span>
+          </button>
+
           <button
             onClick={onOpenAutoSchedule}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 shadow-xs transition cursor-pointer"

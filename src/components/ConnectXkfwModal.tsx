@@ -2,9 +2,11 @@ import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Globe,
   KeyRound,
   Layers,
   Loader2,
+  LogOut,
   Mail,
   Phone,
   RefreshCw,
@@ -23,8 +25,10 @@ import { xkfwApi } from '../lib/api';
 
 interface ConnectXkfwModalProps {
   open: boolean;
+  initialTarget?: 'xkfw' | 'jwxt';
   onClose: () => void;
   onCatalogSynced: (snapshot: CatalogSnapshot) => void;
+  onJwxtLoginSuccess?: () => void;
 }
 
 type Step = 'login' | 'mfa' | 'account-choice' | 'round' | 'sync';
@@ -39,10 +43,13 @@ const SYNC_POOLS: Array<Exclude<CoursePoolType, 'MANUAL'>> = [
 
 export function ConnectXkfwModal({
   open,
+  initialTarget = 'xkfw',
   onClose,
   onCatalogSynced,
+  onJwxtLoginSuccess,
 }: ConnectXkfwModalProps) {
   const [step, setStep] = useState<Step>('login');
+  const [loginTarget, setLoginTarget] = useState<'xkfw' | 'jwxt'>(initialTarget);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -81,13 +88,25 @@ export function ConnectXkfwModal({
     return () => clearTimeout(t);
   }, [countdown]);
 
-  // 打开弹窗时检测是否已有活跃后端会话
+  // 打开弹窗时检测是否已有活跃后端会话；关闭时立即清空密码框
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setPassword('');
+      setCaptchaCode('');
+      setMfaCode('');
+      return;
+    }
+    setLoginTarget(initialTarget);
     setError('');
     xkfwApi
       .session()
       .then((st) => {
+        if (initialTarget === 'jwxt' && st.jwxtAlive) {
+          setStudentCode(st.studentCode);
+          onJwxtLoginSuccess?.();
+          onClose();
+          return;
+        }
         if (st.alive && st.loggedIn) {
           setStudentCode(st.studentCode);
           loadBatches();
@@ -96,9 +115,38 @@ export function ConnectXkfwModal({
       .catch(() => {
         // 后端未连上时留在登录界面提示
       });
-  }, [open]);
+  }, [open, initialTarget]);
 
   if (!open) return null;
+
+  const handleLogoutSession = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      await xkfwApi.logout();
+      setStudentCode('');
+      setBatches([]);
+      setPassword('');
+      setStep('login');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '退出登录失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const finishAuthenticated = async (code: string, target?: 'xkfw' | 'jwxt') => {
+    setPassword('');
+    setCaptchaCode('');
+    setMfaCode('');
+    setStudentCode(code);
+    if ((target ?? loginTarget) === 'jwxt') {
+      onJwxtLoginSuccess?.();
+      onClose();
+      return;
+    }
+    await loadBatches();
+  };
 
   const refreshCaptcha = () => {
     setCaptchaSrc(xkfwApi.captchaUrl());
@@ -136,6 +184,7 @@ export function ConnectXkfwModal({
         account.trim(),
         password,
         captchaRequired ? captchaCode.trim() : '',
+        loginTarget,
       );
 
       if (res.captcha_required) {
@@ -161,8 +210,7 @@ export function ConnectXkfwModal({
       }
 
       if (res.success) {
-        setStudentCode(res.studentCode || account.trim());
-        await loadBatches();
+        await finishAuthenticated(res.studentCode || account.trim(), res.target);
         return;
       }
 
@@ -220,8 +268,7 @@ export function ConnectXkfwModal({
     try {
       const res = await xkfwApi.mfaVerify(mfaCode.trim());
       if (res.success) {
-        setStudentCode(res.studentCode || account.trim());
-        await loadBatches();
+        await finishAuthenticated(res.studentCode || account.trim(), res.target);
       } else {
         setError(res.error || '验证未通过');
       }
@@ -238,8 +285,7 @@ export function ConnectXkfwModal({
     try {
       const res = await xkfwApi.chooseAccount(type);
       if (res.success) {
-        setStudentCode(res.studentCode || account.trim());
-        await loadBatches();
+        await finishAuthenticated(res.studentCode || account.trim(), res.target);
       } else {
         setError(res.error || '身份选择失败');
       }
@@ -338,7 +384,7 @@ export function ConnectXkfwModal({
           <div>
             <span className="font-semibold">严格只读安全模式：</span>
             本地服务仅调用课程查询与容量接口，<strong>绝不调用选课或退课接口</strong>
-            ，密码仅在本地内存用学校 CAS RSA 公钥加密传输，不落盘、不上传任何第三方服务器。
+            ，密码仅在认证瞬间经学校 CAS RSA 公钥加密传输，登录完成后立即从内存清除、不落盘、不上传第三方。
           </div>
         </div>
 
@@ -354,6 +400,33 @@ export function ConnectXkfwModal({
           {/* Step 1: CAS 账号密码登录 */}
           {step === 'login' && (
             <form onSubmit={handleLogin} className="space-y-3.5">
+              {/* 登录目标切换：同步选课系统 / 直连教务全校课表 */}
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setLoginTarget('xkfw')}
+                  className={`py-1.5 px-2.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                    loginTarget === 'xkfw'
+                      ? 'bg-white text-blue-700 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  选课系统 + 全校跨选
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLoginTarget('jwxt')}
+                  className={`py-1.5 px-2.5 rounded-lg text-xs font-semibold transition cursor-pointer inline-flex items-center justify-center gap-1 ${
+                    loginTarget === 'jwxt'
+                      ? 'bg-white text-amber-800 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>仅登录教务查跨选</span>
+                </button>
+              </div>
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   西交统一身份认证账号 (NetID / 学号)
@@ -428,7 +501,11 @@ export function ConnectXkfwModal({
                 ) : (
                   <>
                     <KeyRound className="w-4 h-4" />
-                    <span>登录并获取选课轮次</span>
+                    <span>
+                      {loginTarget === 'jwxt'
+                        ? '登录本科教务系统检索全校跨选课'
+                        : '登录并获取选课轮次'}
+                    </span>
                   </>
                 )}
               </button>
@@ -537,18 +614,29 @@ export function ConnectXkfwModal({
           {/* Step 3: 选择选课轮次（允许预览未开放轮次） */}
           {step === 'round' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center justify-between text-xs gap-2 flex-wrap">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700">
                   <CheckCircle2 className="w-4 h-4" />
                   已登录学号：{studentCode}
                 </span>
-                <button
-                  onClick={loadBatches}
-                  className="text-blue-600 hover:underline inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  刷新轮次
-                </button>
+                <div className="flex items-center gap-3">
+                  <button
+                    onClick={loadBatches}
+                    className="text-blue-600 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    刷新轮次
+                  </button>
+                  <button
+                    onClick={handleLogoutSession}
+                    disabled={loading}
+                    className="text-rose-600 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                    title="清除本地代理中的西交 Cookie 与 Token"
+                  >
+                    <LogOut className="w-3 h-3" />
+                    退出会话
+                  </button>
+                </div>
               </div>
 
               {batches.length === 0 ? (

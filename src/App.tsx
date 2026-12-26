@@ -3,10 +3,13 @@ import { BookMarked, Compass, ListChecks } from 'lucide-react';
 import type {
   CatalogSnapshot,
   CourseClass,
+  CourseNature,
   SchedulePlan,
   SeasonSchedule,
   TrainingPlanEntry,
 } from '@shared/types';
+import { COURSE_NATURE_META } from '@shared/types';
+import { resolveCourseNature } from '@shared/courseClassification';
 import { analyzePlan } from '@shared/conflictEngine';
 import { deriveTrainingPlanFromCatalog } from '@shared/demoData';
 import {
@@ -25,6 +28,7 @@ import { SelectedListPanel } from './components/SelectedListPanel';
 import { TimetableGrid } from './components/TimetableGrid';
 import { CourseDetailModal } from './components/CourseDetailModal';
 import { ConnectXkfwModal } from './components/ConnectXkfwModal';
+import { SchoolCourseSearchModal } from './components/SchoolCourseSearchModal';
 import { AutoSchedulerModal } from './components/AutoSchedulerModal';
 import { ManualCourseModal } from './components/ManualCourseModal';
 import { ImportExportModal } from './components/ImportExportModal';
@@ -42,6 +46,8 @@ export default function App() {
 
   // Modals
   const [connectOpen, setConnectOpen] = useState(false);
+  const [connectTarget, setConnectTarget] = useState<'xkfw' | 'jwxt'>('xkfw');
+  const [schoolSearchOpen, setSchoolSearchOpen] = useState(false);
   const [autoScheduleOpen, setAutoScheduleOpen] = useState(false);
   const [autoScheduleInitialKeys, setAutoScheduleInitialKeys] = useState<string[]>([]);
   const [manualOpen, setManualOpen] = useState(false);
@@ -61,10 +67,42 @@ export default function App() {
     }, 2800);
   };
 
-  // 合并系统/快照课程 + 手动自建课程
-  const allCourses = useMemo(
-    () => [...workspace.catalog.courses, ...workspace.manualCourses],
-    [workspace.catalog.courses, workspace.manualCourses],
+  // 合并系统/快照课程 + 教务全校跨选候选课程 + 手动自建课程，并统一应用用户手动性质覆盖
+  const allCourses = useMemo(() => {
+    const merged: CourseClass[] = [];
+    const seenIds = new Set<string>();
+    const sources = [
+      workspace.catalog.courses,
+      workspace.crossSelectCourses,
+      workspace.manualCourses,
+    ];
+    for (const list of sources) {
+      for (const c of list) {
+        if (seenIds.has(c.teachingClassId)) continue;
+        seenIds.add(c.teachingClassId);
+        const override = workspace.natureOverrides[c.courseKey];
+        if (override) {
+          merged.push({
+            ...c,
+            courseNature: override,
+            courseNatureSource: 'manual',
+          });
+        } else {
+          merged.push(c);
+        }
+      }
+    }
+    return merged;
+  }, [
+    workspace.catalog.courses,
+    workspace.crossSelectCourses,
+    workspace.manualCourses,
+    workspace.natureOverrides,
+  ]);
+
+  const existingCourseIds = useMemo(
+    () => new Set(allCourses.map((c) => c.teachingClassId)),
+    [allCourses],
   );
 
   const courseMap = useMemo(() => {
@@ -282,6 +320,7 @@ export default function App() {
           trainingPlan: prev.trainingPlan.filter((t) => t.courseKey !== cls.courseKey),
         };
       }
+      const nature = resolveCourseNature(cls, prev.natureOverrides);
       const entry: TrainingPlanEntry = {
         courseKey: cls.courseKey,
         courseNumber: cls.courseNumber,
@@ -289,7 +328,8 @@ export default function App() {
           cls.classType === 'TYKC' ? cls.courseName.split('-')[0] || cls.courseName : cls.courseName,
         credit: cls.credit,
         category: cls.classType,
-        required: cls.classType === 'TJKC' || cls.classType === 'TYKC',
+        courseNature: nature,
+        required: nature === 'major_required' || nature === 'public_required',
       };
       return {
         ...prev,
@@ -298,12 +338,137 @@ export default function App() {
     });
   };
 
+  const handleSetCourseNature = (courseKey: string, nature: CourseNature | null) => {
+    setWorkspace((prev) => {
+      const nextOverrides = { ...prev.natureOverrides };
+      if (nature) {
+        nextOverrides[courseKey] = nature;
+      } else {
+        delete nextOverrides[courseKey];
+      }
+      const nextTrainingPlan = prev.trainingPlan.map((entry) => {
+        if (entry.courseKey !== courseKey) return entry;
+        if (!nature) return entry;
+        return {
+          ...entry,
+          courseNature: nature,
+          required: nature === 'major_required' || nature === 'public_required',
+        };
+      });
+      return {
+        ...prev,
+        natureOverrides: nextOverrides,
+        trainingPlan: nextTrainingPlan,
+      };
+    });
+    setInspectClass((cur) =>
+      cur && cur.courseKey === courseKey
+        ? {
+            ...cur,
+            courseNature: nature ?? undefined,
+            courseNatureSource: nature ? 'manual' : cur.courseNatureSource,
+          }
+        : cur,
+    );
+    showToast(
+      nature ? `已将课程性质标注为「${COURSE_NATURE_META[nature].label}」` : '已恢复课程默认性质分类',
+    );
+  };
+
+  const handleImportCrossCourse = (cls: CourseClass, addToPlan: boolean) => {
+    setWorkspace((prev) => {
+      const alreadyInCross = prev.crossSelectCourses.some(
+        (c) => c.teachingClassId === cls.teachingClassId,
+      );
+      const alreadyInCatalog = prev.catalog.courses.some(
+        (c) => c.teachingClassId === cls.teachingClassId,
+      );
+      const nextCross =
+        alreadyInCross || alreadyInCatalog
+          ? prev.crossSelectCourses
+          : [cls, ...prev.crossSelectCourses];
+
+      const nextPlans = addToPlan
+        ? prev.plans.map((p) => {
+            if (p.id !== activePlan.id) return p;
+            if (p.selections.some((s) => s.teachingClassId === cls.teachingClassId)) {
+              return p;
+            }
+            return {
+              ...p,
+              updatedAt: new Date().toISOString(),
+              selections: [
+                ...p.selections,
+                { teachingClassId: cls.teachingClassId, locked: false, volunteerRank: '' },
+              ],
+            };
+          })
+        : prev.plans;
+
+      return {
+        ...prev,
+        crossSelectCourses: nextCross,
+        plans: nextPlans,
+      };
+    });
+    showToast(
+      addToPlan
+        ? `已从全校开课导入并排入《${cls.courseName}》（提前跨选规划）`
+        : `已将《${cls.courseName}》加入跨选规划目录`,
+    );
+  };
+
+  const handleDeleteCrossCourse = (teachingClassId: string) => {
+    setWorkspace((prev) => ({
+      ...prev,
+      crossSelectCourses: prev.crossSelectCourses.filter(
+        (c) => c.teachingClassId !== teachingClassId,
+      ),
+      plans: prev.plans.map((p) => ({
+        ...p,
+        selections: p.selections.filter((s) => s.teachingClassId !== teachingClassId),
+      })),
+    }));
+    showToast('已移出教务跨选候选课程');
+  };
+
+  const handleMergeCrossSnapshot = (snapshot: CatalogSnapshot) => {
+    let addedCount = 0;
+    setWorkspace((prev) => {
+      const existing = new Set<string>([
+        ...prev.catalog.courses.map((c) => c.teachingClassId),
+        ...prev.crossSelectCourses.map((c) => c.teachingClassId),
+      ]);
+      const incoming: CourseClass[] = [];
+      for (const c of snapshot.courses) {
+        if (existing.has(c.teachingClassId)) continue;
+        existing.add(c.teachingClassId);
+        const isGeneral = c.classType === 'XGXK';
+        incoming.push({
+          ...c,
+          classType: isGeneral ? 'XGXK' : 'FAWKC',
+          courseNature: isGeneral ? resolveCourseNature(c) : 'cross_elective',
+          dataSource: c.dataSource ?? 'jwxt',
+          isPreselected: false,
+        });
+      }
+      addedCount = incoming.length;
+      return {
+        ...prev,
+        crossSelectCourses: [...incoming, ...prev.crossSelectCourses],
+      };
+    });
+    showToast(`已从快照追加合并 ${addedCount} 个跨选候选教学班`);
+  };
+
   const handleCatalogSynced = (snapshot: CatalogSnapshot) => {
     setWorkspace((prev) => {
       const fresh = createDefaultWorkspace(snapshot);
       return {
         ...fresh,
+        crossSelectCourses: prev.crossSelectCourses,
         manualCourses: prev.manualCourses,
+        natureOverrides: prev.natureOverrides,
         season: prev.season,
         showWeekend: prev.showWeekend,
         creditGoal: prev.creditGoal,
@@ -444,7 +609,11 @@ export default function App() {
         onDuplicatePlan={handleDuplicatePlan}
         onRenamePlan={handleRenamePlan}
         onDeletePlan={handleDeletePlan}
-        onOpenConnect={() => setConnectOpen(true)}
+        onOpenConnect={() => {
+          setConnectTarget('xkfw');
+          setConnectOpen(true);
+        }}
+        onOpenSchoolCourseSearch={() => setSchoolSearchOpen(true)}
         onOpenAutoSchedule={() => {
           setAutoScheduleInitialKeys([]);
           setAutoScheduleOpen(true);
@@ -521,6 +690,7 @@ export default function App() {
                 onHoverClass={setHoverClass}
                 onInspectClass={setInspectClass}
                 onRefreshCapacity={handleRefreshCapacity}
+                onOpenSchoolCourseSearch={() => setSchoolSearchOpen(true)}
               />
             )}
 
@@ -611,7 +781,7 @@ export default function App() {
 
       {/* 弹窗集合 */}
       <CourseDetailModal
-        course={inspectClass}
+        course={inspectClass ? courseMap.get(inspectClass.teachingClassId) ?? inspectClass : null}
         allCourses={allCourses}
         selectedClasses={activeClasses}
         selectionMeta={
@@ -621,19 +791,42 @@ export default function App() {
         }
         inTrainingPlan={inspectClass ? trainingPlanKeys.has(inspectClass.courseKey) : false}
         isLiveConnected={workspace.catalog.source === 'xkfw'}
+        manualNatureOverride={
+          inspectClass ? workspace.natureOverrides[inspectClass.courseKey] : undefined
+        }
         onClose={() => setInspectClass(null)}
         onToggleClass={handleToggleCourseClass}
         onToggleLock={handleToggleLock}
         onSetVolunteerRank={handleSetVolunteerRank}
         onToggleTrainingPlan={handleToggleTrainingPlan}
+        onSetCourseNature={handleSetCourseNature}
         onDeleteManualCourse={handleDeleteManualCourse}
+        onDeleteCrossCourse={handleDeleteCrossCourse}
         onRefreshCapacity={handleRefreshCapacity}
       />
 
       <ConnectXkfwModal
         open={connectOpen}
+        initialTarget={connectTarget}
         onClose={() => setConnectOpen(false)}
         onCatalogSynced={handleCatalogSynced}
+        onJwxtLoginSuccess={() => {
+          showToast('已登录西交本科教务系统，可检索全校跨选开课');
+          setSchoolSearchOpen(true);
+        }}
+      />
+
+      <SchoolCourseSearchModal
+        open={schoolSearchOpen}
+        selectedClasses={activeClasses}
+        existingCourseIds={existingCourseIds}
+        slotFilter={slotFilter}
+        onClose={() => setSchoolSearchOpen(false)}
+        onOpenConnectJwxt={() => {
+          setConnectTarget('jwxt');
+          setConnectOpen(true);
+        }}
+        onImportCrossCourse={handleImportCrossCourse}
       />
 
       <AutoSchedulerModal
@@ -668,10 +861,13 @@ export default function App() {
         onImportSnapshot={(snapshot) => {
           setWorkspace((prev) => ({
             ...createDefaultWorkspace(snapshot),
+            crossSelectCourses: prev.crossSelectCourses,
             manualCourses: prev.manualCourses,
+            natureOverrides: prev.natureOverrides,
             trainingPlan: deriveTrainingPlanFromCatalog(snapshot.courses),
           }));
         }}
+        onMergeCrossSnapshot={handleMergeCrossSnapshot}
         onImportWorkspace={(ws) => setWorkspace(ws)}
         onResetToDemo={() => setWorkspace(createDefaultWorkspace())}
       />

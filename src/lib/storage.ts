@@ -1,6 +1,7 @@
 import type {
   CatalogSnapshot,
   CourseClass,
+  CourseNature,
   SchedulePlan,
   SeasonSchedule,
   TrainingPlanEntry,
@@ -18,7 +19,11 @@ export interface CreditGoalConfig {
 export interface PersistedWorkspace {
   version: number;
   catalog: CatalogSnapshot;
+  /** 从教务全校课表 (jwxt) 或同学快照追加的跨选规划候选课程（重同步 xkfw 时自动保留） */
+  crossSelectCourses: CourseClass[];
   manualCourses: CourseClass[];
+  /** 用户对课程细分性质的手动标注覆盖（courseKey -> CourseNature） */
+  natureOverrides: Record<string, CourseNature>;
   plans: SchedulePlan[];
   activePlanId: string;
   trainingPlan: TrainingPlanEntry[];
@@ -28,11 +33,33 @@ export interface PersistedWorkspace {
   termStartMonday: string;
 }
 
+const VALID_NATURES = new Set<CourseNature>([
+  'major_required',
+  'major_elective',
+  'general_core',
+  'general_elective',
+  'public_required',
+  'cross_elective',
+  'unknown',
+]);
+
+export function sanitizeNatureOverrides(raw: unknown): Record<string, CourseNature> {
+  const result: Record<string, CourseNature> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (typeof v === 'string' && VALID_NATURES.has(v as CourseNature)) {
+      result[k.slice(0, 120)] = v as CourseNature;
+    }
+  }
+  return result;
+}
+
 export function createDefaultWorkspace(catalogInput?: CatalogSnapshot): PersistedWorkspace {
   const catalog = catalogInput ?? createDemoSnapshot();
   const now = new Date().toISOString();
 
-  // 默认方案自动放入系统已选/预置课并加锁定，若为演示数据再精选两门代表课让用户一进来就能看见精美课表
+  // 默认方案自动放入系统已选/预置课并加锁定，若为演示数据再精选代表课让用户一进来就能看见精美课表
   const preselected = catalog.selectedIds.map((id) => ({
     teachingClassId: id,
     locked: true,
@@ -46,6 +73,7 @@ export function createDefaultWorkspace(catalogInput?: CatalogSnapshot): Persiste
           { teachingClassId: '202520262COMP410201', locked: false, volunteerRank: '1' },
           { teachingClassId: '202520262PHYS320801', locked: false, volunteerRank: '2' },
           { teachingClassId: '202520262CORE101501', locked: false, volunteerRank: '1' },
+          { teachingClassId: '202520262GENL208801', locked: false, volunteerRank: '2' },
         ]
       : [];
 
@@ -68,9 +96,11 @@ export function createDefaultWorkspace(catalogInput?: CatalogSnapshot): Persiste
   };
 
   return {
-    version: 1,
+    version: 2,
     catalog,
+    crossSelectCourses: [],
     manualCourses: [],
+    natureOverrides: {},
     plans: [planA, planB],
     activePlanId: planA.id,
     trainingPlan: deriveTrainingPlanFromCatalog(catalog.courses),
@@ -94,9 +124,13 @@ export function loadWorkspace(): PersistedWorkspace {
       return createDefaultWorkspace();
     }
     return {
-      version: 1,
+      version: 2,
       catalog: parsed.catalog,
+      crossSelectCourses: Array.isArray(parsed.crossSelectCourses)
+        ? parsed.crossSelectCourses
+        : [],
       manualCourses: Array.isArray(parsed.manualCourses) ? parsed.manualCourses : [],
+      natureOverrides: sanitizeNatureOverrides(parsed.natureOverrides),
       plans: parsed.plans,
       activePlanId: parsed.activePlanId || parsed.plans[0].id,
       trainingPlan: Array.isArray(parsed.trainingPlan)

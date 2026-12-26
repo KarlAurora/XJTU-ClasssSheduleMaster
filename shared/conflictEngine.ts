@@ -1,5 +1,6 @@
 import type {
   CourseClass,
+  CourseNature,
   CoursePoolType,
   CreditSummary,
   CrossCampusWarning,
@@ -7,6 +8,7 @@ import type {
   TeachingSession,
   TimeConflict,
 } from './types.js';
+import { resolveCourseNature } from './courseClassification.js';
 import { maskToWeeks, weeksToMask } from './scheduleParser.js';
 
 export interface SessionOverlap {
@@ -135,6 +137,15 @@ export function computeCreditSummary(classes: CourseClass[]): CreditSummary {
     TYKC: 0,
     MANUAL: 0,
   };
+  const byNature: Record<CourseNature, number> = {
+    major_required: 0,
+    major_elective: 0,
+    general_core: 0,
+    general_elective: 0,
+    public_required: 0,
+    cross_elective: 0,
+    unknown: 0,
+  };
 
   // 同门课若误选多班只计一次学分，避免误导
   const seenCourses = new Set<string>();
@@ -145,6 +156,8 @@ export function computeCreditSummary(classes: CourseClass[]): CreditSummary {
     seenCourses.add(c.courseKey);
     const cr = Number.isFinite(c.credit) ? c.credit : 0;
     byPool[c.classType] = roundCredit(byPool[c.classType] + cr);
+    const nature = resolveCourseNature(c);
+    byNature[nature] = roundCredit(byNature[nature] + cr);
     total = roundCredit(total + cr);
   }
 
@@ -154,6 +167,7 @@ export function computeCreditSummary(classes: CourseClass[]): CreditSummary {
     crossSelect: roundCredit(byPool.FAWKC + byPool.MANUAL),
     general: roundCredit(byPool.XGXK),
     byPool,
+    byNature,
     courseCount: seenCourses.size,
   };
 }
