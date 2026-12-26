@@ -26,8 +26,16 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            clone --depth=1 --branch "${GITHUB_REF_NAME}" \
+            "https://github.com/${GITHUB_REPOSITORY}.git" .
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -74,8 +82,16 @@ jobs:
     needs: verify
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            clone --depth=1 --branch "${GITHUB_REF_NAME}" \
+            "https://github.com/${GITHUB_REPOSITORY}.git" .
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -162,8 +178,16 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            clone --depth=1 --branch "${GITHUB_REF_NAME}" \
+            "https://github.com/${GITHUB_REPOSITORY}.git" .
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -197,9 +221,9 @@ jobs:
           # Verify macOS archives preserve executable bits on launcher and embedded node
           for target in mac-arm64 mac-x64; do
             ARCHIVE="release/XJTU-ClasssSheduleMaster-v${VER}-${target}.tar.gz"
-            tar -tvzf "$ARCHIVE" | grep -E '^-rwx.*双击启动-仙交排课大师\.command$'
-            tar -tvzf "$ARCHIVE" | grep -E '^-rwx.*start\.sh$'
-            tar -tvzf "$ARCHIVE" | grep -E '^-rwx.*app/runtime/bin/node$'
+            LC_ALL=C.UTF-8 tar --quoting-style=literal -tvzf "$ARCHIVE" | grep -E '^-rwx.*双击启动-仙交排课大师\.command$'
+            LC_ALL=C.UTF-8 tar --quoting-style=literal -tvzf "$ARCHIVE" | grep -E '^-rwx.*start\.sh$'
+            LC_ALL=C.UTF-8 tar --quoting-style=literal -tvzf "$ARCHIVE" | grep -E '^-rwx.*app/runtime/bin/node$'
           done
 
           # Smoke-test Linux bundle in a path with Chinese chars, spaces and parentheses and stripped PATH
@@ -283,11 +307,12 @@ jobs:
           > 4. 所有压缩包完整性校验值见 \`SHA256SUMS.txt\`。
           EOF
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --title "仙交排课大师 ${TAG}（内置免环境一键傻瓜包）" --notes-file /tmp/release-notes.md
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release edit "$TAG" --repo "${GITHUB_REPOSITORY}" --title "仙交排课大师 ${TAG}（内置免环境一键傻瓜包）" --notes-file /tmp/release-notes.md
           else
             gh release create "$TAG" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
               --title "仙交排课大师 ${TAG}（内置免环境一键傻瓜包）" \
               --notes-file /tmp/release-notes.md
           fi
