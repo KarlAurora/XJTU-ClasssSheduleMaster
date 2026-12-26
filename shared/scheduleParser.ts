@@ -19,6 +19,21 @@ const CHINESE_DAY_MAP: Record<string, number> = {
   '7': 7,
 };
 
+// 模块级预编译正则，避免批量解析数千课程时在循环内重复分配
+const DAY_OF_WEEK_REGEX = /(?:星期|周)([一二三四五六日天七1-7])/;
+const SECTION_RANGE_REGEX = /(\d+)\s*[-~至]\s*(\d+)/;
+const SECTION_SINGLE_REGEX = /(\d+)/;
+const WEEK_BIN_REGEX = /^[01]{4,}$/;
+const DAY_PERIOD_REGEX =
+  /(?:星期|周)([一二三四五六日天七1-7])\s*第?\s*(\d{1,2})\s*节?(?:\s*[-~至]\s*第?\s*(\d{1,2}))?\s*节/;
+const WEEK_TOKEN_REGEX =
+  /(?:第\s*)?(?:\d+(?:\s*[-~至]\s*\d+)?(?:\s*[,，、]\s*\d+(?:\s*[-~至]\s*\d+)?)*)\s*(?:[单双]周|周(?:\s*[（(][单双][)）])?)/;
+const PURE_WEEK_CHARS_REGEX = /^[\d\s\-~至,，、()（）单双第]+$/;
+const DASH_CHAR_SET = new Set(['-', '~', '至']);
+
+// 弱引用缓存：针对不可变 weeks 数组实现 O(1) 位掩码复用，零内存泄漏
+const weeksMaskCache = new WeakMap<readonly number[], number>();
+
 export const DAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'] as const;
 
 export function dayLabel(dayOfWeek: number): string {
@@ -145,13 +160,18 @@ export function formatWeeks(weeks: number[]): string {
   return `${segs.join(',')}周`;
 }
 
-export function weeksToMask(weeks: number[]): number {
+export function weeksToMask(weeks: readonly number[]): number {
+  const cached = weeksMaskCache.get(weeks);
+  if (cached !== undefined) return cached;
+
   let mask = 0;
-  for (const w of weeks) {
+  for (let i = 0; i < weeks.length; i++) {
+    const w = weeks[i];
     if (w >= 1 && w <= 30) {
       mask |= 1 << (w - 1);
     }
   }
+  weeksMaskCache.set(weeks, mask);
   return mask;
 }
 
@@ -182,7 +202,7 @@ export function parseDayOfWeek(val: string | number | undefined): number {
   if (val === undefined || val === null) return 0;
   const str = String(val).trim();
   if (CHINESE_DAY_MAP[str]) return CHINESE_DAY_MAP[str];
-  const m = str.match(/(?:星期|周)([一二三四五六日天七1-7])/);
+  const m = str.match(DAY_OF_WEEK_REGEX);
   if (m && CHINESE_DAY_MAP[m[1]]) return CHINESE_DAY_MAP[m[1]];
   const num = parseInt(str, 10);
   if (num >= 1 && num <= 7) return num;
@@ -205,12 +225,12 @@ export function parseTeachingTimeList(list: RawTeachingTimeItem[] | undefined | 
     let endPeriod = parseInt(String(item.endSection ?? ''), 10);
 
     if ((Number.isNaN(startPeriod) || Number.isNaN(endPeriod)) && item.section) {
-      const sm = item.section.match(/(\d+)\s*[-~至]\s*(\d+)/);
+      const sm = item.section.match(SECTION_RANGE_REGEX);
       if (sm) {
         startPeriod = parseInt(sm[1], 10);
         endPeriod = parseInt(sm[2], 10);
       } else {
-        const one = item.section.match(/(\d+)/);
+        const one = item.section.match(SECTION_SINGLE_REGEX);
         if (one) {
           startPeriod = parseInt(one[1], 10);
           endPeriod = startPeriod;
@@ -224,7 +244,7 @@ export function parseTeachingTimeList(list: RawTeachingTimeItem[] | undefined | 
     endPeriod = Math.min(11, Math.max(startPeriod, endPeriod));
 
     let weeks: number[] = [];
-    if (item.weekBin && /^[01]{4,}$/.test(item.weekBin.trim())) {
+    if (item.weekBin && WEEK_BIN_REGEX.test(item.weekBin.trim())) {
       weeks = parseWeekBinary(item.weekBin.trim());
     }
     if (weeks.length === 0) {
@@ -251,17 +271,11 @@ export function parseTeachingTimeList(list: RawTeachingTimeItem[] | undefined | 
 }
 
 /**
- * 解析 XJTU 组合式时间地点字符串，例如：
- * - "1-16周 星期一 1-2节 中2-1200,1-16周 星期三 3-4节 中2-1200"
- * - "1-2周 星期一 1-4节 主楼D-206,1-2周 星期二 1-4节 主楼D-206"
- * - "1-15周(单) 星期四 第5-6节 涵英楼5-3012; 2-16周(双) 星期五 7-8节 涵英楼5-3012"
- * - "1-8,10-16周 星期二 9-11节 教二-100"
- * - 无教室仅时间："1-16周 星期三 5-6节"
+ * 解析 XJTU 组合式时间地点字符串，兼容 xkfw teachingPlace 与 jwxt YPSJDD 格式。
  */
 export function parseTeachingPlaceString(raw: string | undefined | null): TeachingSession[] {
   if (!raw || !raw.trim()) return [];
 
-  // 注意：逗号可能出现在 "1-8,10-16周" 内部，因此按「逗号/分号后紧跟新时段(周次或星期)」来切分
   const normalized = raw.replace(/\r?\n/g, ';').trim();
   const segments = splitScheduleSegments(normalized);
 
@@ -272,12 +286,7 @@ export function parseTeachingPlaceString(raw: string | undefined | null): Teachi
     const clean = seg.trim();
     if (!clean) continue;
 
-    // 匹配多种 XJTU 时间地点格式（兼容 xkfw teachingPlace 与 jwxt YPSJDD）：
-    // 1) "[周次] (星期X|周X) [第]开始[-第?结束]节 [地点]"
-    // 2) "[前缀地点] [周次] (星期X|周X) [第]开始[-第?结束]节 [后缀地点]"
-    const dayPeriodRegex =
-      /(?:星期|周)([一二三四五六日天七1-7])\s*第?\s*(\d{1,2})\s*节?(?:\s*[-~至]\s*第?\s*(\d{1,2}))?\s*节/;
-    const dpMatch = clean.match(dayPeriodRegex);
+    const dpMatch = clean.match(DAY_PERIOD_REGEX);
     if (!dpMatch || dpMatch.index === undefined) continue;
 
     const beforeDay = clean.slice(0, dpMatch.index).trim();
@@ -294,7 +303,6 @@ export function parseTeachingPlaceString(raw: string | undefined | null): Teachi
     );
     if (day < 1 || day > 7) continue;
 
-    // 从 beforeDay 中拆分出周次表达式与可能前置的校区/教室名
     const { weekPart, prefixLocation } = extractWeeksAndPrefixLocation(beforeDay);
     const location = [prefixLocation, afterPeriod].filter(Boolean).join(' ').trim();
 
@@ -323,10 +331,7 @@ function extractWeeksAndPrefixLocation(beforeDay: string): {
 } {
   if (!beforeDay) return { weekPart: '', prefixLocation: '' };
 
-  // 匹配常见的周次子串，如 "1-16周" / "1-15周(单)" / "第1-8,10-16周" / "1-16单周" / "第3周"
-  const weekTokenRegex =
-    /(?:第\s*)?(?:\d+(?:\s*[-~至]\s*\d+)?(?:\s*[,，、]\s*\d+(?:\s*[-~至]\s*\d+)?)*)\s*(?:[单双]周|周(?:\s*[（(][单双][)）])?)/;
-  const wm = beforeDay.match(weekTokenRegex);
+  const wm = beforeDay.match(WEEK_TOKEN_REGEX);
   if (wm && wm.index !== undefined) {
     const weekPart = wm[0].trim();
     const before = beforeDay.slice(0, wm.index).trim();
@@ -337,39 +342,43 @@ function extractWeeksAndPrefixLocation(beforeDay: string): {
     };
   }
 
-  // 若不包含“周”字但纯数字区间（如 "1-16" 或 "1-15(单)"），按周次处理；否则视为前置地点（如 "兴庆校区 中2楼1200"）
-  if (/^[\d\s\-~至,，、()（）单双第]+$/.test(beforeDay)) {
+  if (PURE_WEEK_CHARS_REGEX.test(beforeDay)) {
     return { weekPart: beforeDay, prefixLocation: '' };
   }
   return { weekPart: '', prefixLocation: beforeDay };
+}
+
+function nextNonSpaceIsDash(text: string, fromIdx: number): boolean {
+  let idx = fromIdx;
+  while (idx < text.length && text.charCodeAt(idx) <= 32) {
+    idx++;
+  }
+  return idx < text.length && DASH_CHAR_SET.has(text[idx]);
 }
 
 /**
  * 智能切分多段课程时间：避免误切 "1-8,10-16周" 内部的逗号
  */
 function splitScheduleSegments(text: string): string[] {
-  // 先按分号拆分
   const semiParts = text.split(/[;；]/).map((s) => s.trim()).filter(Boolean);
   const result: string[] = [];
 
   for (const part of semiParts) {
-    // 在「节」之后遇到的逗号才是新时间段的开始（兼容 "第1节-第2节" 不在第一个"节"就提前误切）
-    let buf = '';
+    let start = 0;
     let seenPeriodToken = false;
     for (let i = 0; i < part.length; i++) {
       const ch = part[i];
-      if (ch === '节' && !/^[-~至]/.test(part.slice(i + 1).trimStart())) {
+      if (ch === '节' && !nextNonSpaceIsDash(part, i + 1)) {
         seenPeriodToken = true;
-        buf += ch;
       } else if ((ch === ',' || ch === '，') && seenPeriodToken) {
-        if (buf.trim()) result.push(buf.trim());
-        buf = '';
+        const seg = part.slice(start, i).trim();
+        if (seg) result.push(seg);
+        start = i + 1;
         seenPeriodToken = false;
-      } else {
-        buf += ch;
       }
     }
-    if (buf.trim()) result.push(buf.trim());
+    const tail = part.slice(start).trim();
+    if (tail) result.push(tail);
   }
 
   return result;

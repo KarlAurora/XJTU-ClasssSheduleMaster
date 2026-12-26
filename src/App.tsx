@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BookMarked, Compass, ListChecks } from 'lucide-react';
 import type {
   CatalogSnapshot,
@@ -15,23 +15,39 @@ import { deriveTrainingPlanFromCatalog } from '@shared/demoData';
 import {
   createDefaultWorkspace,
   loadWorkspace,
-  saveWorkspace,
+  saveWorkspaceSplit,
   type CreditGoalConfig,
   type PersistedWorkspace,
+  type WorkspaceSaveRefs,
 } from './lib/storage';
-import { exportTimetablePng } from './lib/exportPng';
 import { xkfwApi, type UnifiedSyncResponse } from './lib/api';
 import { HeaderBar } from './components/HeaderBar';
 import { CourseExplorer, type SlotFilter } from './components/CourseExplorer';
 import { TrainingPlanPanel } from './components/TrainingPlanPanel';
 import { SelectedListPanel } from './components/SelectedListPanel';
 import { TimetableGrid } from './components/TimetableGrid';
-import { CourseDetailModal } from './components/CourseDetailModal';
-import { ConnectXkfwModal } from './components/ConnectXkfwModal';
-import { SchoolCourseSearchModal } from './components/SchoolCourseSearchModal';
-import { AutoSchedulerModal } from './components/AutoSchedulerModal';
-import { ManualCourseModal } from './components/ManualCourseModal';
-import { ImportExportModal } from './components/ImportExportModal';
+
+// 按需懒加载重型弹窗，大幅削减首屏 JS 体积，且未打开时零 Hook 开销
+const CourseDetailModal = lazy(() =>
+  import('./components/CourseDetailModal').then((m) => ({ default: m.CourseDetailModal })),
+);
+const ConnectXkfwModal = lazy(() =>
+  import('./components/ConnectXkfwModal').then((m) => ({ default: m.ConnectXkfwModal })),
+);
+const SchoolCourseSearchModal = lazy(() =>
+  import('./components/SchoolCourseSearchModal').then((m) => ({
+    default: m.SchoolCourseSearchModal,
+  })),
+);
+const AutoSchedulerModal = lazy(() =>
+  import('./components/AutoSchedulerModal').then((m) => ({ default: m.AutoSchedulerModal })),
+);
+const ManualCourseModal = lazy(() =>
+  import('./components/ManualCourseModal').then((m) => ({ default: m.ManualCourseModal })),
+);
+const ImportExportModal = lazy(() =>
+  import('./components/ImportExportModal').then((m) => ({ default: m.ImportExportModal })),
+);
 
 type LeftTab = 'explorer' | 'plan' | 'selected';
 
@@ -53,19 +69,62 @@ export default function App() {
   const [manualOpen, setManualOpen] = useState(false);
   const [importExportOpen, setImportExportOpen] = useState(false);
 
-  // Toast
+  // Toast（使用 ref 管理定时器，消除连续同文案提示提前消失竞态）
   const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    setToast(msg);
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 2800);
+  }, []);
 
   useEffect(() => {
-    saveWorkspace(workspace);
-  }, [workspace]);
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
-  const showToast = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => {
-      setToast((cur) => (cur === msg ? null : cur));
-    }, 2800);
-  };
+  // 冷热分片防抖持久化 + pagehide 兜底刷盘 + 配额溢出显式提醒
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
+  const saveRefsRef = useRef<WorkspaceSaveRefs>({});
+  const quotaWarnedRef = useRef(false);
+  const isFirstSaveRef = useRef(true);
+
+  useEffect(() => {
+    if (isFirstSaveRef.current) {
+      isFirstSaveRef.current = false;
+      saveRefsRef.current = {
+        catalog: workspace.catalog,
+        crossSelectCourses: workspace.crossSelectCourses,
+      };
+      return;
+    }
+    const timer = setTimeout(() => {
+      const res = saveWorkspaceSplit(workspaceRef.current, saveRefsRef.current);
+      if (res.quotaExceeded && !quotaWarnedRef.current) {
+        quotaWarnedRef.current = true;
+        showToast('浏览器本地存储空间已满，请前往「导入导出」备份存档或清理冗余跨选课程');
+      } else if (res.ok) {
+        quotaWarnedRef.current = false;
+      }
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [workspace, showToast]);
+
+  useEffect(() => {
+    const flushOnHide = () => {
+      saveWorkspaceSplit(workspaceRef.current, saveRefsRef.current);
+    };
+    window.addEventListener('pagehide', flushOnHide);
+    return () => window.removeEventListener('pagehide', flushOnHide);
+  }, []);
 
   // 合并系统/快照课程 + 教务全校跨选候选课程 + 手动自建课程，并统一应用用户手动性质覆盖
   const allCourses = useMemo(() => {
@@ -113,6 +172,9 @@ export default function App() {
     return map;
   }, [allCourses]);
 
+  const courseMapRef = useRef(courseMap);
+  courseMapRef.current = courseMap;
+
   const activePlan = useMemo(
     () => workspace.plans.find((p) => p.id === workspace.activePlanId) ?? workspace.plans[0],
     [workspace.plans, workspace.activePlanId],
@@ -142,165 +204,201 @@ export default function App() {
     [workspace.trainingPlan],
   );
 
-  // 更新当前激活方案的辅助函数
-  const updateActivePlan = (updater: (plan: SchedulePlan) => SchedulePlan) => {
-    setWorkspace((prev) => ({
-      ...prev,
-      plans: prev.plans.map((p) =>
-        p.id === activePlan.id
-          ? { ...updater(p), updatedAt: new Date().toISOString() }
-          : p,
-      ),
-    }));
-  };
+  // 更新当前激活方案的稳定辅助函数（直接读取最新 prev.activePlanId，零闭包依赖）
+  const updateActivePlan = useCallback((updater: (plan: SchedulePlan) => SchedulePlan) => {
+    setWorkspace((prev) => {
+      const targetId = prev.plans.some((p) => p.id === prev.activePlanId)
+        ? prev.activePlanId
+        : prev.plans[0]?.id;
+      return {
+        ...prev,
+        plans: prev.plans.map((p) =>
+          p.id === targetId
+            ? { ...updater(p), updatedAt: new Date().toISOString() }
+            : p,
+        ),
+      };
+    });
+  }, []);
 
   // 选入 / 换班 / 移除教学班
-  const handleToggleCourseClass = (cls: CourseClass) => {
-    const existing = activePlan.selections.find(
-      (s) => s.teachingClassId === cls.teachingClassId,
-    );
+  const handleToggleCourseClass = useCallback(
+    (cls: CourseClass) => {
+      const prevWs = workspaceRef.current;
+      const curPlan =
+        prevWs.plans.find((p) => p.id === prevWs.activePlanId) ?? prevWs.plans[0];
+      const existing = curPlan.selections.find(
+        (s) => s.teachingClassId === cls.teachingClassId,
+      );
 
-    if (existing) {
-      if (existing.locked) {
-        showToast(`「${cls.courseName}」已锁定，请先解锁后再移出`);
+      if (existing) {
+        if (existing.locked) {
+          showToast(`「${cls.courseName}」已锁定，请先解锁后再移出`);
+          return;
+        }
+        updateActivePlan((plan) => ({
+          ...plan,
+          selections: plan.selections.filter(
+            (s) => s.teachingClassId !== cls.teachingClassId,
+          ),
+        }));
+        showToast(`已从「${curPlan.name}」移出《${cls.courseName}》`);
         return;
       }
+
+      // 检查是否已选同门课的其他教学班 -> 一键平滑换班
+      const cmap = courseMapRef.current;
+      const sameCourseSelection = curPlan.selections.find((s) => {
+        const c = cmap.get(s.teachingClassId);
+        return c && c.courseKey === cls.courseKey;
+      });
+
+      if (sameCourseSelection) {
+        if (sameCourseSelection.locked) {
+          showToast('同门课已有锁定教学班，请先解锁后再换班');
+          return;
+        }
+        updateActivePlan((plan) => ({
+          ...plan,
+          selections: plan.selections.map((s) =>
+            s.teachingClassId === sameCourseSelection.teachingClassId
+              ? { ...s, teachingClassId: cls.teachingClassId }
+              : s,
+          ),
+        }));
+        showToast(`已将《${cls.courseName}》切换至 ${cls.teacherName} 教学班`);
+        return;
+      }
+
       updateActivePlan((plan) => ({
         ...plan,
-        selections: plan.selections.filter(
-          (s) => s.teachingClassId !== cls.teachingClassId,
-        ),
+        selections: [
+          ...plan.selections,
+          {
+            teachingClassId: cls.teachingClassId,
+            locked: false,
+            volunteerRank: cls.isPreselected ? '' : '1',
+          },
+        ],
       }));
-      showToast(`已从「${activePlan.name}」移出《${cls.courseName}》`);
-      return;
-    }
+      showToast(`已加入《${cls.courseName}》（${cls.teacherName}）`);
+    },
+    [showToast, updateActivePlan],
+  );
 
-    // 检查是否已选同门课的其他教学班 -> 一键平滑换班
-    const sameCourseSelection = activePlan.selections.find((s) => {
-      const c = courseMap.get(s.teachingClassId);
-      return c && c.courseKey === cls.courseKey;
-    });
-
-    if (sameCourseSelection) {
-      if (sameCourseSelection.locked) {
-        showToast(`同门课已有锁定教学班，请先解锁后再换班`);
-        return;
-      }
+  const handleToggleLock = useCallback(
+    (teachingClassId: string) => {
       updateActivePlan((plan) => ({
         ...plan,
         selections: plan.selections.map((s) =>
-          s.teachingClassId === sameCourseSelection.teachingClassId
-            ? { ...s, teachingClassId: cls.teachingClassId }
-            : s,
+          s.teachingClassId === teachingClassId ? { ...s, locked: !s.locked } : s,
         ),
       }));
-      showToast(`已将《${cls.courseName}》切换至 ${cls.teacherName} 教学班`);
-      return;
-    }
+    },
+    [updateActivePlan],
+  );
 
-    updateActivePlan((plan) => ({
-      ...plan,
-      selections: [
-        ...plan.selections,
-        {
-          teachingClassId: cls.teachingClassId,
-          locked: false,
-          volunteerRank: cls.isPreselected ? '' : '1',
-        },
-      ],
-    }));
-    showToast(`已加入《${cls.courseName}》（${cls.teacherName}）`);
-  };
+  const handleSetVolunteerRank = useCallback(
+    (teachingClassId: string, rank: string) => {
+      updateActivePlan((plan) => ({
+        ...plan,
+        selections: plan.selections.map((s) =>
+          s.teachingClassId === teachingClassId ? { ...s, volunteerRank: rank } : s,
+        ),
+      }));
+    },
+    [updateActivePlan],
+  );
 
-  const handleToggleLock = (teachingClassId: string) => {
-    updateActivePlan((plan) => ({
-      ...plan,
-      selections: plan.selections.map((s) =>
-        s.teachingClassId === teachingClassId ? { ...s, locked: !s.locked } : s,
-      ),
-    }));
-  };
+  const handleRemoveClass = useCallback(
+    (teachingClassId: string) => {
+      updateActivePlan((plan) => ({
+        ...plan,
+        selections: plan.selections.filter((s) => s.teachingClassId !== teachingClassId),
+      }));
+    },
+    [updateActivePlan],
+  );
 
-  const handleSetVolunteerRank = (teachingClassId: string, rank: string) => {
-    updateActivePlan((plan) => ({
-      ...plan,
-      selections: plan.selections.map((s) =>
-        s.teachingClassId === teachingClassId ? { ...s, volunteerRank: rank } : s,
-      ),
-    }));
-  };
-
-  const handleRemoveClass = (teachingClassId: string) => {
-    updateActivePlan((plan) => ({
-      ...plan,
-      selections: plan.selections.filter((s) => s.teachingClassId !== teachingClassId),
-    }));
-  };
-
-  const handleClearUnlocked = () => {
+  const handleClearUnlocked = useCallback(() => {
     updateActivePlan((plan) => ({
       ...plan,
       selections: plan.selections.filter((s) => s.locked),
     }));
     showToast('已清空所有未锁定课程');
-  };
+  }, [showToast, updateActivePlan]);
 
   // 多方案管理
-  const handleCreatePlan = () => {
+  const handleSelectPlan = useCallback((id: string) => {
+    setWorkspace((prev) => ({ ...prev, activePlanId: id }));
+  }, []);
+
+  const handleCreatePlan = useCallback(() => {
     const now = new Date().toISOString();
     const id = `plan-${Date.now()}`;
-    const nextIdx = workspace.plans.length + 1;
-    const preselected = workspace.catalog.selectedIds.map((cid) => ({
-      teachingClassId: cid,
-      locked: true,
-      volunteerRank: '',
-    }));
-    const newPlan: SchedulePlan = {
-      id,
-      name: `方案 ${nextIdx}`,
-      createdAt: now,
-      updatedAt: now,
-      selections: preselected,
-    };
-    setWorkspace((prev) => ({
-      ...prev,
-      plans: [...prev.plans, newPlan],
-      activePlanId: id,
-    }));
-    showToast(`已新建「${newPlan.name}」`);
-  };
+    let createdName = '';
+    setWorkspace((prev) => {
+      const nextIdx = prev.plans.length + 1;
+      createdName = `方案 ${nextIdx}`;
+      const preselected = prev.catalog.selectedIds.map((cid) => ({
+        teachingClassId: cid,
+        locked: true,
+        volunteerRank: '',
+      }));
+      const newPlan: SchedulePlan = {
+        id,
+        name: createdName,
+        createdAt: now,
+        updatedAt: now,
+        selections: preselected,
+      };
+      return {
+        ...prev,
+        plans: [...prev.plans, newPlan],
+        activePlanId: id,
+      };
+    });
+    showToast(`已新建「${createdName || '新方案'}」`);
+  }, [showToast]);
 
-  const handleDuplicatePlan = (sourceId: string) => {
-    const src = workspace.plans.find((p) => p.id === sourceId);
-    if (!src) return;
-    const now = new Date().toISOString();
-    const id = `plan-${Date.now()}`;
-    const copy: SchedulePlan = {
-      ...src,
-      id,
-      name: `${src.name} 副本`,
-      createdAt: now,
-      updatedAt: now,
-      selections: src.selections.map((s) => ({ ...s })),
-    };
-    setWorkspace((prev) => ({
-      ...prev,
-      plans: [...prev.plans, copy],
-      activePlanId: id,
-    }));
-    showToast(`已复制出「${copy.name}」用于方案对比`);
-  };
+  const handleDuplicatePlan = useCallback(
+    (sourceId: string) => {
+      const now = new Date().toISOString();
+      const id = `plan-${Date.now()}`;
+      let copyName = '';
+      setWorkspace((prev) => {
+        const src = prev.plans.find((p) => p.id === sourceId);
+        if (!src) return prev;
+        copyName = `${src.name} 副本`;
+        const copy: SchedulePlan = {
+          ...src,
+          id,
+          name: copyName,
+          createdAt: now,
+          updatedAt: now,
+          selections: src.selections.map((s) => ({ ...s })),
+        };
+        return {
+          ...prev,
+          plans: [...prev.plans, copy],
+          activePlanId: id,
+        };
+      });
+      if (copyName) showToast(`已复制出「${copyName}」用于方案对比`);
+    },
+    [showToast],
+  );
 
-  const handleRenamePlan = (id: string, name: string) => {
+  const handleRenamePlan = useCallback((id: string, name: string) => {
     setWorkspace((prev) => ({
       ...prev,
       plans: prev.plans.map((p) => (p.id === id ? { ...p, name } : p)),
     }));
-  };
+  }, []);
 
-  const handleDeletePlan = (id: string) => {
-    if (workspace.plans.length <= 1) return;
+  const handleDeletePlan = useCallback((id: string) => {
     setWorkspace((prev) => {
+      if (prev.plans.length <= 1) return prev;
       const rest = prev.plans.filter((p) => p.id !== id);
       return {
         ...prev,
@@ -308,10 +406,10 @@ export default function App() {
         activePlanId: prev.activePlanId === id ? rest[0].id : prev.activePlanId,
       };
     });
-  };
+  }, []);
 
   // 培养计划管理
-  const handleToggleTrainingPlan = (cls: CourseClass) => {
+  const handleToggleTrainingPlan = useCallback((cls: CourseClass) => {
     setWorkspace((prev) => {
       const exists = prev.trainingPlan.some((t) => t.courseKey === cls.courseKey);
       if (exists) {
@@ -325,7 +423,9 @@ export default function App() {
         courseKey: cls.courseKey,
         courseNumber: cls.courseNumber,
         courseName:
-          cls.classType === 'TYKC' ? cls.courseName.split('-')[0] || cls.courseName : cls.courseName,
+          cls.classType === 'TYKC'
+            ? cls.courseName.split('-')[0] || cls.courseName
+            : cls.courseName,
         credit: cls.credit,
         category: cls.classType,
         courseNature: nature,
@@ -336,274 +436,386 @@ export default function App() {
         trainingPlan: [...prev.trainingPlan, entry],
       };
     });
-  };
+  }, []);
 
-  const handleSetCourseNature = (courseKey: string, nature: CourseNature | null) => {
-    setWorkspace((prev) => {
-      const nextOverrides = { ...prev.natureOverrides };
-      if (nature) {
-        nextOverrides[courseKey] = nature;
-      } else {
-        delete nextOverrides[courseKey];
-      }
-      const nextTrainingPlan = prev.trainingPlan.map((entry) => {
-        if (entry.courseKey !== courseKey) return entry;
-        if (!nature) return entry;
+  const handleSetCourseNature = useCallback(
+    (courseKey: string, nature: CourseNature | null) => {
+      setWorkspace((prev) => {
+        const nextOverrides = { ...prev.natureOverrides };
+        if (nature) {
+          nextOverrides[courseKey] = nature;
+        } else {
+          delete nextOverrides[courseKey];
+        }
+        const nextTrainingPlan = prev.trainingPlan.map((entry) => {
+          if (entry.courseKey !== courseKey) return entry;
+          if (!nature) return entry;
+          return {
+            ...entry,
+            courseNature: nature,
+            required: nature === 'major_required' || nature === 'public_required',
+          };
+        });
         return {
-          ...entry,
-          courseNature: nature,
-          required: nature === 'major_required' || nature === 'public_required',
+          ...prev,
+          natureOverrides: nextOverrides,
+          trainingPlan: nextTrainingPlan,
         };
       });
-      return {
-        ...prev,
-        natureOverrides: nextOverrides,
-        trainingPlan: nextTrainingPlan,
-      };
-    });
-    setInspectClass((cur) =>
-      cur && cur.courseKey === courseKey
-        ? {
-            ...cur,
-            courseNature: nature ?? undefined,
-            courseNatureSource: nature ? 'manual' : cur.courseNatureSource,
-          }
-        : cur,
-    );
-    showToast(
-      nature ? `已将课程性质标注为「${COURSE_NATURE_META[nature].label}」` : '已恢复课程默认性质分类',
-    );
-  };
-
-  const handleImportCrossCourse = (cls: CourseClass, addToPlan: boolean) => {
-    setWorkspace((prev) => {
-      const alreadyInCross = prev.crossSelectCourses.some(
-        (c) => c.teachingClassId === cls.teachingClassId,
-      );
-      const alreadyInCatalog = prev.catalog.courses.some(
-        (c) => c.teachingClassId === cls.teachingClassId,
-      );
-      const nextCross =
-        alreadyInCross || alreadyInCatalog
-          ? prev.crossSelectCourses
-          : [cls, ...prev.crossSelectCourses];
-
-      const nextPlans = addToPlan
-        ? prev.plans.map((p) => {
-            if (p.id !== activePlan.id) return p;
-            if (p.selections.some((s) => s.teachingClassId === cls.teachingClassId)) {
-              return p;
-            }
-            return {
-              ...p,
-              updatedAt: new Date().toISOString(),
-              selections: [
-                ...p.selections,
-                { teachingClassId: cls.teachingClassId, locked: false, volunteerRank: '' },
-              ],
-            };
-          })
-        : prev.plans;
-
-      return {
-        ...prev,
-        crossSelectCourses: nextCross,
-        plans: nextPlans,
-      };
-    });
-    showToast(
-      addToPlan
-        ? `已从全校开课导入并排入《${cls.courseName}》（提前跨选规划）`
-        : `已将《${cls.courseName}》加入跨选规划目录`,
-    );
-  };
-
-  const handleDeleteCrossCourse = (teachingClassId: string) => {
-    setWorkspace((prev) => ({
-      ...prev,
-      crossSelectCourses: prev.crossSelectCourses.filter(
-        (c) => c.teachingClassId !== teachingClassId,
-      ),
-      plans: prev.plans.map((p) => ({
-        ...p,
-        selections: p.selections.filter((s) => s.teachingClassId !== teachingClassId),
-      })),
-    }));
-    showToast('已移出教务跨选候选课程');
-  };
-
-  const handleMergeCrossSnapshot = (snapshot: CatalogSnapshot) => {
-    let addedCount = 0;
-    setWorkspace((prev) => {
-      const existing = new Set<string>([
-        ...prev.catalog.courses.map((c) => c.teachingClassId),
-        ...prev.crossSelectCourses.map((c) => c.teachingClassId),
-      ]);
-      const incoming: CourseClass[] = [];
-      for (const c of snapshot.courses) {
-        if (existing.has(c.teachingClassId)) continue;
-        existing.add(c.teachingClassId);
-        const isGeneral = c.classType === 'XGXK';
-        incoming.push({
-          ...c,
-          classType: isGeneral ? 'XGXK' : 'FAWKC',
-          courseNature: isGeneral ? resolveCourseNature(c) : 'cross_elective',
-          dataSource: c.dataSource ?? 'jwxt',
-          isPreselected: false,
-        });
-      }
-      addedCount = incoming.length;
-      return {
-        ...prev,
-        crossSelectCourses: [...incoming, ...prev.crossSelectCourses],
-      };
-    });
-    showToast(`已从快照追加合并 ${addedCount} 个跨选候选教学班`);
-  };
-
-  const handleCatalogSynced = (snapshot: CatalogSnapshot, meta?: UnifiedSyncResponse) => {
-    setWorkspace((prev) => {
-      const fresh = createDefaultWorkspace(snapshot);
-      return {
-        ...fresh,
-        crossSelectCourses: prev.crossSelectCourses,
-        manualCourses: prev.manualCourses,
-        natureOverrides: prev.natureOverrides,
-        season: prev.season,
-        showWeekend: prev.showWeekend,
-        creditGoal: prev.creditGoal,
-      };
-    });
-    setSlotFilter(null);
-    setSearchKeyword('');
-    if (meta?.jwxtIncluded && meta.mergeStats) {
-      const { xkfwCount, jwxtAddedCount, enrichedCount } = meta.mergeStats;
-      showToast(
-        `已统一合并 ${snapshot.courses.length} 个教学班（选课系统 ${xkfwCount} + 教务跨选补齐 ${jwxtAddedCount}，补全性质 ${enrichedCount} 门）`,
-      );
-    } else {
-      showToast(`已同步 ${snapshot.courses.length} 个教学班（来自 ${snapshot.termLabel}）`);
-    }
-  };
-
-  const handleRefreshCapacity = async (teachingClassId: string) => {
-    try {
-      const cap = await xkfwApi.checkCapacity(teachingClassId);
-      setWorkspace((prev) => ({
-        ...prev,
-        catalog: {
-          ...prev.catalog,
-          courses: prev.catalog.courses.map((c) =>
-            c.teachingClassId === teachingClassId
-              ? { ...c, capacity: cap.capacity, selectedCount: cap.selectedCount }
-              : c,
-          ),
-        },
-      }));
       setInspectClass((cur) =>
-        cur && cur.teachingClassId === teachingClassId
-          ? { ...cur, capacity: cap.capacity, selectedCount: cap.selectedCount }
+        cur && cur.courseKey === courseKey
+          ? {
+              ...cur,
+              courseNature: nature ?? undefined,
+              courseNatureSource: nature ? 'manual' : cur.courseNatureSource,
+            }
           : cur,
       );
-      showToast(`容量已更新：${cap.selectedCount}/${cap.capacity}`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '容量刷新失败');
-    }
-  };
+      showToast(
+        nature
+          ? `已将课程性质标注为「${COURSE_NATURE_META[nature].label}」`
+          : '已恢复课程默认性质分类',
+      );
+    },
+    [showToast],
+  );
 
-  const handleApplyAutoSchedule = (classes: CourseClass[]) => {
-    const lockedIdSet = new Set(
-      activePlan.selections.filter((s) => s.locked).map((s) => s.teachingClassId),
-    );
-    updateActivePlan((plan) => ({
-      ...plan,
-      selections: classes.map((c) => ({
-        teachingClassId: c.teachingClassId,
-        locked: lockedIdSet.has(c.teachingClassId),
-        volunteerRank: c.isPreselected ? '' : '1',
-      })),
-    }));
-    showToast(`已应用智能无冲突方案（共 ${classes.length} 门课）`);
-  };
+  const handleImportCrossCourse = useCallback(
+    (cls: CourseClass, addToPlan: boolean) => {
+      setWorkspace((prev) => {
+        const alreadyInCross = prev.crossSelectCourses.some(
+          (c) => c.teachingClassId === cls.teachingClassId,
+        );
+        const alreadyInCatalog = prev.catalog.courses.some(
+          (c) => c.teachingClassId === cls.teachingClassId,
+        );
+        const nextCross =
+          alreadyInCross || alreadyInCatalog
+            ? prev.crossSelectCourses
+            : [cls, ...prev.crossSelectCourses];
 
-  const handleSaveAutoScheduleAsNew = (name: string, classes: CourseClass[]) => {
-    const now = new Date().toISOString();
-    const id = `plan-${Date.now()}`;
-    const lockedIdSet = new Set(
-      activePlan.selections.filter((s) => s.locked).map((s) => s.teachingClassId),
-    );
-    const newPlan: SchedulePlan = {
-      id,
-      name,
-      createdAt: now,
-      updatedAt: now,
-      selections: classes.map((c) => ({
-        teachingClassId: c.teachingClassId,
-        locked: lockedIdSet.has(c.teachingClassId),
-        volunteerRank: c.isPreselected ? '' : '1',
-      })),
-    };
-    setWorkspace((prev) => ({
-      ...prev,
-      plans: [...prev.plans, newPlan],
-      activePlanId: id,
-    }));
-    showToast(`已保存新方案「${name}」`);
-  };
+        const targetId = prev.plans.some((p) => p.id === prev.activePlanId)
+          ? prev.activePlanId
+          : prev.plans[0]?.id;
 
-  const handleAddManualCourse = (cls: CourseClass, addToPlan: boolean) => {
-    setWorkspace((prev) => ({
-      ...prev,
-      manualCourses: [cls, ...prev.manualCourses],
-      plans: addToPlan
-        ? prev.plans.map((p) =>
-            p.id === activePlan.id
-              ? {
-                  ...p,
-                  selections: [
-                    ...p.selections,
-                    { teachingClassId: cls.teachingClassId, locked: false, volunteerRank: '' },
-                  ],
-                }
-              : p,
-          )
-        : prev.plans,
-    }));
-    showToast(`已添加自定义课程《${cls.courseName}》`);
-  };
+        const nextPlans = addToPlan
+          ? prev.plans.map((p) => {
+              if (p.id !== targetId) return p;
+              if (p.selections.some((s) => s.teachingClassId === cls.teachingClassId)) {
+                return p;
+              }
+              return {
+                ...p,
+                updatedAt: new Date().toISOString(),
+                selections: [
+                  ...p.selections,
+                  { teachingClassId: cls.teachingClassId, locked: false, volunteerRank: '' },
+                ],
+              };
+            })
+          : prev.plans;
 
-  const handleDeleteManualCourse = (teachingClassId: string) => {
-    setWorkspace((prev) => ({
-      ...prev,
-      manualCourses: prev.manualCourses.filter((c) => c.teachingClassId !== teachingClassId),
-      plans: prev.plans.map((p) => ({
-        ...p,
-        selections: p.selections.filter((s) => s.teachingClassId !== teachingClassId),
-      })),
-    }));
-    showToast('已删除自定义课程');
-  };
+        return {
+          ...prev,
+          crossSelectCourses: nextCross,
+          plans: nextPlans,
+        };
+      });
+      showToast(
+        addToPlan
+          ? `已从全校开课导入并排入《${cls.courseName}》（提前跨选规划）`
+          : `已将《${cls.courseName}》加入跨选规划目录`,
+      );
+    },
+    [showToast],
+  );
 
-  const handleExportPng = () => {
+  const handleDeleteCrossCourse = useCallback(
+    (teachingClassId: string) => {
+      setWorkspace((prev) => ({
+        ...prev,
+        crossSelectCourses: prev.crossSelectCourses.filter(
+          (c) => c.teachingClassId !== teachingClassId,
+        ),
+        plans: prev.plans.map((p) => ({
+          ...p,
+          selections: p.selections.filter((s) => s.teachingClassId !== teachingClassId),
+        })),
+      }));
+      showToast('已移出教务跨选候选课程');
+    },
+    [showToast],
+  );
+
+  const handleMergeCrossSnapshot = useCallback(
+    (snapshot: CatalogSnapshot) => {
+      let addedCount = 0;
+      setWorkspace((prev) => {
+        const existing = new Set<string>([
+          ...prev.catalog.courses.map((c) => c.teachingClassId),
+          ...prev.crossSelectCourses.map((c) => c.teachingClassId),
+        ]);
+        const incoming: CourseClass[] = [];
+        for (const c of snapshot.courses) {
+          if (existing.has(c.teachingClassId)) continue;
+          existing.add(c.teachingClassId);
+          const isGeneral = c.classType === 'XGXK';
+          incoming.push({
+            ...c,
+            classType: isGeneral ? 'XGXK' : 'FAWKC',
+            courseNature: isGeneral ? resolveCourseNature(c) : 'cross_elective',
+            dataSource: c.dataSource ?? 'jwxt',
+            isPreselected: false,
+          });
+        }
+        addedCount = incoming.length;
+        return {
+          ...prev,
+          crossSelectCourses: [...incoming, ...prev.crossSelectCourses],
+        };
+      });
+      showToast(`已从快照追加合并 ${addedCount} 个跨选候选教学班`);
+    },
+    [showToast],
+  );
+
+  const handleCatalogSynced = useCallback(
+    (snapshot: CatalogSnapshot, meta?: UnifiedSyncResponse) => {
+      setWorkspace((prev) => {
+        const fresh = createDefaultWorkspace(snapshot);
+        return {
+          ...fresh,
+          crossSelectCourses: prev.crossSelectCourses,
+          manualCourses: prev.manualCourses,
+          natureOverrides: prev.natureOverrides,
+          season: prev.season,
+          showWeekend: prev.showWeekend,
+          creditGoal: prev.creditGoal,
+        };
+      });
+      setSlotFilter(null);
+      setSearchKeyword('');
+      if (meta?.jwxtIncluded && meta.mergeStats) {
+        const { xkfwCount, jwxtAddedCount, enrichedCount } = meta.mergeStats;
+        showToast(
+          `已统一合并 ${snapshot.courses.length} 个教学班（选课系统 ${xkfwCount} + 教务跨选补齐 ${jwxtAddedCount}，补全性质 ${enrichedCount} 门）`,
+        );
+      } else {
+        showToast(`已同步 ${snapshot.courses.length} 个教学班（来自 ${snapshot.termLabel}）`);
+      }
+    },
+    [showToast],
+  );
+
+  const handleRefreshCapacity = useCallback(
+    async (teachingClassId: string) => {
+      try {
+        const cap = await xkfwApi.checkCapacity(teachingClassId);
+        setWorkspace((prev) => ({
+          ...prev,
+          catalog: {
+            ...prev.catalog,
+            courses: prev.catalog.courses.map((c) =>
+              c.teachingClassId === teachingClassId
+                ? { ...c, capacity: cap.capacity, selectedCount: cap.selectedCount }
+                : c,
+            ),
+          },
+        }));
+        setInspectClass((cur) =>
+          cur && cur.teachingClassId === teachingClassId
+            ? { ...cur, capacity: cap.capacity, selectedCount: cap.selectedCount }
+            : cur,
+        );
+        showToast(`容量已更新：${cap.selectedCount}/${cap.capacity}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '容量刷新失败');
+      }
+    },
+    [showToast],
+  );
+
+  const handleApplyAutoSchedule = useCallback(
+    (classes: CourseClass[]) => {
+      updateActivePlan((plan) => {
+        const lockedIdSet = new Set(
+          plan.selections.filter((s) => s.locked).map((s) => s.teachingClassId),
+        );
+        return {
+          ...plan,
+          selections: classes.map((c) => ({
+            teachingClassId: c.teachingClassId,
+            locked: lockedIdSet.has(c.teachingClassId),
+            volunteerRank: c.isPreselected ? '' : '1',
+          })),
+        };
+      });
+      showToast(`已应用智能无冲突方案（共 ${classes.length} 门课）`);
+    },
+    [showToast, updateActivePlan],
+  );
+
+  const handleSaveAutoScheduleAsNew = useCallback(
+    (name: string, classes: CourseClass[]) => {
+      const now = new Date().toISOString();
+      const id = `plan-${Date.now()}`;
+      setWorkspace((prev) => {
+        const curPlan = prev.plans.find((p) => p.id === prev.activePlanId) ?? prev.plans[0];
+        const lockedIdSet = new Set(
+          curPlan.selections.filter((s) => s.locked).map((s) => s.teachingClassId),
+        );
+        const newPlan: SchedulePlan = {
+          id,
+          name,
+          createdAt: now,
+          updatedAt: now,
+          selections: classes.map((c) => ({
+            teachingClassId: c.teachingClassId,
+            locked: lockedIdSet.has(c.teachingClassId),
+            volunteerRank: c.isPreselected ? '' : '1',
+          })),
+        };
+        return {
+          ...prev,
+          plans: [...prev.plans, newPlan],
+          activePlanId: id,
+        };
+      });
+      showToast(`已保存新方案「${name}」`);
+    },
+    [showToast],
+  );
+
+  const handleAddManualCourse = useCallback(
+    (cls: CourseClass, addToPlan: boolean) => {
+      setWorkspace((prev) => {
+        const targetId = prev.plans.some((p) => p.id === prev.activePlanId)
+          ? prev.activePlanId
+          : prev.plans[0]?.id;
+        return {
+          ...prev,
+          manualCourses: [cls, ...prev.manualCourses],
+          plans: addToPlan
+            ? prev.plans.map((p) =>
+                p.id === targetId
+                  ? {
+                      ...p,
+                      selections: [
+                        ...p.selections,
+                        { teachingClassId: cls.teachingClassId, locked: false, volunteerRank: '' },
+                      ],
+                    }
+                  : p,
+              )
+            : prev.plans,
+        };
+      });
+      showToast(`已添加自定义课程《${cls.courseName}》`);
+    },
+    [showToast],
+  );
+
+  const handleDeleteManualCourse = useCallback(
+    (teachingClassId: string) => {
+      setWorkspace((prev) => ({
+        ...prev,
+        manualCourses: prev.manualCourses.filter((c) => c.teachingClassId !== teachingClassId),
+        plans: prev.plans.map((p) => ({
+          ...p,
+          selections: p.selections.filter((s) => s.teachingClassId !== teachingClassId),
+        })),
+      }));
+      showToast('已删除自定义课程');
+    },
+    [showToast],
+  );
+
+  const handleExportPng = useCallback(async () => {
+    const { exportTimetablePng } = await import('./lib/exportPng');
+    const ws = workspaceRef.current;
+    const plan = ws.plans.find((p) => p.id === ws.activePlanId) ?? ws.plans[0];
+    const cmap = courseMapRef.current;
+    const classes = plan.selections
+      .map((sel) => cmap.get(sel.teachingClassId))
+      .filter((c): c is CourseClass => Boolean(c));
     exportTimetablePng({
-      planName: activePlan.name,
-      termLabel: workspace.catalog.termLabel,
-      classes: activeClasses,
+      planName: plan.name,
+      termLabel: ws.catalog.termLabel,
+      classes,
       selectedWeek,
-      season: workspace.season,
-      showWeekend: workspace.showWeekend,
+      season: ws.season,
+      showWeekend: ws.showWeekend,
     });
     showToast('已导出高清课表 PNG 图片');
-  };
+  }, [selectedWeek, showToast]);
 
-  const handleClickEmptySlot = (dayOfWeek: number, period: number) => {
+  const handleClickEmptySlot = useCallback((dayOfWeek: number, period: number) => {
     setSlotFilter((prev) =>
       prev && prev.dayOfWeek === dayOfWeek && prev.period === period
         ? null
         : { dayOfWeek, period },
     );
     setLeftTab('explorer');
-  };
+  }, []);
+
+  const handleClearSlotFilter = useCallback(() => setSlotFilter(null), []);
+  const handleOpenConnectXkfw = useCallback(() => {
+    setPreferJwxtVerify(false);
+    setConnectOpen(true);
+  }, []);
+  const handleOpenSchoolSearch = useCallback(() => setSchoolSearchOpen(true), []);
+  const handleOpenAutoSchedule = useCallback(() => {
+    setAutoScheduleInitialKeys([]);
+    setAutoScheduleOpen(true);
+  }, []);
+  const handleOpenManualCourse = useCallback(() => setManualOpen(true), []);
+  const handleOpenImportExport = useCallback(() => setImportExportOpen(true), []);
+
+  const handleChangeSeason = useCallback((season: SeasonSchedule) => {
+    setWorkspace((prev) => ({ ...prev, season }));
+  }, []);
+
+  const handleToggleWeekend = useCallback(() => {
+    setWorkspace((prev) => ({ ...prev, showWeekend: !prev.showWeekend }));
+  }, []);
+
+  const handleUpdateCreditGoal = useCallback((creditGoal: CreditGoalConfig) => {
+    setWorkspace((prev) => ({ ...prev, creditGoal }));
+  }, []);
+
+  const handleToggleRequired = useCallback((courseKey: string) => {
+    setWorkspace((prev) => ({
+      ...prev,
+      trainingPlan: prev.trainingPlan.map((t) =>
+        t.courseKey === courseKey ? { ...t, required: !t.required } : t,
+      ),
+    }));
+  }, []);
+
+  const handleRemoveTrainingEntry = useCallback((courseKey: string) => {
+    setWorkspace((prev) => ({
+      ...prev,
+      trainingPlan: prev.trainingPlan.filter((t) => t.courseKey !== courseKey),
+    }));
+  }, []);
+
+  const handleAddTrainingEntry = useCallback((entry: TrainingPlanEntry) => {
+    setWorkspace((prev) => ({
+      ...prev,
+      trainingPlan: [entry, ...prev.trainingPlan],
+    }));
+  }, []);
+
+  const handleJumpToCourse = useCallback((kw: string) => {
+    setSearchKeyword(kw);
+    setSlotFilter(null);
+    setLeftTab('explorer');
+  }, []);
+
+  const handleAutoScheduleFromPlan = useCallback((keys: string[]) => {
+    setAutoScheduleInitialKeys(keys);
+    setAutoScheduleOpen(true);
+  }, []);
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#F6F8FB]">
@@ -611,22 +823,16 @@ export default function App() {
         catalog={workspace.catalog}
         plans={workspace.plans}
         activePlanId={activePlan.id}
-        onSelectPlan={(id) => setWorkspace((prev) => ({ ...prev, activePlanId: id }))}
+        onSelectPlan={handleSelectPlan}
         onCreatePlan={handleCreatePlan}
         onDuplicatePlan={handleDuplicatePlan}
         onRenamePlan={handleRenamePlan}
         onDeletePlan={handleDeletePlan}
-        onOpenConnect={() => {
-          setPreferJwxtVerify(false);
-          setConnectOpen(true);
-        }}
-        onOpenSchoolCourseSearch={() => setSchoolSearchOpen(true)}
-        onOpenAutoSchedule={() => {
-          setAutoScheduleInitialKeys([]);
-          setAutoScheduleOpen(true);
-        }}
-        onOpenManualCourse={() => setManualOpen(true)}
-        onOpenImportExport={() => setImportExportOpen(true)}
+        onOpenConnect={handleOpenConnectXkfw}
+        onOpenSchoolCourseSearch={handleOpenSchoolSearch}
+        onOpenAutoSchedule={handleOpenAutoSchedule}
+        onOpenManualCourse={handleOpenManualCourse}
+        onOpenImportExport={handleOpenImportExport}
       />
 
       {/* 主工作区：左选课与培养计划面板 + 右实时交互课表 */}
@@ -690,14 +896,14 @@ export default function App() {
                 searchKeyword={searchKeyword}
                 onSearchChange={setSearchKeyword}
                 slotFilter={slotFilter}
-                onClearSlotFilter={() => setSlotFilter(null)}
+                onClearSlotFilter={handleClearSlotFilter}
                 isLiveConnected={workspace.catalog.source === 'xkfw'}
                 onToggleCourseClass={handleToggleCourseClass}
                 onToggleTrainingPlan={handleToggleTrainingPlan}
                 onHoverClass={setHoverClass}
                 onInspectClass={setInspectClass}
                 onRefreshCapacity={handleRefreshCapacity}
-                onOpenSchoolCourseSearch={() => setSchoolSearchOpen(true)}
+                onOpenSchoolCourseSearch={handleOpenSchoolSearch}
               />
             )}
 
@@ -708,38 +914,12 @@ export default function App() {
                 allCourses={allCourses}
                 analysis={analysis}
                 creditGoal={workspace.creditGoal}
-                onUpdateCreditGoal={(creditGoal: CreditGoalConfig) =>
-                  setWorkspace((prev) => ({ ...prev, creditGoal }))
-                }
-                onToggleRequired={(courseKey) =>
-                  setWorkspace((prev) => ({
-                    ...prev,
-                    trainingPlan: prev.trainingPlan.map((t) =>
-                      t.courseKey === courseKey ? { ...t, required: !t.required } : t,
-                    ),
-                  }))
-                }
-                onRemoveEntry={(courseKey) =>
-                  setWorkspace((prev) => ({
-                    ...prev,
-                    trainingPlan: prev.trainingPlan.filter((t) => t.courseKey !== courseKey),
-                  }))
-                }
-                onAddEntry={(entry) =>
-                  setWorkspace((prev) => ({
-                    ...prev,
-                    trainingPlan: [entry, ...prev.trainingPlan],
-                  }))
-                }
-                onJumpToCourse={(kw) => {
-                  setSearchKeyword(kw);
-                  setSlotFilter(null);
-                  setLeftTab('explorer');
-                }}
-                onAutoScheduleFromPlan={(keys) => {
-                  setAutoScheduleInitialKeys(keys);
-                  setAutoScheduleOpen(true);
-                }}
+                onUpdateCreditGoal={handleUpdateCreditGoal}
+                onToggleRequired={handleToggleRequired}
+                onRemoveEntry={handleRemoveTrainingEntry}
+                onAddEntry={handleAddTrainingEntry}
+                onJumpToCourse={handleJumpToCourse}
+                onAutoScheduleFromPlan={handleAutoScheduleFromPlan}
               />
             )}
 
@@ -771,13 +951,9 @@ export default function App() {
             selectedWeek={selectedWeek}
             onSelectWeek={setSelectedWeek}
             season={workspace.season}
-            onChangeSeason={(season: SeasonSchedule) =>
-              setWorkspace((prev) => ({ ...prev, season }))
-            }
+            onChangeSeason={handleChangeSeason}
             showWeekend={workspace.showWeekend}
-            onToggleWeekend={() =>
-              setWorkspace((prev) => ({ ...prev, showWeekend: !prev.showWeekend }))
-            }
+            onToggleWeekend={handleToggleWeekend}
             activeSlotFilter={slotFilter}
             onClickEmptySlot={handleClickEmptySlot}
             onClickCourseBlock={setInspectClass}
@@ -786,101 +962,111 @@ export default function App() {
         </section>
       </main>
 
-      {/* 弹窗集合 */}
-      <CourseDetailModal
-        course={inspectClass ? courseMap.get(inspectClass.teachingClassId) ?? inspectClass : null}
-        allCourses={allCourses}
-        selectedClasses={activeClasses}
-        selectionMeta={
-          inspectClass
-            ? activePlan.selections.find((s) => s.teachingClassId === inspectClass.teachingClassId)
-            : undefined
-        }
-        inTrainingPlan={inspectClass ? trainingPlanKeys.has(inspectClass.courseKey) : false}
-        isLiveConnected={workspace.catalog.source === 'xkfw'}
-        manualNatureOverride={
-          inspectClass ? workspace.natureOverrides[inspectClass.courseKey] : undefined
-        }
-        onClose={() => setInspectClass(null)}
-        onToggleClass={handleToggleCourseClass}
-        onToggleLock={handleToggleLock}
-        onSetVolunteerRank={handleSetVolunteerRank}
-        onToggleTrainingPlan={handleToggleTrainingPlan}
-        onSetCourseNature={handleSetCourseNature}
-        onDeleteManualCourse={handleDeleteManualCourse}
-        onDeleteCrossCourse={handleDeleteCrossCourse}
-        onRefreshCapacity={handleRefreshCapacity}
-      />
+      {/* 按需懒加载弹窗集合：未打开时不挂载、不执行内部 useMemo */}
+      <Suspense fallback={null}>
+        {inspectClass && (
+          <CourseDetailModal
+            course={courseMap.get(inspectClass.teachingClassId) ?? inspectClass}
+            allCourses={allCourses}
+            selectedClasses={activeClasses}
+            selectionMeta={activePlan.selections.find(
+              (s) => s.teachingClassId === inspectClass.teachingClassId,
+            )}
+            inTrainingPlan={trainingPlanKeys.has(inspectClass.courseKey)}
+            isLiveConnected={workspace.catalog.source === 'xkfw'}
+            manualNatureOverride={workspace.natureOverrides[inspectClass.courseKey]}
+            onClose={() => setInspectClass(null)}
+            onToggleClass={handleToggleCourseClass}
+            onToggleLock={handleToggleLock}
+            onSetVolunteerRank={handleSetVolunteerRank}
+            onToggleTrainingPlan={handleToggleTrainingPlan}
+            onSetCourseNature={handleSetCourseNature}
+            onDeleteManualCourse={handleDeleteManualCourse}
+            onDeleteCrossCourse={handleDeleteCrossCourse}
+            onRefreshCapacity={handleRefreshCapacity}
+          />
+        )}
 
-      <ConnectXkfwModal
-        open={connectOpen}
-        preferJwxtVerify={preferJwxtVerify}
-        onClose={() => {
-          setConnectOpen(false);
-          setPreferJwxtVerify(false);
-        }}
-        onCatalogSynced={handleCatalogSynced}
-        onJwxtVerified={() => {
-          showToast('教务全校课表二次认证已通过，可直接检索或合并跨选课程');
-          setSchoolSearchOpen(true);
-        }}
-      />
+        {connectOpen && (
+          <ConnectXkfwModal
+            open={connectOpen}
+            preferJwxtVerify={preferJwxtVerify}
+            onClose={() => {
+              setConnectOpen(false);
+              setPreferJwxtVerify(false);
+            }}
+            onCatalogSynced={handleCatalogSynced}
+            onJwxtVerified={() => {
+              showToast('教务全校课表二次认证已通过，可直接检索或合并跨选课程');
+              setSchoolSearchOpen(true);
+            }}
+          />
+        )}
 
-      <SchoolCourseSearchModal
-        open={schoolSearchOpen}
-        selectedClasses={activeClasses}
-        existingCourseIds={existingCourseIds}
-        slotFilter={slotFilter}
-        onClose={() => setSchoolSearchOpen(false)}
-        onOpenConnectJwxt={() => {
-          setPreferJwxtVerify(true);
-          setConnectOpen(true);
-        }}
-        onImportCrossCourse={handleImportCrossCourse}
-      />
+        {schoolSearchOpen && (
+          <SchoolCourseSearchModal
+            open={schoolSearchOpen}
+            selectedClasses={activeClasses}
+            existingCourseIds={existingCourseIds}
+            slotFilter={slotFilter}
+            onClose={() => setSchoolSearchOpen(false)}
+            onOpenConnectJwxt={() => {
+              setPreferJwxtVerify(true);
+              setConnectOpen(true);
+            }}
+            onImportCrossCourse={handleImportCrossCourse}
+          />
+        )}
 
-      <AutoSchedulerModal
-        open={autoScheduleOpen}
-        allCourses={allCourses}
-        lockedClasses={lockedClasses}
-        campuses={workspace.catalog.campuses}
-        initialCourseKeys={autoScheduleInitialKeys}
-        onClose={() => setAutoScheduleOpen(false)}
-        onApplyToCurrent={handleApplyAutoSchedule}
-        onSaveAsNewPlan={handleSaveAutoScheduleAsNew}
-      />
+        {autoScheduleOpen && (
+          <AutoSchedulerModal
+            open={autoScheduleOpen}
+            allCourses={allCourses}
+            lockedClasses={lockedClasses}
+            campuses={workspace.catalog.campuses}
+            initialCourseKeys={autoScheduleInitialKeys}
+            onClose={() => setAutoScheduleOpen(false)}
+            onApplyToCurrent={handleApplyAutoSchedule}
+            onSaveAsNewPlan={handleSaveAutoScheduleAsNew}
+          />
+        )}
 
-      <ManualCourseModal
-        open={manualOpen}
-        campuses={workspace.catalog.campuses}
-        onClose={() => setManualOpen(false)}
-        onAddManualCourse={handleAddManualCourse}
-      />
+        {manualOpen && (
+          <ManualCourseModal
+            open={manualOpen}
+            campuses={workspace.catalog.campuses}
+            onClose={() => setManualOpen(false)}
+            onAddManualCourse={handleAddManualCourse}
+          />
+        )}
 
-      <ImportExportModal
-        open={importExportOpen}
-        workspace={workspace}
-        activePlan={activePlan}
-        activeClasses={activeClasses}
-        courseMap={courseMap}
-        onClose={() => setImportExportOpen(false)}
-        onExportPng={handleExportPng}
-        onUpdateTermStartMonday={(termStartMonday) =>
-          setWorkspace((prev) => ({ ...prev, termStartMonday }))
-        }
-        onImportSnapshot={(snapshot) => {
-          setWorkspace((prev) => ({
-            ...createDefaultWorkspace(snapshot),
-            crossSelectCourses: prev.crossSelectCourses,
-            manualCourses: prev.manualCourses,
-            natureOverrides: prev.natureOverrides,
-            trainingPlan: deriveTrainingPlanFromCatalog(snapshot.courses),
-          }));
-        }}
-        onMergeCrossSnapshot={handleMergeCrossSnapshot}
-        onImportWorkspace={(ws) => setWorkspace(ws)}
-        onResetToDemo={() => setWorkspace(createDefaultWorkspace())}
-      />
+        {importExportOpen && (
+          <ImportExportModal
+            open={importExportOpen}
+            workspace={workspace}
+            activePlan={activePlan}
+            activeClasses={activeClasses}
+            courseMap={courseMap}
+            onClose={() => setImportExportOpen(false)}
+            onExportPng={handleExportPng}
+            onUpdateTermStartMonday={(termStartMonday) =>
+              setWorkspace((prev) => ({ ...prev, termStartMonday }))
+            }
+            onImportSnapshot={(snapshot) => {
+              setWorkspace((prev) => ({
+                ...createDefaultWorkspace(snapshot),
+                crossSelectCourses: prev.crossSelectCourses,
+                manualCourses: prev.manualCourses,
+                natureOverrides: prev.natureOverrides,
+                trainingPlan: deriveTrainingPlanFromCatalog(snapshot.courses),
+              }));
+            }}
+            onMergeCrossSnapshot={handleMergeCrossSnapshot}
+            onImportWorkspace={(ws) => setWorkspace(ws)}
+            onResetToDemo={() => setWorkspace(createDefaultWorkspace())}
+          />
+        )}
+      </Suspense>
 
       {/* 轻提示 Toast */}
       {toast && (

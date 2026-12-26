@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import {
   AlertCircle,
   BookMarked,
@@ -35,7 +35,7 @@ interface TrainingPlanPanelProps {
   onAutoScheduleFromPlan: (courseKeys: string[]) => void;
 }
 
-export function TrainingPlanPanel({
+export const TrainingPlanPanel = memo(function TrainingPlanPanel({
   trainingPlan,
   selectedClasses,
   allCourses,
@@ -487,4 +487,4 @@ export function TrainingPlanPanel({
       </div>
     </div>
   );
-}
+});

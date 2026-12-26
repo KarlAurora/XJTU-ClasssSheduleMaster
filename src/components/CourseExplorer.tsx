@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -80,7 +80,9 @@ const NATURE_TABS: Array<{ key: NatureFilter; label: string }> = [
   { key: 'unknown', label: '待细分' },
 ];
 
-export function CourseExplorer({
+const WINDOW_STEP = 60;
+
+export const CourseExplorer = memo(function CourseExplorer({
   allCourses,
   selectedClasses,
   campuses,
@@ -103,6 +105,39 @@ export function CourseExplorer({
   const [onlyConflictFree, setOnlyConflictFree] = useState(false);
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [visibleCount, setVisibleCount] = useState(WINDOW_STEP);
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
+
+  const deferredKeyword = useDeferredValue(searchKeyword);
+
+  // 预构建课程检索与性质索引：仅在 allCourses 变化时运行一次，消除每次按键的重复分类与字符串拼接
+  const indexedCourses = useMemo(
+    () =>
+      allCourses.map((c) => {
+        const nature = resolveCourseNature(c);
+        const searchText = [
+          c.courseName,
+          c.courseNumber,
+          c.teacherName,
+          c.teachingClassId,
+          c.departmentName || '',
+          c.teachingPlace,
+          c.courseTypeName,
+          COURSE_NATURE_META[nature].label,
+          c.classGroup || '',
+          c.campusName,
+        ]
+          .join(' ')
+          .toLowerCase();
+        return { course: c, nature, searchText };
+      }),
+    [allCourses],
+  );
+
+  const selectedIdSet = useMemo(
+    () => new Set(selectedClasses.map((s) => s.teachingClassId)),
+    [selectedClasses],
+  );
 
   // 统计各分类课程数
   const poolCounts = useMemo(() => {
@@ -123,7 +158,7 @@ export function CourseExplorer({
     return counts;
   }, [allCourses]);
 
-  // 统计当前选课池下各细分性质课程数（便于精准区分专业必修/专业选修、通识核心/通识选修）
+  // 统计当前选课池下各细分性质课程数（复用预计算索引）
   const natureCounts = useMemo(() => {
     const counts: Record<NatureFilter, number> = {
       ALL: 0,
@@ -135,31 +170,32 @@ export function CourseExplorer({
       cross_elective: 0,
       unknown: 0,
     };
-    for (const c of allCourses) {
+    for (const item of indexedCourses) {
+      const c = item.course;
       if (poolFilter === 'PRESELECTED' && !c.isPreselected) continue;
       if (poolFilter !== 'ALL' && poolFilter !== 'PRESELECTED' && c.classType !== poolFilter) {
         continue;
       }
       counts.ALL++;
-      counts[resolveCourseNature(c)]++;
+      counts[item.nature]++;
     }
     return counts;
-  }, [allCourses, poolFilter]);
+  }, [indexedCourses, poolFilter]);
 
   // 过滤并按课程归组
   const groups = useMemo(() => {
-    const kw = searchKeyword.trim().toLowerCase();
+    const kw = deferredKeyword.trim().toLowerCase();
     const map = new Map<string, CourseGroup>();
 
-    for (const c of allCourses) {
+    for (const item of indexedCourses) {
+      const c = item.course;
       if (poolFilter === 'PRESELECTED') {
         if (!c.isPreselected) continue;
       } else if (poolFilter !== 'ALL' && c.classType !== poolFilter) {
         continue;
       }
 
-      const nature = resolveCourseNature(c);
-      if (natureFilter !== 'ALL' && nature !== natureFilter) {
+      if (natureFilter !== 'ALL' && item.nature !== natureFilter) {
         continue;
       }
 
@@ -177,22 +213,8 @@ export function CourseExplorer({
         if (!matchesSlot) continue;
       }
 
-      if (kw) {
-        const hay = [
-          c.courseName,
-          c.courseNumber,
-          c.teacherName,
-          c.teachingClassId,
-          c.departmentName || '',
-          c.teachingPlace,
-          c.courseTypeName,
-          COURSE_NATURE_META[nature].label,
-          c.classGroup || '',
-          c.campusName,
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!hay.includes(kw)) continue;
+      if (kw && !item.searchText.includes(kw)) {
+        continue;
       }
 
       if (onlyConflictFree) {
@@ -213,7 +235,7 @@ export function CourseExplorer({
           credit: c.credit,
           classType: c.classType,
           courseTypeName: c.courseTypeName,
-          courseNature: nature,
+          courseNature: item.nature,
           departmentName: c.departmentName || '',
           classes: [c],
         });
@@ -249,15 +271,41 @@ export function CourseExplorer({
       return a.courseName.localeCompare(b.courseName, 'zh-CN');
     });
   }, [
-    allCourses,
+    indexedCourses,
     poolFilter,
     natureFilter,
     campusFilter,
     slotFilter,
-    searchKeyword,
+    deferredKeyword,
     onlyConflictFree,
     selectedClasses,
   ]);
+
+  // 筛选条件变化时重置渐进渲染窗口，避免一次性挂载上千课程组 DOM
+  useEffect(() => {
+    setVisibleCount(WINDOW_STEP);
+  }, [poolFilter, natureFilter, campusFilter, slotFilter, deferredKeyword, onlyConflictFree, allCourses]);
+
+  useEffect(() => {
+    const el = loadMoreRef.current;
+    if (!el || visibleCount >= groups.length) return;
+    if (typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleCount((prev) => Math.min(groups.length, prev + WINDOW_STEP));
+        }
+      },
+      { rootMargin: '240px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [visibleCount, groups.length]);
+
+  const visibleGroups = useMemo(
+    () => groups.slice(0, visibleCount),
+    [groups, visibleCount],
+  );
 
   const toggleExpand = (courseKey: string) => {
     setExpandedKeys((prev) => {
@@ -455,17 +503,20 @@ export function CourseExplorer({
             </button>
           </div>
         ) : (
-          groups.map((group) => {
-            const meta = COURSE_POOL_META[group.classType];
-            const natureMeta = COURSE_NATURE_META[group.courseNature];
-            const hasJwxtPreview = group.classes.some((c) => c.dataSource === 'jwxt');
-            const selectedInGroup = group.classes.find((c) =>
-              selectedClasses.some((s) => s.teachingClassId === c.teachingClassId),
-            );
-            const inPlanChecklist = trainingPlanKeys.has(group.courseKey);
-            // 当用户搜索或空位过滤、或只有少量结果时自动展开，方便快速挑班
-            const autoExpanded = Boolean(searchKeyword.trim() || slotFilter || groups.length <= 4);
-            const isExpanded = expandedKeys.has(group.courseKey) || autoExpanded;
+          <>
+            {visibleGroups.map((group) => {
+              const meta = COURSE_POOL_META[group.classType];
+              const natureMeta = COURSE_NATURE_META[group.courseNature];
+              const hasJwxtPreview = group.classes.some((c) => c.dataSource === 'jwxt');
+              const selectedInGroup = group.classes.find((c) =>
+                selectedIdSet.has(c.teachingClassId),
+              );
+              const inPlanChecklist = trainingPlanKeys.has(group.courseKey);
+              // 仅在结果较少时自动展开（避免单字搜索匹配数百门课时一次性挂载数万 DOM 节点）
+              const autoExpanded =
+                groups.length <= 4 ||
+                (Boolean(deferredKeyword.trim() || slotFilter) && groups.length <= 12);
+              const isExpanded = expandedKeys.has(group.courseKey) || autoExpanded;
 
             return (
               <div
@@ -729,9 +780,23 @@ export function CourseExplorer({
                 )}
               </div>
             );
-          })
+          })}
+            {visibleCount < groups.length && (
+              <div ref={loadMoreRef} className="py-3 text-center">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setVisibleCount((prev) => Math.min(groups.length, prev + WINDOW_STEP))
+                  }
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 transition cursor-pointer"
+                >
+                  已显示 {visibleGroups.length} / {groups.length} 门课程，点击加载更多
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>
   );
-}
+});

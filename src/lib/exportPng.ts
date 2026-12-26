@@ -5,7 +5,7 @@ import {
   type SeasonSchedule,
 } from '@shared/types';
 import { DAY_LABELS } from '@shared/scheduleParser';
-import { analyzePlan } from '@shared/conflictEngine';
+import { analyzePlan, layoutDayScheduleBlocks } from '@shared/conflictEngine';
 import { sanitizeFilename } from '@shared/exporters';
 
 export interface PngExportOptions {
@@ -114,12 +114,12 @@ export function exportTimetablePng(opts: PngExportOptions): void {
     ctx.fillText(`${pt.start}-${pt.end}`, gridLeft + leftColW / 2, y + 42);
   }
 
-  // 绘制课程卡片（按天做重叠加宽布局）
+  // 绘制课程卡片（连通冲突簇等宽布局，彻底避免链式交叠遮挡）
   for (let day = 1; day <= days; day++) {
     const blocks: Array<{
       course: CourseClass;
-      start: number;
-      end: number;
+      startPeriod: number;
+      endPeriod: number;
       weekText: string;
       location: string;
     }> = [];
@@ -130,41 +130,32 @@ export function exportTimetablePng(opts: PngExportOptions): void {
         if (selectedWeek !== 'all' && !s.weeks.includes(selectedWeek)) continue;
         blocks.push({
           course: c,
-          start: s.startPeriod,
-          end: s.endPeriod,
+          startPeriod: s.startPeriod,
+          endPeriod: s.endPeriod,
           weekText: s.weekText,
           location: s.location,
         });
       }
     }
 
-    // 简单列分配避免重叠遮挡
-    blocks.sort((a, b) => a.start - b.start || b.end - a.end);
-    const colEnds: number[] = [];
-    const placed = blocks.map((b) => {
-      let col = colEnds.findIndex((endP) => endP < b.start);
-      if (col === -1) {
-        col = colEnds.length;
-        colEnds.push(b.end);
-      } else {
-        colEnds[col] = b.end;
-      }
-      return { ...b, col };
-    });
+    const placed = layoutDayScheduleBlocks(blocks);
 
     for (const item of placed) {
-      const concurrent = placed.filter(
-        (o) => !(o.end < item.start || o.start > item.end),
-      );
-      const totalCols = Math.max(1, ...concurrent.map((o) => o.col + 1));
-      const colW = (dayColW - 8) / totalCols;
+      const colW = (dayColW - 8) / item.totalCols;
       const x = gridLeft + leftColW + (day - 1) * dayColW + 4 + item.col * colW;
-      const y = gridTop + dayHeaderH + (item.start - 1) * rowH + 3;
+      const y = gridTop + dayHeaderH + (item.startPeriod - 1) * rowH + 3;
       const w = colW - 3;
-      const h = (item.end - item.start + 1) * rowH - 6;
+      const h = (item.endPeriod - item.startPeriod + 1) * rowH - 6;
 
       const meta = COURSE_POOL_META[item.course.classType];
-      const isConflict = analysis.conflictingClassIds.has(item.course.teachingClassId);
+      const isConflict = analysis.conflicts.some(
+        (cf) =>
+          (cf.classAId === item.course.teachingClassId ||
+            cf.classBId === item.course.teachingClassId) &&
+          cf.dayOfWeek === day &&
+          (selectedWeek === 'all' || cf.overlapWeeks.includes(selectedWeek)) &&
+          cf.overlapPeriods.some((p) => p >= item.startPeriod && p <= item.endPeriod),
+      );
 
       // 圆角卡片
       drawRoundRect(ctx, x, y, w, h, 8);

@@ -39,6 +39,22 @@ check_health() {
   curl -fsS --max-time 2 "http://127.0.0.1:${p}/api/health" 2>/dev/null | grep -q '"read-only-planner"'
 }
 
+find_free_port() {
+  local start_port="$1"
+  node -e '
+    const net = require("node:net");
+    const base = Number(process.argv[1]) || 18721;
+    function probe(p) {
+      if (p > base + 30 || p > 65535) process.exit(1);
+      const srv = net.createServer();
+      srv.once("error", () => probe(p + 1));
+      srv.once("listening", () => { srv.close(() => { process.stdout.write(String(p)); process.exit(0); }); });
+      srv.listen(p, "127.0.0.1");
+    }
+    probe(base);
+  ' "$start_port"
+}
+
 if ! command -v node >/dev/null 2>&1; then
   echo "[ERR ] 未检测到 Node.js，请先安装 Node.js (>= 20): https://nodejs.org/"
   exit 1
@@ -55,13 +71,13 @@ if [[ ! -d "$PROJECT_ROOT/node_modules" ]]; then
 fi
 
 if [[ "$DEV_MODE" -eq 1 ]]; then
-  echo "[INFO] 以开发热重载模式启动 (http://localhost:5173)..."
+  echo "[INFO] 以开发热重载模式启动 (http://127.0.0.1:18720)..."
   if [[ "$NO_BROWSER" -eq 0 ]]; then
     (
       for _ in $(seq 1 40); do
         sleep 0.5
-        if curl -fsS --max-time 1 "http://localhost:5173" >/dev/null 2>&1; then
-          open_browser "http://localhost:5173"
+        if curl -fsS --max-time 1 "http://127.0.0.1:18720" >/dev/null 2>&1; then
+          open_browser "http://127.0.0.1:18720"
           break
         fi
       done
@@ -80,6 +96,16 @@ if [[ "$REBUILD" -eq 1 ]] || [[ ! -f "dist/index.html" ]] || [[ ! -f "dist-serve
   echo "[INFO] 正在构建 WebUI 与本地只读服务..."
   "$PKG_MGR" run build
 fi
+
+TARGET_PORT="$(find_free_port "$PORT" || true)"
+if [[ -z "$TARGET_PORT" ]]; then
+  echo "[ERR ] 端口 ${PORT}-$((PORT + 30)) 均被占用，请使用 --port 参数指定其他端口。"
+  exit 1
+fi
+if [[ "$TARGET_PORT" != "$PORT" ]]; then
+  echo "[WARN] 默认端口 ${PORT} 已被其他程序占用，已自动切换至端口 ${TARGET_PORT}。"
+fi
+PORT="$TARGET_PORT"
 
 echo "[INFO] 正在启动本地服务：http://127.0.0.1:${PORT} ..."
 PORT="$PORT" node dist-server/server/index.js &

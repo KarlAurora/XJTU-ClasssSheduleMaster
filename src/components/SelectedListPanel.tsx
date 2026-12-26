@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -38,7 +39,7 @@ const VOLUNTEER_OPTIONS = [
   { value: 'backup', label: '捡漏备选' },
 ];
 
-export function SelectedListPanel({
+export const SelectedListPanel = memo(function SelectedListPanel({
   selections,
   courseMap,
   allCourses,
@@ -50,14 +51,21 @@ export function SelectedListPanel({
   onHoverClass,
   onClearUnlocked,
 }: SelectedListPanelProps) {
-  const items = selections
-    .map((sel) => ({ sel, cls: courseMap.get(sel.teachingClassId) }))
-    .filter((x): x is { sel: PlanSelection; cls: CourseClass } => Boolean(x.cls));
+  const items = useMemo(
+    () =>
+      selections
+        .map((sel) => ({ sel, cls: courseMap.get(sel.teachingClassId) }))
+        .filter((x): x is { sel: PlanSelection; cls: CourseClass } => Boolean(x.cls)),
+    [selections, courseMap],
+  );
 
-  const siblingsCountMap = new Map<string, number>();
-  for (const c of allCourses) {
-    siblingsCountMap.set(c.courseKey, (siblingsCountMap.get(c.courseKey) ?? 0) + 1);
-  }
+  const siblingsCountMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const c of allCourses) {
+      map.set(c.courseKey, (map.get(c.courseKey) ?? 0) + 1);
+    }
+    return map;
+  }, [allCourses]);
 
   return (
     <div className="flex flex-col h-full min-h-0">
@@ -219,4 +227,4 @@ export function SelectedListPanel({
       </div>
     </div>
   );
-}
+});

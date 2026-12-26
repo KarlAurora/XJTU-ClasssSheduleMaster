@@ -127,7 +127,7 @@ export function SchoolCourseSearchModal({
     let cancelled = false;
     (async () => {
       try {
-        const st = await xkfwApi.jwxtStatus();
+        const st = await xkfwApi.jwxtEnsureSso();
         if (cancelled) return;
         if (st.needsSafetyVerify) {
           setNeedsSafetyVerify(true);

@@ -14,6 +14,7 @@ import {
   type RawTeachingTimeItem,
 } from '../../shared/scheduleParser.js';
 import { XKFW_BASE_URL, XjtuCasSession } from '../auth/casClient.js';
+import type { HttpRequestOptions } from '../http/cookieJar.js';
 
 interface PoolQueryConfig {
   endpoint: string;
@@ -36,6 +37,29 @@ const ALL_POOLS: Array<Exclude<CoursePoolType, 'MANUAL'>> = [
   'XGXK',
   'TYKC',
 ];
+
+const UPSTREAM_CONCURRENCY = 3; // 温和受控并发上限，兼顾提速与对学校选课系统友好
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const cur = nextIdx++;
+        results[cur] = await worker(items[cur], cur);
+      }
+    }),
+  );
+  return results;
+}
 
 function asString(v: unknown): string {
   if (v === null || v === undefined) return '';
@@ -160,7 +184,8 @@ function extractNatureHints(
   const typeCode = get('courseType', 'type', 'teachingClassType');
   const typeName = get('courseTypeName', 'typeName', 'teachingClassTypeName');
 
-  const isCompulsoryRaw = primary.isCompulsory ?? primary.compulsory ?? fallback?.isCompulsory ?? fallback?.compulsory;
+  const isCompulsoryRaw =
+    primary.isCompulsory ?? primary.compulsory ?? fallback?.isCompulsory ?? fallback?.compulsory;
   const sfxxRaw = primary.sfxx ?? fallback?.sfxx;
   let isCompulsory = asBooleanFlag(isCompulsoryRaw);
   if (isCompulsory === undefined) {
@@ -431,7 +456,9 @@ export function normalizeSelectedRecords(
         '已预置/已选课程',
       courseNature: classified.nature,
       courseNatureSource: classified.source,
-      rawNatureLabel: firstNonEmpty(hints.courseNatureName, hints.publicCourseTypeName, hints.typeName) || undefined,
+      rawNatureLabel:
+        firstNonEmpty(hints.courseNatureName, hints.publicCourseTypeName, hints.typeName) ||
+        undefined,
       dataSource: 'xkfw',
       departmentName: asString(raw.departmentName) || undefined,
       campus,
@@ -452,12 +479,18 @@ export function normalizeSelectedRecords(
  */
 export class XkfwReadOnlyClient {
   private campusList: CampusInfo[] = [];
+  private campusMapCache = new Map<string, string>();
   private dictionaryMaps = new Map<string, Map<string, string>>();
   private batchTypeMap = new Map<string, string>();
   private batchNameMap = new Map<string, string>();
   private poolCache = new Map<string, CourseClass[]>();
+  private syncInFlight = false;
 
   constructor(private readonly cas: XjtuCasSession) {}
+
+  public isSyncInFlight(): boolean {
+    return this.syncInFlight;
+  }
 
   public clearCache(): void {
     this.poolCache.clear();
@@ -468,8 +501,13 @@ export class XkfwReadOnlyClient {
     return this.campusList;
   }
 
+  private setCampusList(list: CampusInfo[]): void {
+    this.campusList = list;
+    this.campusMapCache = new Map(list.map((c) => [c.code, c.name]));
+  }
+
   private getCampusMap(): Map<string, string> {
-    return new Map(this.campusList.map((c) => [c.code, c.name]));
+    return this.campusMapCache;
   }
 
   private async ensureAlive(): Promise<void> {
@@ -485,17 +523,53 @@ export class XkfwReadOnlyClient {
     }
   }
 
+  /**
+   * 带过期自动重试的 JSON 请求：若 TTL 缓存期内上游实际失效跳转 CAS，自动清除缓存续期并重试一次。
+   */
+  private async requestJson<T>(
+    url: string,
+    opts: HttpRequestOptions,
+    opEpoch: number,
+  ): Promise<T> {
+    const exec = async () =>
+      this.cas.http.request(url, {
+        ...opts,
+        headers: { ...(opts.headers ?? {}), Token: this.cas.token },
+      });
+
+    let resp = await exec();
+    if (this.cas.currentEpoch !== opEpoch) {
+      throw new Error('会话已重置，操作已取消');
+    }
+
+    const isRedirectedToCas =
+      resp.finalUrl.includes('login.xjtu.edu.cn') || resp.finalUrl.includes('/cas/');
+    if (isRedirectedToCas || resp.status === 401) {
+      this.cas.invalidateAliveCache();
+      const relogged = await this.cas.reloginIfNeeded();
+      if (!relogged || this.cas.currentEpoch !== opEpoch) {
+        throw new Error('西交选课会话已过期，请重新登录');
+      }
+      resp = await exec();
+      if (this.cas.currentEpoch !== opEpoch) {
+        throw new Error('会话已重置，操作已取消');
+      }
+    }
+
+    try {
+      return JSON.parse(resp.bodyText) as T;
+    } catch {
+      throw new Error('选课系统返回了非预期响应格式（可能尚未开放或会话已失效）');
+    }
+  }
+
   public async getBatches(): Promise<BatchInfo[]> {
     await this.ensureAlive();
+    const opEpoch = this.cas.currentEpoch;
     const url = `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/student/${encodeURIComponent(
       this.cas.studentCode,
     )}.do?timestamp=${Date.now()}`;
-    const resp = await this.cas.http.request(url, {
-      method: 'GET',
-      headers: { Token: this.cas.token },
-    });
-
-    const j = JSON.parse(resp.bodyText) as {
+    const j = await this.requestJson<{
       data?: {
         electiveBatchList?: Array<{
           code?: string;
@@ -504,14 +578,14 @@ export class XkfwReadOnlyClient {
           typeCode?: string;
         }>;
       };
-    };
+    }>(url, { method: 'GET' }, opEpoch);
 
     const list = j.data?.electiveBatchList ?? [];
     return list.map((b) => {
       const code = asString(b.code);
       const name = asString(b.name);
       const typeCode = asString(b.typeCode);
-      if (code) {
+      if (code && this.cas.currentEpoch === opEpoch) {
         this.batchTypeMap.set(code, typeCode);
         this.batchNameMap.set(code, name);
       }
@@ -531,49 +605,46 @@ export class XkfwReadOnlyClient {
     batchType: string;
   }> {
     await this.ensureAlive();
+    const opEpoch = this.cas.currentEpoch;
     this.cas.batchCode = batchCode;
     this.cas.batchType = this.batchTypeMap.get(batchCode) || '';
     this.clearCache();
 
-    // POST xkxf.do 进入轮次并获取学生默认校区
-    const xkxfResp = await this.cas.http.request(
-      `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/student/xkxf.do`,
-      {
-        method: 'POST',
-        headers: { Token: this.cas.token },
-        form: {
-          xh: this.cas.studentCode,
-          xklcdm: batchCode,
-          xklclx: '01',
+    // 并行触发进入轮次与字典拉取（xkxf.do 返回学生默认校区，dictionary.do 返回校区与课程性质字典）
+    const [xkxfResult, dictResult] = await Promise.allSettled([
+      this.requestJson<{ data?: { campus?: string } }>(
+        `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/student/xkxf.do`,
+        {
+          method: 'POST',
+          form: {
+            xh: this.cas.studentCode,
+            xklcdm: batchCode,
+            xklclx: '01',
+          },
         },
-      },
-    );
-
-    try {
-      const xj = JSON.parse(xkxfResp.bodyText) as { data?: { campus?: string } };
-      if (xj.data?.campus) {
-        this.cas.campus = asString(xj.data.campus);
-      }
-    } catch {
-      // 某些预览轮次可能返回空 data，继续读取字典
-    }
-
-    // GET dictionary.do 获取全校校区字典
-    const dictResp = await this.cas.http.request(
-      `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/publicinfo/dictionary.do?timestamp=${Date.now()}`,
-      {
-        method: 'GET',
-        headers: { Token: this.cas.token },
-      },
-    );
-
-    try {
-      const dj = JSON.parse(dictResp.bodyText) as {
+        opEpoch,
+      ),
+      this.requestJson<{
         data?: {
           dictionaryList?: Record<string, Array<{ code?: string; name?: string }>>;
         };
-      };
-      const dictList = dj.data?.dictionaryList ?? {};
+      }>(
+        `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/publicinfo/dictionary.do?timestamp=${Date.now()}`,
+        { method: 'GET' },
+        opEpoch,
+      ),
+    ]);
+
+    if (this.cas.currentEpoch !== opEpoch) {
+      throw new Error('会话已重置，操作已取消');
+    }
+
+    if (xkxfResult.status === 'fulfilled' && xkxfResult.value.data?.campus) {
+      this.cas.campus = asString(xkxfResult.value.data.campus);
+    }
+
+    if (dictResult.status === 'fulfilled') {
+      const dictList = dictResult.value.data?.dictionaryList ?? {};
       this.dictionaryMaps.clear();
       for (const [dictKey, entries] of Object.entries(dictList)) {
         if (!Array.isArray(entries)) continue;
@@ -588,11 +659,13 @@ export class XkfwReadOnlyClient {
         }
       }
       const xq = dictList.XQ ?? [];
-      this.campusList = xq
-        .map((item) => ({ code: asString(item.code), name: asString(item.name) }))
-        .filter((item) => Boolean(item.code));
-    } catch {
-      this.campusList = [];
+      this.setCampusList(
+        xq
+          .map((item) => ({ code: asString(item.code), name: asString(item.name) }))
+          .filter((item) => Boolean(item.code)),
+      );
+    } else {
+      this.setCampusList([]);
       this.dictionaryMaps.clear();
     }
 
@@ -610,18 +683,14 @@ export class XkfwReadOnlyClient {
 
   public async querySelected(): Promise<CourseClass[]> {
     await this.ensureAlive();
+    const opEpoch = this.cas.currentEpoch;
     const params = new URLSearchParams({
       timestamp: String(Date.now()),
       studentCode: this.cas.studentCode,
       electiveBatchCode: this.cas.batchCode,
     });
     const url = `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/elective/courseResult.do?${params.toString()}`;
-    const resp = await this.cas.http.request(url, {
-      method: 'GET',
-      headers: { Token: this.cas.token },
-    });
-
-    const j = JSON.parse(resp.bodyText) as { dataList?: unknown };
+    const j = await this.requestJson<{ dataList?: unknown }>(url, { method: 'GET' }, opEpoch);
     return normalizeSelectedRecords(j.dataList, this.getCampusMap(), this.dictionaryMaps);
   }
 
@@ -632,13 +701,16 @@ export class XkfwReadOnlyClient {
     forceRefresh = false,
   ): Promise<CourseClass[]> {
     await this.ensureAlive();
+    const opEpoch = this.cas.currentEpoch;
     const targetCampus = campus || this.cas.campus || '1';
     const cacheKey = `${this.cas.batchCode}:${classType}:${targetCampus}`;
 
     let courses = !forceRefresh ? this.poolCache.get(cacheKey) : undefined;
     if (!courses) {
-      courses = await this.fetchAllPages(classType, targetCampus);
-      this.poolCache.set(cacheKey, courses);
+      courses = await this.fetchAllPages(classType, targetCampus, opEpoch);
+      if (this.cas.currentEpoch === opEpoch) {
+        this.poolCache.set(cacheKey, courses);
+      }
     }
 
     if (!keyword.trim()) return courses;
@@ -655,6 +727,7 @@ export class XkfwReadOnlyClient {
   private async fetchAllPages(
     classType: Exclude<CoursePoolType, 'MANUAL'>,
     campus: string,
+    opEpoch: number,
   ): Promise<CourseClass[]> {
     const cfg = POOL_QUERY_CONFIGS[classType];
     const url = `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/elective/${cfg.endpoint}`;
@@ -677,16 +750,17 @@ export class XkfwReadOnlyClient {
         order: '',
       });
 
-    const firstResp = await this.cas.http.request(url, {
-      method: 'POST',
-      headers: { Token: this.cas.token },
-      form: { querySetting: makeQuerySetting(0) },
-    });
-
-    const firstJson = JSON.parse(firstResp.bodyText) as {
+    const firstJson = await this.requestJson<{
       totalCount?: number | string;
       dataList?: unknown;
-    };
+    }>(
+      url,
+      {
+        method: 'POST',
+        form: { querySetting: makeQuerySetting(0) },
+      },
+      opEpoch,
+    );
 
     const all: CourseClass[] = [
       ...normalizeXkfwRecords(firstJson.dataList, classType, campusMap, campus, this.dictionaryMaps),
@@ -695,19 +769,35 @@ export class XkfwReadOnlyClient {
     const totalCount = Number(firstJson.totalCount ?? 0);
     const totalPages = Math.min(40, Math.ceil(totalCount / 50));
 
-    for (let page = 1; page < totalPages; page++) {
-      const pageResp = await this.cas.http.request(url, {
-        method: 'POST',
-        headers: { Token: this.cas.token },
-        form: { querySetting: makeQuerySetting(page) },
-      });
-      try {
-        const pj = JSON.parse(pageResp.bodyText) as { dataList?: unknown };
-        all.push(
-          ...normalizeXkfwRecords(pj.dataList, classType, campusMap, campus, this.dictionaryMaps),
-        );
-      } catch {
-        break;
+    if (totalPages > 1) {
+      const remainingPages = Array.from({ length: totalPages - 1 }, (_, i) => i + 1);
+      const pageLists = await mapWithConcurrency(
+        remainingPages,
+        UPSTREAM_CONCURRENCY,
+        async (page) => {
+          try {
+            const pj = await this.requestJson<{ dataList?: unknown }>(
+              url,
+              {
+                method: 'POST',
+                form: { querySetting: makeQuerySetting(page) },
+              },
+              opEpoch,
+            );
+            return normalizeXkfwRecords(
+              pj.dataList,
+              classType,
+              campusMap,
+              campus,
+              this.dictionaryMaps,
+            );
+          } catch {
+            return [] as CourseClass[];
+          }
+        },
+      );
+      for (const pageCourses of pageLists) {
+        all.push(...pageCourses);
       }
     }
 
@@ -720,6 +810,7 @@ export class XkfwReadOnlyClient {
     capacity: number;
   }> {
     await this.ensureAlive();
+    const opEpoch = this.cas.currentEpoch;
     const params = new URLSearchParams({
       teachingClassId,
       capacitySuffix: '',
@@ -727,13 +818,9 @@ export class XkfwReadOnlyClient {
       timestamp: String(Date.now()),
     });
     const url = `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/elective/teachingclass/capacity.do?${params.toString()}`;
-    const resp = await this.cas.http.request(url, {
-      method: 'GET',
-      headers: { Token: this.cas.token },
-    });
-    const j = JSON.parse(resp.bodyText) as {
+    const j = await this.requestJson<{
       data?: { numberOfSelected?: string | number; classCapacity?: string | number };
-    };
+    }>(url, { method: 'GET' }, opEpoch);
     const capacity = Number(j.data?.classCapacity ?? 0);
     const selectedCount = Number(j.data?.numberOfSelected ?? 0);
     if (!Number.isFinite(capacity) || capacity <= 0) {
@@ -743,67 +830,91 @@ export class XkfwReadOnlyClient {
   }
 
   /**
-   * 一键同步指定校区（或默认校区 + 常见跨选校区）的完整选课池 + 已选课，返回可直接离线保存的 CatalogSnapshot
+   * 一键同步指定校区的完整选课池 + 已选课，采用受控并发显著缩短同步耗时，返回可直接离线保存的 CatalogSnapshot
    */
   public async syncCatalog(
     campusCodes?: string[],
     pools: Array<Exclude<CoursePoolType, 'MANUAL'>> = ALL_POOLS,
   ): Promise<CatalogSnapshot> {
-    await this.ensureAlive();
-    const targetCampuses =
-      campusCodes && campusCodes.length > 0
-        ? campusCodes
-        : [this.cas.campus || this.campusList[0]?.code || '1'];
+    if (this.syncInFlight) {
+      throw new Error('正在同步课程目录，请等待当前同步完成');
+    }
+    this.syncInFlight = true;
+    try {
+      await this.ensureAlive();
+      const opEpoch = this.cas.currentEpoch;
+      const targetCampuses =
+        campusCodes && campusCodes.length > 0
+          ? campusCodes
+          : [this.cas.campus || this.campusList[0]?.code || '1'];
 
-    const selectedList = await this.querySelected().catch(() => [] as CourseClass[]);
-    const selectedIds = selectedList.map((c) => c.teachingClassId);
-    const selectedSet = new Set(selectedIds);
-
-    const merged = new Map<string, CourseClass>();
-
-    // 先放入五大池课程（元数据更全），再合并已选课程
-    for (const campus of targetCampuses) {
-      for (const pool of pools) {
-        try {
-          const list = await this.queryPool(pool, campus, '', true);
-          for (const item of list) {
-            const existing = merged.get(item.teachingClassId);
-            if (!existing) {
-              merged.set(item.teachingClassId, {
-                ...item,
-                isPreselected: selectedSet.has(item.teachingClassId),
-              });
-            }
-          }
-        } catch {
-          // 某些轮次可能暂未开放某一分类（例如方案外跨选 FAWKC），跳过而不中断整体同步
+      const tasks: Array<{ campus: string; pool: Exclude<CoursePoolType, 'MANUAL'> }> = [];
+      for (const campus of targetCampuses) {
+        for (const pool of pools) {
+          tasks.push({ campus, pool });
         }
       }
-    }
 
-    for (const sel of selectedList) {
-      const existing = merged.get(sel.teachingClassId);
-      if (existing) {
-        existing.isPreselected = true;
-        if (!existing.credit && sel.credit) existing.credit = sel.credit;
-      } else {
-        merged.set(sel.teachingClassId, sel);
+      const [selectedList, poolResults] = await Promise.all([
+        this.querySelected().catch(() => [] as CourseClass[]),
+        mapWithConcurrency(tasks, UPSTREAM_CONCURRENCY, async ({ campus, pool }) => {
+          try {
+            return await this.queryPool(pool, campus, '', true);
+          } catch {
+            // 某些轮次可能暂未开放某一分类（例如方案外跨选 FAWKC），跳过而不中断整体同步
+            return [] as CourseClass[];
+          }
+        }),
+      ]);
+
+      if (this.cas.currentEpoch !== opEpoch) {
+        throw new Error('会话已重置，同步已取消');
       }
-    }
 
-    const batchName = this.batchNameMap.get(this.cas.batchCode) || this.cas.batchCode || '当前选课轮次';
-    return {
-      version: 1,
-      exportedAt: new Date().toISOString(),
-      source: 'xkfw',
-      termLabel: batchName,
-      batchCode: this.cas.batchCode,
-      batchName,
-      studentCode: this.cas.studentCode,
-      defaultCampus: this.cas.campus,
-      campuses: this.campusList,
-      courses: Array.from(merged.values()),
-      selectedIds,
-    };
+      const selectedIds = selectedList.map((c) => c.teachingClassId);
+      const selectedSet = new Set(selectedIds);
+      const merged = new Map<string, CourseClass>();
+
+      // 先放入五大池课程（元数据更全），再合并已选课程
+      for (const list of poolResults) {
+        for (const item of list) {
+          const existing = merged.get(item.teachingClassId);
+          if (!existing) {
+            merged.set(item.teachingClassId, {
+              ...item,
+              isPreselected: selectedSet.has(item.teachingClassId),
+            });
+          }
+        }
+      }
+
+      for (const sel of selectedList) {
+        const existing = merged.get(sel.teachingClassId);
+        if (existing) {
+          existing.isPreselected = true;
+          if (!existing.credit && sel.credit) existing.credit = sel.credit;
+        } else {
+          merged.set(sel.teachingClassId, sel);
+        }
+      }
+
+      const batchName =
+        this.batchNameMap.get(this.cas.batchCode) || this.cas.batchCode || '当前选课轮次';
+      return {
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        source: 'xkfw',
+        termLabel: batchName,
+        batchCode: this.cas.batchCode,
+        batchName,
+        studentCode: this.cas.studentCode,
+        defaultCampus: this.cas.campus,
+        campuses: this.campusList,
+        courses: Array.from(merged.values()),
+        selectedIds,
+      };
+    } finally {
+      this.syncInFlight = false;
+    }
   }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -69,6 +69,18 @@ export function ConnectXkfwModal({
   const [captchaRequired, setCaptchaRequired] = useState(false);
   const [captchaCode, setCaptchaCode] = useState('');
   const [captchaSrc, setCaptchaSrc] = useState('');
+  const captchaBlobUrlRef = useRef<string | null>(null);
+
+  const revokeCaptchaBlob = () => {
+    if (captchaBlobUrlRef.current) {
+      URL.revokeObjectURL(captchaBlobUrlRef.current);
+      captchaBlobUrlRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => revokeCaptchaBlob();
+  }, []);
 
   // MFA / Safety Verify
   const [isSafetyVerify, setIsSafetyVerify] = useState(false);
@@ -109,13 +121,15 @@ export function ConnectXkfwModal({
     return () => clearTimeout(t);
   }, [countdown]);
 
-  // 打开弹窗时检测是否已有活跃后端会话；关闭时立即清空敏感输入框
+  // 打开弹窗时检测是否已有活跃后端会话；关闭时立即清空敏感输入框并释放验证码 Blob URL
   useEffect(() => {
     if (!open) {
       setPassword('');
       setCaptchaCode('');
       setMfaCode('');
       setMfaReturnStep(null);
+      revokeCaptchaBlob();
+      setCaptchaSrc('');
       return;
     }
     setError('');
@@ -124,7 +138,7 @@ export function ConnectXkfwModal({
       try {
         const [st, jw] = await Promise.all([
           xkfwApi.session(),
-          xkfwApi.jwxtStatus().catch(() => ({
+          xkfwApi.jwxtEnsureSso().catch(() => ({
             ready: false,
             needsSafetyVerify: false,
             studentCode: '',
@@ -204,7 +218,7 @@ export function ConnectXkfwModal({
     setLoading(true);
     setError('');
     try {
-      const st = await xkfwApi.jwxtStatus();
+      const st = await xkfwApi.jwxtEnsureSso();
       if (st.ready) {
         setJwxtReady(true);
         setJwxtNeedsSafetyVerify(false);
@@ -310,9 +324,16 @@ export function ConnectXkfwModal({
     await loadBatches();
   };
 
-  const refreshCaptcha = () => {
-    setCaptchaSrc(xkfwApi.captchaUrl());
+  const refreshCaptcha = async () => {
     setCaptchaCode('');
+    try {
+      const nextUrl = await xkfwApi.fetchCaptchaBlobUrl();
+      revokeCaptchaBlob();
+      captchaBlobUrlRef.current = nextUrl;
+      setCaptchaSrc(nextUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '获取图形验证码失败');
+    }
   };
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -334,7 +355,7 @@ export function ConnectXkfwModal({
 
       if (res.captcha_required) {
         setCaptchaRequired(true);
-        refreshCaptcha();
+        await refreshCaptcha();
         setError(res.error || '请输入图形验证码后继续登录');
         return;
       }
@@ -461,7 +482,7 @@ export function ConnectXkfwModal({
             : ['1'],
       );
       // 顺便刷新 jwxt 状态与学期列表，确保合并同步选项开箱即用
-      const jw = await xkfwApi.jwxtStatus().catch(() => ({
+      const jw = await xkfwApi.jwxtEnsureSso().catch(() => ({
         ready: jwxtReady,
         needsSafetyVerify: jwxtNeedsSafetyVerify,
         studentCode: '',
@@ -623,7 +644,7 @@ export function ConnectXkfwModal({
                     <span className="text-xs font-semibold text-slate-700">图形验证码</span>
                     <button
                       type="button"
-                      onClick={refreshCaptcha}
+                      onClick={() => void refreshCaptcha()}
                       className="inline-flex items-center gap-1 text-xs text-blue-600 hover:underline cursor-pointer"
                     >
                       <RefreshCw className="w-3 h-3" />
@@ -635,7 +656,7 @@ export function ConnectXkfwModal({
                       <img
                         src={captchaSrc}
                         alt="CAS 验证码"
-                        onClick={refreshCaptcha}
+                        onClick={() => void refreshCaptcha()}
                         className="h-10 rounded-lg border border-slate-200 cursor-pointer bg-white"
                       />
                     )}

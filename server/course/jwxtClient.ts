@@ -305,7 +305,8 @@ export function mergeXkfwAndJwxtCourses(
   for (const xc of xkfwCourses) {
     seenIds.add(xc.teachingClassId);
     const exactMatch = jwxtById.get(xc.teachingClassId);
-    const courseMatch = exactMatch ?? (xc.courseNumber ? jwxtByCourseNo.get(xc.courseNumber) : undefined);
+    const courseMatch =
+      exactMatch ?? (xc.courseNumber ? jwxtByCourseNo.get(xc.courseNumber) : undefined);
 
     if (!courseMatch) {
       merged.push(xc);
@@ -401,16 +402,23 @@ export class JwxtSchoolCourseClient {
   private kcbcxInitialized = false;
   private cachedTerms: TermOption[] | null = null;
   private cachedDepartments: DepartmentOption[] | null = null;
+  private cachedCurrentTerm = '';
+  private syncInFlight = false;
 
   constructor(private readonly cas: XjtuCasSession) {}
+
+  public isSyncInFlight(): boolean {
+    return this.syncInFlight;
+  }
 
   public clearCache(): void {
     this.kcbcxInitialized = false;
     this.cachedTerms = null;
     this.cachedDepartments = null;
+    this.cachedCurrentTerm = '';
   }
 
-  private async ensureReady(): Promise<void> {
+  private async ensureReady(): Promise<number> {
     const sso = await this.cas.ensureJwxtSso();
     if (sso.needsSafetyVerify) {
       throw new Error('本科教务系统需要完成一次短信/邮箱二次认证，请在连接窗口中完成验证');
@@ -418,6 +426,7 @@ export class JwxtSchoolCourseClient {
     if (!sso.ready) {
       throw new Error('尚未登录西交教务系统，请先通过统一身份认证登录');
     }
+    const opEpoch = this.cas.currentEpoch;
     if (!this.kcbcxInitialized) {
       // 必须先访问 kcbcx 首页初始化应用上下文，否则后续下拉与查询接口会返回空行
       await this.cas.http.request(KCBCX_INDEX_URL, {
@@ -425,8 +434,12 @@ export class JwxtSchoolCourseClient {
         headers: { Accept: 'text/html' },
         timeoutMs: 20000,
       });
+      if (this.cas.currentEpoch !== opEpoch) {
+        throw new Error('会话已重置，操作已取消');
+      }
       this.kcbcxInitialized = true;
     }
+    return opEpoch;
   }
 
   public async getMetadata(): Promise<{
@@ -436,81 +449,92 @@ export class JwxtSchoolCourseClient {
     campuses: CampusInfo[];
     electiveCategories: ElectiveCategoryOption[];
   }> {
-    await this.ensureReady();
+    const opEpoch = await this.ensureReady();
 
-    // 当前学期
-    let currentTerm = '';
-    try {
-      const curResp = await this.cas.http.request(CURRENT_TERM_URL, {
-        method: 'POST',
-        headers: KCBCX_AJAX_HEADERS,
-        form: {},
-        timeoutMs: 15000,
-      });
-      const cj = JSON.parse(curResp.bodyText) as {
-        datas?: { dqxnxq?: { rows?: Array<{ DM?: string }> } };
-      };
-      currentTerm = asString(cj.datas?.dqxnxq?.rows?.[0]?.DM);
-    } catch {
-      currentTerm = '';
+    // 并行拉取当前学期、学期列表与开课单位字典，显著降低弹窗首开延迟
+    const [curRes, termRes, deptRes] = await Promise.allSettled([
+      this.cachedCurrentTerm
+        ? Promise.resolve(this.cachedCurrentTerm)
+        : this.cas.http
+            .request(CURRENT_TERM_URL, {
+              method: 'POST',
+              headers: KCBCX_AJAX_HEADERS,
+              form: {},
+              timeoutMs: 15000,
+            })
+            .then((r) => {
+              const cj = JSON.parse(r.bodyText) as {
+                datas?: { dqxnxq?: { rows?: Array<{ DM?: string }> } };
+              };
+              return asString(cj.datas?.dqxnxq?.rows?.[0]?.DM);
+            }),
+      this.cachedTerms
+        ? Promise.resolve(this.cachedTerms)
+        : this.cas.http
+            .request(TERM_LIST_URL, {
+              method: 'POST',
+              headers: KCBCX_AJAX_HEADERS,
+              form: { '*order': '-DM' },
+              timeoutMs: 15000,
+            })
+            .then((r) => {
+              const tj = JSON.parse(r.bodyText) as {
+                datas?: { xnxqcx?: { rows?: Array<{ DM?: string; MC?: string }> } };
+              };
+              return (tj.datas?.xnxqcx?.rows ?? [])
+                .map((row) => ({
+                  code: asString(row.DM),
+                  name: asString(row.MC) || asString(row.DM),
+                }))
+                .filter((t) => Boolean(t.code));
+            }),
+      this.cachedDepartments
+        ? Promise.resolve(this.cachedDepartments)
+        : this.cas.http
+            .request(DEPT_URL, {
+              method: 'POST',
+              headers: KCBCX_AJAX_HEADERS,
+              form: {},
+              timeoutMs: 15000,
+            })
+            .then((r) => {
+              const dj = JSON.parse(r.bodyText) as {
+                datas?: { code?: { rows?: Array<{ id?: string; name?: string }> } };
+              };
+              return (dj.datas?.code?.rows ?? [])
+                .map((row) => ({ id: asString(row.id), name: asString(row.name) }))
+                .filter((d) => Boolean(d.id && d.name))
+                .map((d) => ({ code: d.id, name: d.name }))
+                .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+            }),
+    ]);
+
+    if (this.cas.currentEpoch !== opEpoch) {
+      throw new Error('会话已重置，操作已取消');
     }
 
-    // 学期列表
-    if (!this.cachedTerms) {
-      const termResp = await this.cas.http.request(TERM_LIST_URL, {
-        method: 'POST',
-        headers: KCBCX_AJAX_HEADERS,
-        form: { '*order': '-DM' },
-        timeoutMs: 15000,
-      });
-      const tj = JSON.parse(termResp.bodyText) as {
-        datas?: { xnxqcx?: { rows?: Array<{ DM?: string; MC?: string }> } };
-      };
-      this.cachedTerms = (tj.datas?.xnxqcx?.rows ?? [])
-        .map((r) => ({
-          code: asString(r.DM),
-          name: asString(r.MC) || asString(r.DM),
-        }))
-        .filter((t) => Boolean(t.code));
-    }
+    const terms = termRes.status === 'fulfilled' ? termRes.value : [];
+    const departments = deptRes.status === 'fulfilled' ? deptRes.value : [];
+    let currentTerm = curRes.status === 'fulfilled' ? curRes.value : '';
 
-    // 开课单位字典
-    if (!this.cachedDepartments) {
-      try {
-        const deptResp = await this.cas.http.request(DEPT_URL, {
-          method: 'POST',
-          headers: KCBCX_AJAX_HEADERS,
-          form: {},
-          timeoutMs: 15000,
-        });
-        const dj = JSON.parse(deptResp.bodyText) as {
-          datas?: { code?: { rows?: Array<{ id?: string; name?: string }> } };
-        };
-        this.cachedDepartments = (dj.datas?.code?.rows ?? [])
-          .map((r) => ({ id: asString(r.id), name: asString(r.name) }))
-          .filter((d) => Boolean(d.id && d.name))
-          .map((d) => ({ code: d.id, name: d.name }))
-          .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
-      } catch {
-        this.cachedDepartments = [];
-      }
+    if (terms.length > 0) this.cachedTerms = terms;
+    if (departments.length > 0) this.cachedDepartments = departments;
+    if (!currentTerm && terms.length > 0) {
+      currentTerm = terms[0].code;
     }
-
-    if (!currentTerm && this.cachedTerms.length > 0) {
-      currentTerm = this.cachedTerms[0].code;
-    }
+    if (currentTerm) this.cachedCurrentTerm = currentTerm;
 
     return {
       currentTerm,
-      terms: this.cachedTerms,
-      departments: this.cachedDepartments,
+      terms,
+      departments,
       campuses: JWXT_CAMPUS_OPTIONS,
       electiveCategories: JWXT_ELECTIVE_CATEGORIES,
     };
   }
 
   public async searchCourses(params: SchoolCourseSearchParams): Promise<SchoolCourseSearchResult> {
-    await this.ensureReady();
+    const opEpoch = await this.ensureReady();
 
     const termCode = params.termCode.trim();
     if (!termCode) {
@@ -547,14 +571,29 @@ export class JwxtSchoolCourseClient {
       timeoutMs: 20000,
     });
 
+    if (this.cas.currentEpoch !== opEpoch) {
+      throw new Error('会话已重置，操作已取消');
+    }
+
     if (resp.finalUrl.includes('login.xjtu.edu.cn')) {
       this.kcbcxInitialized = false;
+      this.cas.invalidateAliveCache();
       throw new Error('教务系统登录态已失效，请重新登录');
     }
 
-    const parsed = JSON.parse(resp.bodyText) as {
+    let parsed: {
       datas?: { qxfbkccx?: { totalSize?: number | string; rows?: unknown } };
     };
+    try {
+      parsed = JSON.parse(resp.bodyText) as {
+        datas?: { qxfbkccx?: { totalSize?: number | string; rows?: unknown } };
+      };
+    } catch {
+      this.kcbcxInitialized = false;
+      this.cas.invalidateAliveCache();
+      throw new Error('教务系统返回了非预期响应，请重新登录教务系统后再试');
+    }
+
     const block = parsed.datas?.qxfbkccx;
     const courses = normalizeJwxtSchoolCourseRows(block?.rows, termCode);
     const totalSize = Number(block?.totalSize ?? courses.length) || courses.length;
@@ -577,7 +616,7 @@ export class JwxtSchoolCourseClient {
     departmentCodes?: string[];
     maxCourses?: number;
   }): Promise<CourseClass[]> {
-    await this.ensureReady();
+    const opEpoch = await this.ensureReady();
     const maxCourses = Math.max(100, Math.min(8000, opts.maxCourses ?? 6000));
     const campuses =
       opts.campusCodes && opts.campusCodes.length > 0
@@ -593,7 +632,7 @@ export class JwxtSchoolCourseClient {
 
     for (const campusCode of campuses) {
       for (const departmentCode of depts) {
-        if (merged.size >= maxCourses) break;
+        if (merged.size >= maxCourses || this.cas.currentEpoch !== opEpoch) break;
 
         const first = await this.searchCourses({
           termCode: opts.termCode,
@@ -618,6 +657,9 @@ export class JwxtSchoolCourseClient {
 
         // 每次 3 路轻量并发拉取分页，兼顾速度与对教务系统友好
         for (let p = 2; p <= totalPages && merged.size < maxCourses; p += 3) {
+          if (this.cas.currentEpoch !== opEpoch) {
+            throw new Error('会话已重置，操作已取消');
+          }
           const batchPages: number[] = [];
           for (let k = p; k < p + 3 && k <= totalPages; k++) batchPages.push(k);
           const settled = await Promise.allSettled(
@@ -643,6 +685,10 @@ export class JwxtSchoolCourseClient {
       }
     }
 
+    if (this.cas.currentEpoch !== opEpoch) {
+      throw new Error('会话已重置，操作已取消');
+    }
+
     return Array.from(merged.values());
   }
 
@@ -654,30 +700,38 @@ export class JwxtSchoolCourseClient {
     campusCodes?: string[];
     departmentCodes?: string[];
   }): Promise<CatalogSnapshot> {
-    const meta = await this.getMetadata();
-    const resolvedTerm = opts.termCode.trim() || meta.currentTerm || meta.terms[0]?.code || '';
-    if (!resolvedTerm) {
-      throw new Error('未能获取到可用的学年学期');
+    if (this.syncInFlight) {
+      throw new Error('正在同步教务全校课表，请等待当前任务完成');
     }
-    const termName = meta.terms.find((t) => t.code === resolvedTerm)?.name || resolvedTerm;
-    const courses = await this.fetchCatalogCourses({
-      termCode: resolvedTerm,
-      campusCodes: opts.campusCodes,
-      departmentCodes: opts.departmentCodes,
-    });
+    this.syncInFlight = true;
+    try {
+      const meta = await this.getMetadata();
+      const resolvedTerm = opts.termCode.trim() || meta.currentTerm || meta.terms[0]?.code || '';
+      if (!resolvedTerm) {
+        throw new Error('未能获取到可用的学年学期');
+      }
+      const termName = meta.terms.find((t) => t.code === resolvedTerm)?.name || resolvedTerm;
+      const courses = await this.fetchCatalogCourses({
+        termCode: resolvedTerm,
+        campusCodes: opts.campusCodes,
+        departmentCodes: opts.departmentCodes,
+      });
 
-    return {
-      version: 1,
-      exportedAt: new Date().toISOString(),
-      source: 'xkfw',
-      termLabel: `${termName}（教务全校课表）`,
-      batchCode: `JWXT-${resolvedTerm}`,
-      batchName: `${termName}（教务全校课表）`,
-      studentCode: this.cas.studentCode,
-      defaultCampus: opts.campusCodes?.[0] || '1',
-      campuses: JWXT_CAMPUS_OPTIONS,
-      courses,
-      selectedIds: [],
-    };
+      return {
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        source: 'xkfw',
+        termLabel: `${termName}（教务全校课表）`,
+        batchCode: `JWXT-${resolvedTerm}`,
+        batchName: `${termName}（教务全校课表）`,
+        studentCode: this.cas.studentCode,
+        defaultCampus: opts.campusCodes?.[0] || '1',
+        campuses: JWXT_CAMPUS_OPTIONS,
+        courses,
+        selectedIds: [],
+      };
+    } finally {
+      this.syncInFlight = false;
+    }
   }
 }

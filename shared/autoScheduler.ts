@@ -5,121 +5,118 @@ import type {
   SchedulerResult,
   SchedulerSolution,
 } from './types.js';
-import { findCrossCampusWarnings, hasTimeConflict } from './conflictEngine.js';
+import { countCrossCampusTransitions, hasTimeConflict } from './conflictEngine.js';
 import { weeksToMask } from './scheduleParser.js';
 
 const DEFAULT_MAX_STATES = 60000;
+const MAX_VISITED_NODES = 250000; // 防止极端无解高分支组合阻塞主线程
+
+// 7 位星期掩码 popcount 查表数组 (0..127)，零分配 O(1) 统计每周上课天数
+const POPCOUNT_7 = new Uint8Array(128);
+for (let m = 1; m < 128; m++) {
+  POPCOUNT_7[m] = POPCOUNT_7[m >> 1] + (m & 1);
+}
 
 interface FastSlot {
-  dayIdx: number; // 0..6
-  period: number; // 0..10
+  cellIdx: number; // dayIdx * 11 + period (0..76)
   weekMask: number;
 }
 
 interface PreparedClass {
+  idx: number;
   raw: CourseClass;
   slots: FastSlot[];
+  earlyMorningCount: number;
+  eveningCount: number;
+  isFull: number; // 0 | 1
+  dayMask: number; // 7-bit mask (bit d = dayOfWeek d+1)
+  staticPenalty: number;
 }
 
-function prepareClass(c: CourseClass): PreparedClass {
+function prepareClass(c: CourseClass, idx: number, prefs: SchedulerPreferences): PreparedClass {
   const slots: FastSlot[] = [];
+  let earlyMorningCount = 0;
+  let eveningCount = 0;
+  let dayMask = 0;
+
   for (const s of c.sessions) {
+    if (s.dayOfWeek >= 1 && s.dayOfWeek <= 7) {
+      dayMask |= 1 << (s.dayOfWeek - 1);
+    }
+    if (s.startPeriod <= 2) earlyMorningCount++;
+    if (s.endPeriod >= 9) eveningCount++;
+
     const weekMask = weeksToMask(s.weeks);
     if (weekMask === 0) continue;
+    const dayOffset = (s.dayOfWeek - 1) * 11;
     for (let p = s.startPeriod; p <= s.endPeriod; p++) {
       slots.push({
-        dayIdx: s.dayOfWeek - 1,
-        period: p - 1,
+        cellIdx: dayOffset + (p - 1),
         weekMask,
       });
     }
   }
-  return { raw: c, slots };
+
+  const isFull =
+    typeof c.capacity === 'number' &&
+    c.capacity > 0 &&
+    typeof c.selectedCount === 'number' &&
+    c.selectedCount >= c.capacity
+      ? 1
+      : 0;
+
+  const nonPreferredCampus =
+    prefs.preferredCampus && c.campus && c.campus !== prefs.preferredCampus ? 1 : 0;
+
+  let staticPenalty = 0;
+  if (prefs.avoidEarlyMorning) staticPenalty += earlyMorningCount * 10;
+  if (prefs.avoidEvening) staticPenalty += eveningCount * 8;
+  if (prefs.avoidFullClasses) staticPenalty += isFull * 12;
+  if (prefs.preferredCampus) staticPenalty += nonPreferredCampus * 6;
+
+  return {
+    idx,
+    raw: c,
+    slots,
+    earlyMorningCount,
+    eveningCount,
+    isFull,
+    dayMask,
+    staticPenalty,
+  };
 }
 
 function canPlace(grid: Int32Array, pc: PreparedClass): boolean {
-  for (const sl of pc.slots) {
-    const idx = sl.dayIdx * 11 + sl.period;
-    if ((grid[idx] & sl.weekMask) !== 0) return false;
+  const slots = pc.slots;
+  for (let i = 0; i < slots.length; i++) {
+    const sl = slots[i];
+    if ((grid[sl.cellIdx] & sl.weekMask) !== 0) return false;
   }
   return true;
 }
 
 function applyPlace(grid: Int32Array, pc: PreparedClass): void {
-  for (const sl of pc.slots) {
-    grid[sl.dayIdx * 11 + sl.period] |= sl.weekMask;
+  const slots = pc.slots;
+  for (let i = 0; i < slots.length; i++) {
+    const sl = slots[i];
+    grid[sl.cellIdx] |= sl.weekMask;
   }
 }
 
 function undoPlace(grid: Int32Array, pc: PreparedClass): void {
-  for (const sl of pc.slots) {
-    grid[sl.dayIdx * 11 + sl.period] &= ~sl.weekMask;
+  const slots = pc.slots;
+  for (let i = 0; i < slots.length; i++) {
+    const sl = slots[i];
+    grid[sl.cellIdx] &= ~sl.weekMask;
   }
-}
-
-function evaluateSolution(
-  classes: CourseClass[],
-  prefs: SchedulerPreferences,
-): Omit<SchedulerSolution, 'id'> {
-  let earlyMorningCount = 0;
-  let eveningCount = 0;
-  let fullClassCount = 0;
-  let crossCampusCount = 0;
-  let nonPreferredCampus = 0;
-  const activeDaySet = new Set<number>();
-
-  for (const c of classes) {
-    if (
-      typeof c.capacity === 'number' &&
-      c.capacity > 0 &&
-      typeof c.selectedCount === 'number' &&
-      c.selectedCount >= c.capacity
-    ) {
-      fullClassCount++;
-    }
-    if (prefs.preferredCampus && c.campus && c.campus !== prefs.preferredCampus) {
-      nonPreferredCampus++;
-    }
-    for (const s of c.sessions) {
-      activeDaySet.add(s.dayOfWeek);
-      if (s.startPeriod <= 2) earlyMorningCount++;
-      if (s.endPeriod >= 9) eveningCount++;
-    }
-  }
-
-  for (let i = 0; i < classes.length; i++) {
-    for (let j = i + 1; j < classes.length; j++) {
-      crossCampusCount += findCrossCampusWarnings(classes[i], classes[j]).length;
-    }
-  }
-
-  let score = 100;
-  if (prefs.avoidEarlyMorning) score -= earlyMorningCount * 10;
-  if (prefs.avoidEvening) score -= eveningCount * 8;
-  if (prefs.minimizeCrossCampus) score -= crossCampusCount * 18;
-  if (prefs.preferCompactDays) score -= activeDaySet.size * 5;
-  if (prefs.avoidFullClasses) score -= fullClassCount * 12;
-  if (prefs.preferredCampus) score -= nonPreferredCampus * 6;
-
-  return {
-    classes,
-    score: Math.round(score * 10) / 10,
-    metrics: {
-      earlyMorningCount,
-      eveningCount,
-      crossCampusCount,
-      activeDays: activeDaySet.size,
-      fullClassCount,
-    },
-  };
 }
 
 /**
  * 智能无冲突排课求解器：
  * - 保留所有已锁定教学班
- * - 为每个待排课程组选择一个不冲突的教学班
- * - 使用 MRV（可选班最少优先）+ 位掩码冲突剪枝
- * - 无解时自动分析两两不可共存的课程对
+ * - 为每个待排课程组选择一个不冲突的教学班（组内自动按 teachingClassId 去重）
+ * - 采用 MRV（可选班最少优先）+ 预计算跨校区惩罚矩阵 + 分支限界（Branch-and-Bound）剪枝
+ * - 全程热路径零堆内存分配，并设置节点访问上限确保极端无解输入绝不卡死主线程
  */
 export function solveSchedules(
   lockedClasses: CourseClass[],
@@ -153,19 +150,33 @@ export function solveSchedules(
     (g) => !lockedKeys.has(g.courseKey) && g.classes.length > 0,
   );
 
-  // 初始化时间网格 (7天 x 11节)
+  // 初始化时间网格 (7天 x 11节) 与扁平 PreparedClass 索引池
   const grid = new Int32Array(7 * 11);
+  const allPrepared: PreparedClass[] = [];
+
+  const preparedLocked: PreparedClass[] = [];
   for (const lc of lockedClasses) {
-    applyPlace(grid, prepareClass(lc));
+    const pc = prepareClass(lc, allPrepared.length, prefs);
+    allPrepared.push(pc);
+    preparedLocked.push(pc);
+    applyPlace(grid, pc);
   }
 
-  // 过滤掉与锁定课程直接冲突的候选教学班
-  const preparedGroups = filteredGroups.map((g) => ({
-    group: g,
-    candidates: g.classes
-      .map(prepareClass)
-      .filter((pc) => canPlace(grid, pc)),
-  }));
+  // 组内按 teachingClassId 去重，并过滤掉与锁定课程直接冲突的候选教学班
+  const preparedGroups = filteredGroups.map((g) => {
+    const seenIds = new Set<string>();
+    const candidates: PreparedClass[] = [];
+    for (const cls of g.classes) {
+      if (seenIds.has(cls.teachingClassId)) continue;
+      seenIds.add(cls.teachingClassId);
+      const pc = prepareClass(cls, allPrepared.length, prefs);
+      if (canPlace(grid, pc)) {
+        allPrepared.push(pc);
+        candidates.push(pc);
+      }
+    }
+    return { group: g, candidates };
+  });
 
   // 检查是否有课程所有教学班都与已锁定课程冲突
   const blockedByLocked = preparedGroups.find((pg) => pg.candidates.length === 0);
@@ -191,59 +202,184 @@ export function solveSchedules(
     };
   }
 
+  // 预计算对称跨校区紧邻次数矩阵，热路径查表 O(1) 零分配
+  const totalCount = allPrepared.length;
+  const crossMatrix = new Uint8Array(totalCount * totalCount);
+  for (let i = 0; i < totalCount; i++) {
+    const ci = allPrepared[i].raw;
+    const rowOffset = i * totalCount;
+    for (let j = i + 1; j < totalCount; j++) {
+      const cnt = countCrossCampusTransitions(ci, allPrepared[j].raw);
+      if (cnt > 0) {
+        const clamped = cnt > 255 ? 255 : cnt;
+        crossMatrix[rowOffset + j] = clamped;
+        crossMatrix[j * totalCount + i] = clamped;
+      }
+    }
+  }
+
+  // 计算已锁定集合的基准指标
+  let baseStaticPenalty = 0;
+  let baseEarly = 0;
+  let baseEvening = 0;
+  let baseFull = 0;
+  let baseDayMask = 0;
+  let baseCrossCount = 0;
+
+  for (let i = 0; i < preparedLocked.length; i++) {
+    const lc = preparedLocked[i];
+    baseStaticPenalty += lc.staticPenalty;
+    baseEarly += lc.earlyMorningCount;
+    baseEvening += lc.eveningCount;
+    baseFull += lc.isFull;
+    baseDayMask |= lc.dayMask;
+    for (let j = i + 1; j < preparedLocked.length; j++) {
+      baseCrossCount += crossMatrix[lc.idx * totalCount + preparedLocked[j].idx];
+    }
+  }
+
   // MRV 排序：候选教学班越少的课程越先排，大幅剪枝
   preparedGroups.sort((a, b) => a.candidates.length - b.candidates.length);
 
-  // 同一组内按偏好预先排序，让高质量解更早出现
+  // 同组内按「静态惩罚 + 相对锁定课跨校区惩罚 + 新增天数惩罚」升序排列，令高质量解尽早收紧分支限界
+  const crossWeight = prefs.minimizeCrossCampus ? 18 : 0;
+  const compactWeight = prefs.preferCompactDays ? 5 : 0;
+
   for (const pg of preparedGroups) {
     pg.candidates.sort((a, b) => {
-      const sa = evaluateSolution([a.raw], prefs).score;
-      const sb = evaluateSolution([b.raw], prefs).score;
-      return sb - sa;
+      let penA = a.staticPenalty + POPCOUNT_7[baseDayMask | a.dayMask] * compactWeight;
+      let penB = b.staticPenalty + POPCOUNT_7[baseDayMask | b.dayMask] * compactWeight;
+      if (crossWeight > 0) {
+        for (let i = 0; i < preparedLocked.length; i++) {
+          const lIdx = preparedLocked[i].idx;
+          penA += crossMatrix[a.idx * totalCount + lIdx] * crossWeight;
+          penB += crossMatrix[b.idx * totalCount + lIdx] * crossWeight;
+        }
+      }
+      return penA - penB;
     });
   }
 
   const topSolutions: Array<Omit<SchedulerSolution, 'id'>> = [];
-  const chosen: CourseClass[] = [...lockedClasses];
+  const chosenPrepared: PreparedClass[] = [...preparedLocked];
+  const seenSignatures = new Set<string>();
   let explored = 0;
+  let visitedNodes = 0;
   let truncated = false;
+  let minTopScore = -Infinity;
 
-  const keepLimit = maxResults * 4;
+  function insertTopSolution(sol: Omit<SchedulerSolution, 'id'>): void {
+    // 升序二分/线性插入至降序队列，避免反复全量 Array.sort
+    let pos = topSolutions.length;
+    while (pos > 0 && topSolutions[pos - 1].score < sol.score) {
+      pos--;
+    }
+    if (pos >= maxResults) return;
+    topSolutions.splice(pos, 0, sol);
+    if (topSolutions.length > maxResults) {
+      topSolutions.pop();
+    }
+    if (topSolutions.length === maxResults) {
+      minTopScore = topSolutions[maxResults - 1].score;
+    }
+  }
 
-  function dfs(depth: number): void {
-    if (explored >= DEFAULT_MAX_STATES) {
+  function dfs(
+    depth: number,
+    curStaticPenalty: number,
+    curCrossCount: number,
+    curDayMask: number,
+    curEarly: number,
+    curEvening: number,
+    curFull: number,
+  ): void {
+    visitedNodes++;
+    if (explored >= DEFAULT_MAX_STATES || visitedNodes >= MAX_VISITED_NODES) {
       truncated = true;
       return;
     }
+
     if (depth === preparedGroups.length) {
       explored++;
-      const evaluated = evaluateSolution([...chosen], prefs);
-      if (topSolutions.length < keepLimit) {
-        topSolutions.push(evaluated);
-        topSolutions.sort((a, b) => b.score - a.score);
-      } else if (evaluated.score > topSolutions[topSolutions.length - 1].score) {
-        topSolutions[topSolutions.length - 1] = evaluated;
-        topSolutions.sort((a, b) => b.score - a.score);
+      const totalPenalty =
+        curStaticPenalty +
+        curCrossCount * crossWeight +
+        POPCOUNT_7[curDayMask] * compactWeight;
+      const score = Math.round((100 - totalPenalty) * 10) / 10;
+
+      if (topSolutions.length >= maxResults && score <= minTopScore) {
+        return;
       }
+
+      const sig = chosenPrepared
+        .map((p) => p.raw.teachingClassId)
+        .sort()
+        .join('|');
+      if (seenSignatures.has(sig)) return;
+      seenSignatures.add(sig);
+
+      insertTopSolution({
+        classes: chosenPrepared.map((p) => p.raw),
+        score,
+        metrics: {
+          earlyMorningCount: curEarly,
+          eveningCount: curEvening,
+          crossCampusCount: curCrossCount,
+          activeDays: POPCOUNT_7[curDayMask],
+          fullClassCount: curFull,
+        },
+      });
       return;
     }
 
     const { candidates } = preparedGroups[depth];
-    for (const cand of candidates) {
-      if (explored >= DEFAULT_MAX_STATES) {
+    for (let i = 0; i < candidates.length; i++) {
+      if (explored >= DEFAULT_MAX_STATES || visitedNodes >= MAX_VISITED_NODES) {
         truncated = true;
         return;
       }
+      const cand = candidates[i];
       if (!canPlace(grid, cand)) continue;
+
+      let addedCross = 0;
+      const candRow = cand.idx * totalCount;
+      for (let k = 0; k < chosenPrepared.length; k++) {
+        addedCross += crossMatrix[candRow + chosenPrepared[k].idx];
+      }
+
+      const nextStaticPenalty = curStaticPenalty + cand.staticPenalty;
+      const nextCrossCount = curCrossCount + addedCross;
+      const nextDayMask = curDayMask | cand.dayMask;
+
+      // 分支限界（Branch-and-Bound）：全部扣分项单调非降，当前部分得分即子树严格上界
+      if (topSolutions.length >= maxResults) {
+        const upperBoundPenalty =
+          nextStaticPenalty +
+          nextCrossCount * crossWeight +
+          POPCOUNT_7[nextDayMask] * compactWeight;
+        const upperBoundScore = Math.round((100 - upperBoundPenalty) * 10) / 10;
+        if (upperBoundScore <= minTopScore) {
+          continue;
+        }
+      }
+
       applyPlace(grid, cand);
-      chosen.push(cand.raw);
-      dfs(depth + 1);
-      chosen.pop();
+      chosenPrepared.push(cand);
+      dfs(
+        depth + 1,
+        nextStaticPenalty,
+        nextCrossCount,
+        nextDayMask,
+        curEarly + cand.earlyMorningCount,
+        curEvening + cand.eveningCount,
+        curFull + cand.isFull,
+      );
+      chosenPrepared.pop();
       undoPlace(grid, cand);
     }
   }
 
-  dfs(0);
+  dfs(0, baseStaticPenalty, baseCrossCount, baseDayMask, baseEarly, baseEvening, baseFull);
 
   if (topSolutions.length === 0) {
     // 诊断成对完全冲突的课程
@@ -288,8 +424,7 @@ export function solveSchedules(
     };
   }
 
-  // 去重并取前 maxResults 个
-  const solutions: SchedulerSolution[] = topSolutions.slice(0, maxResults).map((sol, idx) => ({
+  const solutions: SchedulerSolution[] = topSolutions.map((sol, idx) => ({
     ...sol,
     id: `sol-${idx + 1}`,
   }));

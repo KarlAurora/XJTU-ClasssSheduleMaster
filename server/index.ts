@@ -13,9 +13,12 @@ import {
 import { XkfwReadOnlyClient } from './course/xkfwClient.js';
 import {
   createLocalSecurityMiddleware,
+  createRateLimiter,
+  DEFAULT_DEV_FRONTEND_PORT,
   hasControlChars,
   parseSafePort,
   sanitizeErrorMessage,
+  type LocalSecurityOptions,
 } from './security.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -36,15 +39,49 @@ function asBoundedString(v: unknown, maxLen: number): string {
   return trimmed.slice(0, maxLen);
 }
 
-export function createApp() {
+export interface CreateAppOptions extends LocalSecurityOptions {}
+
+export function createApp(options: CreateAppOptions = {}) {
   const app = express();
   const cas = new XjtuCasSession();
   const xkfw = new XkfwReadOnlyClient(cas);
   const jwxt = new JwxtSchoolCourseClient(cas);
 
+  const defaultAllowDevOrigin =
+    process.env.XJTU_ALLOW_DEV_ORIGIN === '1' ||
+    (process.env.NODE_ENV !== 'production' && __filename.endsWith('.ts'));
+
   app.disable('x-powered-by');
-  app.use(createLocalSecurityMiddleware());
+  app.use(
+    createLocalSecurityMiddleware({
+      allowDevOrigin: options.allowDevOrigin ?? defaultAllowDevOrigin,
+      devPort: options.devPort ?? DEFAULT_DEV_FRONTEND_PORT,
+      extraAllowedPorts: options.extraAllowedPorts,
+    }),
+  );
   app.use(express.json({ limit: '512kb' }));
+
+  // 敏感接口服务端限流
+  const authRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 12,
+    message: '登录或验证请求过于频繁，请 1 分钟后再试',
+  });
+  const mfaSendRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 3,
+    message: '动态验证码发送过于频繁，请稍后再试',
+  });
+  const captchaRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 30,
+    message: '刷新验证码过于频繁，请稍后再试',
+  });
+  const searchRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 45,
+    message: '全校开课检索过于频繁，请稍后再试',
+  });
 
   // 健康检查（不透出学号等个人敏感字段，仅返回只读模式与登录布尔态）
   app.get('/api/health', (_req, res) => {
@@ -62,7 +99,7 @@ export function createApp() {
 
   // ── 认证 API（支持 xkfw 选课系统与 jwxt 本科教务系统 CAS 统一认证） ──
 
-  app.post('/api/auth/login', async (req, res) => {
+  app.post('/api/auth/login', authRateLimiter, async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const account = asBoundedString(body.account, 64);
     const password = typeof body.password === 'string' ? body.password.slice(0, 256) : '';
@@ -77,7 +114,7 @@ export function createApp() {
     res.json(result);
   });
 
-  app.get('/api/auth/captcha', async (_req, res) => {
+  app.get('/api/auth/captcha', captchaRateLimiter, async (_req, res) => {
     try {
       const buf = await cas.getCaptchaImage();
       res.setHeader('Content-Type', 'image/jpeg');
@@ -88,7 +125,7 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/mfa/init', async (req, res) => {
+  app.post('/api/auth/mfa/init', authRateLimiter, async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const method = body.method === 'secureemail' ? 'secureemail' : 'securephone';
     try {
@@ -99,7 +136,7 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/mfa/send', async (_req, res) => {
+  app.post('/api/auth/mfa/send', mfaSendRateLimiter, async (_req, res) => {
     try {
       await cas.sendMFACode();
       res.json({ status: 'ok' });
@@ -108,7 +145,7 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/mfa/verify', async (req, res) => {
+  app.post('/api/auth/mfa/verify', authRateLimiter, async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const code = asBoundedString(body.code, 32);
     if (!code) {
@@ -123,7 +160,7 @@ export function createApp() {
     res.json(result);
   });
 
-  app.post('/api/auth/account/choose', async (req, res) => {
+  app.post('/api/auth/account/choose', authRateLimiter, async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const accountType =
       body.accountType === 'postgraduate' ? 'postgraduate' : 'undergraduate';
@@ -137,8 +174,8 @@ export function createApp() {
 
   app.get('/api/auth/session', async (_req, res) => {
     const [alive, jwxtAlive] = await Promise.all([
-      cas.isSessionAlive(),
-      cas.jwxtLoggedIn ? cas.isJwxtAlive() : Promise.resolve(false),
+      cas.isSessionAlive(true),
+      cas.jwxtLoggedIn ? cas.isJwxtAlive(true) : Promise.resolve(false),
     ]);
     res.json({ alive, jwxtAlive, ...cas.getStatus() });
   });
@@ -198,8 +235,10 @@ export function createApp() {
       res.status(400).json({ error: `不支持的课程池类型：${type}` });
       return;
     }
-    const campus = typeof req.query.campus === 'string' ? asBoundedString(req.query.campus, 16) : undefined;
-    const keyword = typeof req.query.keyword === 'string' ? asBoundedString(req.query.keyword, 80) : '';
+    const campus =
+      typeof req.query.campus === 'string' ? asBoundedString(req.query.campus, 16) : undefined;
+    const keyword =
+      typeof req.query.keyword === 'string' ? asBoundedString(req.query.keyword, 80) : '';
     const refresh = req.query.refresh === '1';
 
     try {
@@ -211,6 +250,11 @@ export function createApp() {
   });
 
   app.post('/api/xkfw/sync', async (req, res) => {
+    if (xkfw.isSyncInFlight()) {
+      res.status(429).json({ error: '正在同步课程目录，请等待当前同步完成' });
+      return;
+    }
+
     const body = (req.body ?? {}) as Record<string, unknown>;
     const campuses = Array.isArray(body.campuses)
       ? body.campuses
@@ -267,7 +311,9 @@ export function createApp() {
 
             if (jwxtTermCode) {
               const campusNameByCode = new Map(snapshot.campuses.map((c) => [c.code, c.name]));
-              const jwxtCampuses = (campuses && campuses.length > 0 ? campuses : [snapshot.defaultCampus || '1'])
+              const jwxtCampuses = (
+                campuses && campuses.length > 0 ? campuses : [snapshot.defaultCampus || '1']
+              )
                 .map((code) => mapCampusToJwxtCode(code, campusNameByCode.get(code) || ''))
                 .filter(Boolean);
 
@@ -317,9 +363,25 @@ export function createApp() {
     }
   });
 
-  // ── 本科教务系统全校开课只读查询 API (jwxt.xjtu.edu.cn，用于提前规划跨选) ──
+  // ── 本科教务系统全校开课只读查询 API (jwxt.xjtu.edu.cn，用于合并全校开课与提前跨选) ──
 
+  // 纯只读状态查询（不触发跨站 SSO 跳转副作用）
   app.get('/api/jwxt/status', async (_req, res) => {
+    try {
+      const st = cas.getStatus();
+      const ready = st.jwxtLoggedIn ? await cas.isJwxtAlive() : false;
+      res.json({
+        ready,
+        needsSafetyVerify: st.jwxtNeedsSafetyVerify,
+        studentCode: cas.studentCode,
+      });
+    } catch {
+      res.json({ ready: false, needsSafetyVerify: false, studentCode: cas.studentCode });
+    }
+  });
+
+  // 显式 POST 触发复用 CAS Cookie 的教务 SSO 握手及 Safety Verify 探测
+  app.post('/api/jwxt/sso', authRateLimiter, async (_req, res) => {
     try {
       const sso = await cas.ensureJwxtSso();
       res.json({
@@ -333,6 +395,10 @@ export function createApp() {
   });
 
   app.post('/api/jwxt/sync', async (req, res) => {
+    if (jwxt.isSyncInFlight()) {
+      res.status(429).json({ error: '正在同步教务全校课表，请等待当前任务完成' });
+      return;
+    }
     const body = (req.body ?? {}) as Record<string, unknown>;
     const termCode = asBoundedString(body.termCode, 32);
     const campuses = Array.isArray(body.campuses)
@@ -369,7 +435,7 @@ export function createApp() {
     }
   });
 
-  app.post('/api/jwxt/courses/search', async (req, res) => {
+  app.post('/api/jwxt/courses/search', searchRateLimiter, async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const termCode = asBoundedString(body.termCode, 32);
     if (!termCode || !/^[0-9A-Za-z-]+$/.test(termCode)) {
@@ -410,14 +476,62 @@ export function createApp() {
     }
   });
 
-  // 生产构建模式下直接托管前端 dist/ 静态资源
+  // 未匹配的 /api/* 路由统一返回干净 JSON 404，防止 Express 默认 HTML 404 泄漏信息
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API 端点不存在' });
+  });
+
+  // 生产构建模式下直接托管前端 dist/ 静态资源（带哈希 /assets 启用长效 immutable 缓存）
   const distDir = path.resolve(__dirname, '../../dist');
   if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
-    app.get(/^(?!\/api\/).*/, (_req, res) => {
+    const assetsDir = path.join(distDir, 'assets');
+    if (fs.existsSync(assetsDir)) {
+      app.use(
+        '/assets',
+        express.static(assetsDir, {
+          maxAge: '365d',
+          immutable: true,
+        }),
+      );
+    }
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      }),
+    );
+    app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  // 全局错误处理中间件：拦截畸形 JSON / 超大请求体等错误，禁止输出磁盘路径堆栈
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction,
+    ) => {
+      const e = err as { status?: number; statusCode?: number; type?: string };
+      if (e?.type === 'entity.too.large' || e?.status === 413 || e?.statusCode === 413) {
+        res.status(413).json({ error: '请求体过大（上限 512KB）' });
+        return;
+      }
+      if (
+        e?.type === 'entity.parse.failed' ||
+        (err instanceof SyntaxError && (e?.status === 400 || e?.statusCode === 400))
+      ) {
+        res.status(400).json({ error: '请求体 JSON 格式无效' });
+        return;
+      }
+      res.status(500).json({ error: sanitizeErrorMessage(err, '服务器内部错误') });
+    },
+  );
 
   return app;
 }
@@ -430,7 +544,17 @@ const isDirectEntry =
 if (isDirectEntry) {
   const port = parseSafePort(process.env.PORT, 18721);
   const app = createApp();
-  app.listen(port, '127.0.0.1', () => {
+  const server = app.listen(port, '127.0.0.1', () => {
     console.log(`[XJTU-Schedule-Master] Read-only proxy listening on http://127.0.0.1:${port}`);
+  });
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(
+        `[XJTU-Schedule-Master] 端口 127.0.0.1:${port} 已被占用，请更换 PORT 环境变量后重试。`,
+      );
+    } else {
+      console.error(`[XJTU-Schedule-Master] 启动监听失败：${sanitizeErrorMessage(err)}`);
+    }
+    process.exit(1);
   });
 }

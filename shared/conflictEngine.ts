@@ -63,11 +63,68 @@ export function findClassTimeConflicts(a: CourseClass, b: CourseClass): TimeConf
 export function hasTimeConflict(a: CourseClass, b: CourseClass): boolean {
   if (a.teachingClassId === b.teachingClassId) return false;
   for (const sa of a.sessions) {
+    const maskA = weeksToMask(sa.weeks);
+    if (maskA === 0) continue;
     for (const sb of b.sessions) {
-      if (checkSessionOverlap(sa, sb)) return true;
+      if (sa.dayOfWeek !== sb.dayOfWeek) continue;
+      if (sa.endPeriod < sb.startPeriod || sb.endPeriod < sa.startPeriod) continue;
+      if ((maskA & weeksToMask(sb.weeks)) !== 0) return true;
     }
   }
   return false;
+}
+
+/**
+ * 零字符串/对象分配的跨校区紧邻次数统计，供智能排课器预计算惩罚矩阵使用。
+ * 与 findCrossCampusWarnings 保持严格一致的判定逻辑。
+ */
+export function countCrossCampusTransitions(a: CourseClass, b: CourseClass): number {
+  if (a.teachingClassId === b.teachingClassId) return 0;
+  const campusA = (a.campusName || a.campus || '').trim();
+  const campusB = (b.campusName || b.campus || '').trim();
+  if (!campusA || !campusB || campusA === campusB) return 0;
+
+  let count = 0;
+  let seenMask: Set<number> | null = null;
+  let firstKey = -1;
+
+  for (const sa of a.sessions) {
+    const maskA = weeksToMask(sa.weeks);
+    if (maskA === 0) continue;
+    for (const sb of b.sessions) {
+      if (sa.dayOfWeek !== sb.dayOfWeek) continue;
+      if ((maskA & weeksToMask(sb.weeks)) === 0) continue;
+
+      let gap = -1;
+      let earlierEnd = 0;
+      let laterStart = 0;
+      if (sa.endPeriod < sb.startPeriod) {
+        gap = sb.startPeriod - sa.endPeriod - 1;
+        earlierEnd = sa.endPeriod;
+        laterStart = sb.startPeriod;
+      } else if (sb.endPeriod < sa.startPeriod) {
+        gap = sa.startPeriod - sb.endPeriod - 1;
+        earlierEnd = sb.endPeriod;
+        laterStart = sa.startPeriod;
+      }
+      if (gap < 0 || gap > 1) continue;
+
+      const key = (sa.dayOfWeek << 8) | (earlierEnd << 4) | laterStart;
+      if (count === 0) {
+        firstKey = key;
+        count = 1;
+      } else if (count === 1) {
+        if (key === firstKey) continue;
+        seenMask = new Set<number>([firstKey, key]);
+        count = 2;
+      } else if (seenMask && !seenMask.has(key)) {
+        seenMask.add(key);
+        count++;
+      }
+    }
+  }
+
+  return count;
 }
 
 /**
@@ -126,6 +183,60 @@ export function findCrossCampusWarnings(a: CourseClass, b: CourseClass): CrossCa
   }
 
   return warnings;
+}
+
+/**
+ * 连通冲突簇（Connected Overlap Cluster）单日课表扫描线列宽排布算法。
+ * 确保同一连通交叠簇内所有课程块共享一致的 totalCols，彻底消除链式交叠时的横向遮挡。
+ */
+export function layoutDayScheduleBlocks<T extends { startPeriod: number; endPeriod: number }>(
+  items: readonly T[],
+): Array<T & { col: number; totalCols: number }> {
+  if (items.length === 0) return [];
+  const sorted = [...items].sort(
+    (a, b) => a.startPeriod - b.startPeriod || b.endPeriod - a.endPeriod,
+  );
+
+  const output: Array<T & { col: number; totalCols: number }> = [];
+  let cluster: T[] = [];
+  let clusterMaxEnd = -1;
+
+  const flushCluster = () => {
+    if (cluster.length === 0) return;
+    const colEnds: number[] = [];
+    const placed: Array<{ item: T; col: number }> = [];
+
+    for (const it of cluster) {
+      let col = colEnds.findIndex((endP) => endP < it.startPeriod);
+      if (col === -1) {
+        col = colEnds.length;
+        colEnds.push(it.endPeriod);
+      } else {
+        colEnds[col] = it.endPeriod;
+      }
+      placed.push({ item: it, col });
+    }
+
+    const totalCols = Math.max(1, colEnds.length);
+    for (const p of placed) {
+      output.push({ ...p.item, col: p.col, totalCols });
+    }
+    cluster = [];
+    clusterMaxEnd = -1;
+  };
+
+  for (const it of sorted) {
+    if (cluster.length > 0 && it.startPeriod > clusterMaxEnd) {
+      flushCluster();
+    }
+    cluster.push(it);
+    if (it.endPeriod > clusterMaxEnd) {
+      clusterMaxEnd = it.endPeriod;
+    }
+  }
+  flushCluster();
+
+  return output;
 }
 
 export function computeCreditSummary(classes: CourseClass[]): CreditSummary {

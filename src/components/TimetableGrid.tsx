@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bus,
@@ -21,7 +21,7 @@ import {
 } from '@shared/types';
 import { resolveCourseNature } from '@shared/courseClassification';
 import { DAY_LABELS, dayLabel, formatWeeks } from '@shared/scheduleParser';
-import { checkSessionOverlap } from '@shared/conflictEngine';
+import { checkSessionOverlap, layoutDayScheduleBlocks } from '@shared/conflictEngine';
 import type { SlotFilter } from './CourseExplorer';
 
 interface TimetableGridProps {
@@ -60,7 +60,7 @@ interface RenderBlock {
 
 const ROW_HEIGHT = 56; // px per period
 
-export function TimetableGrid({
+export const TimetableGrid = memo(function TimetableGrid({
   planName,
   classes,
   selections,
@@ -179,27 +179,16 @@ export function TimetableGrid({
         }
       }
 
-      // 按开始节次排序并分配列
-      rawItems.sort((a, b) => a.startPeriod - b.startPeriod || b.endPeriod - a.endPeriod);
-      const colEndPeriods: number[] = [];
-      const tempPlaced = rawItems.map((item) => {
-        let col = colEndPeriods.findIndex((endP) => endP < item.startPeriod);
-        if (col === -1) {
-          col = colEndPeriods.length;
-          colEndPeriods.push(item.endPeriod);
-        } else {
-          colEndPeriods[col] = item.endPeriod;
-        }
-        return { ...item, col };
-      });
+      // 连通冲突簇扫描线布局：确保链式交叠的课程块共享一致列宽，零横向遮挡
+      const tempPlaced = layoutDayScheduleBlocks(rawItems);
 
       const laidOut: RenderBlock[] = tempPlaced.map((item) => {
         const overlappingInPeriods = tempPlaced.filter(
           (o) => !(o.endPeriod < item.startPeriod || o.startPeriod > item.endPeriod),
         );
-        const totalCols = Math.max(1, ...overlappingInPeriods.map((o) => o.col + 1));
+        const effectiveWeeks = selectedWeek === 'all' ? item.weeks : [selectedWeek];
 
-        // 精确按节次判断当前时间块是否真的存在时间冲突（避免同门课的其他非冲突时段也变红）
+        // 精确按节次与当前视图周次判断是否真的存在冲突（修复单周视图误标红问题）
         let isConflicted = false;
         if (!item.isGhost) {
           const hasRealSessionConflict = analysis.conflicts.some(
@@ -207,6 +196,7 @@ export function TimetableGrid({
               (cf.classAId === item.cls.teachingClassId ||
                 cf.classBId === item.cls.teachingClassId) &&
               cf.dayOfWeek === day &&
+              (selectedWeek === 'all' || cf.overlapWeeks.includes(selectedWeek)) &&
               cf.overlapPeriods.some((p) => p >= item.startPeriod && p <= item.endPeriod),
           );
           const hasHoverSessionConflict =
@@ -219,7 +209,7 @@ export function TimetableGrid({
                     dayOfWeek: day,
                     startPeriod: item.startPeriod,
                     endPeriod: item.endPeriod,
-                    weeks: item.weeks,
+                    weeks: effectiveWeeks,
                     weekText: item.weekText,
                     location: item.location,
                   },
@@ -240,7 +230,7 @@ export function TimetableGrid({
                       dayOfWeek: day,
                       startPeriod: item.startPeriod,
                       endPeriod: item.endPeriod,
-                      weeks: item.weeks,
+                      weeks: effectiveWeeks,
                       weekText: item.weekText,
                       location: item.location,
                     },
@@ -263,7 +253,6 @@ export function TimetableGrid({
           dayOfWeek: day,
           isConflicted,
           isNonOverlappingShare,
-          totalCols,
         };
       });
 
@@ -271,7 +260,7 @@ export function TimetableGrid({
     }
 
     return result;
-  }, [classes, hoverClass, dayCount, selectedWeek, analysis.conflictingClassIds, hoverConflictingIds]);
+  }, [classes, hoverClass, dayCount, selectedWeek, analysis.conflicts, hoverConflictingIds]);
 
   const conflictCount = analysis.conflicts.length;
   const crossCampusCount = analysis.crossCampusWarnings.length;
@@ -715,4 +704,4 @@ export function TimetableGrid({
       </div>
     </div>
   );
-}
+});

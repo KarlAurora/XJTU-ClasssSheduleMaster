@@ -14,6 +14,10 @@ export interface StoredCookie {
   expiresAt?: number; // epoch ms
 }
 
+const MAX_COOKIES = 128;
+const MAX_COOKIE_HEADER_BYTES = 4096;
+const DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024; // 8 MB 安全响应体上限
+
 export class CookieJar {
   private cookies = new Map<string, StoredCookie>();
 
@@ -30,6 +34,7 @@ export class CookieJar {
   }
 
   public setFromHeader(setCookieHeader: string, requestUrl: URL): void {
+    if (!setCookieHeader || setCookieHeader.length > MAX_COOKIE_HEADER_BYTES) return;
     const parts = setCookieHeader.split(';').map((p) => p.trim());
     if (parts.length === 0) return;
 
@@ -93,6 +98,21 @@ export class CookieJar {
       return;
     }
 
+    if (!this.cookies.has(key) && this.cookies.size >= MAX_COOKIES) {
+      const now = Date.now();
+      for (const [k, existing] of this.cookies.entries()) {
+        if (existing.expiresAt !== undefined && existing.expiresAt <= now) {
+          this.cookies.delete(k);
+        }
+      }
+      if (this.cookies.size >= MAX_COOKIES) {
+        const oldestKey = this.cookies.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.cookies.delete(oldestKey);
+        }
+      }
+    }
+
     this.cookies.set(key, {
       name,
       value,
@@ -149,6 +169,46 @@ function pathMatches(reqPath: string, cookiePath: string): boolean {
   return false;
 }
 
+async function readBodyWithLimit(resp: Response, maxBytes: number): Promise<Buffer> {
+  const contentLenRaw = resp.headers.get('content-length');
+  if (contentLenRaw) {
+    const declared = Number(contentLenRaw);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await resp.body?.cancel().catch(() => undefined);
+      throw new Error(`安全拦截：上游响应体积超过上限 (${Math.round(maxBytes / 1024)} KB)`);
+    }
+  }
+
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            throw new Error(`安全拦截：上游响应体积超过上限 (${Math.round(maxBytes / 1024)} KB)`);
+          }
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        }
+      }
+      return Buffer.concat(chunks, totalBytes);
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  const arrayBuf = await resp.arrayBuffer();
+  if (arrayBuf.byteLength > maxBytes) {
+    throw new Error(`安全拦截：上游响应体积超过上限 (${Math.round(maxBytes / 1024)} KB)`);
+  }
+  return Buffer.from(arrayBuf);
+}
+
 const UA_LIST = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0',
@@ -172,17 +232,20 @@ export interface HttpRequestOptions {
   followRedirects?: boolean;
   maxRedirects?: number;
   timeoutMs?: number;
+  maxBytes?: number;
+  signal?: AbortSignal;
 }
 
 /**
  * 持久化 CookieJar 的 HTTP 会话客户端。
  * 显式采用 redirect: 'manual' 逐跳追踪重定向，确保跨域 CAS -> xkfw 跳转时
- * 每一跳的 Set-Cookie 都能完整写入 CookieJar，同时记录 redirectChain 便于提取 employeeNo。
+ * 每一跳的 Set-Cookie 都能完整写入 CookieJar，同时执行严格主机白名单、体积限额与防凭据跨站重放。
  */
 export class HttpSessionClient {
   public readonly jar = new CookieJar();
   private readonly userAgent: string;
   private defaultHeaders: Record<string, string> = {};
+  private readonly activeControllers = new Set<AbortController>();
 
   constructor() {
     this.userAgent = UA_LIST[Math.floor(Math.random() * UA_LIST.length)];
@@ -196,7 +259,15 @@ export class HttpSessionClient {
     delete this.defaultHeaders[name];
   }
 
+  public abortAll(): void {
+    for (const ctrl of this.activeControllers) {
+      ctrl.abort();
+    }
+    this.activeControllers.clear();
+  }
+
   public reset(): void {
+    this.abortAll();
     this.jar.clear();
     this.defaultHeaders = {};
   }
@@ -205,8 +276,10 @@ export class HttpSessionClient {
     const followRedirects = opts.followRedirects ?? true;
     const maxRedirects = opts.maxRedirects ?? 15;
     const timeoutMs = opts.timeoutMs ?? 15000;
+    const maxBytes = opts.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
 
     let currentUrl = new URL(urlStr);
+    const initialOrigin = currentUrl.origin;
     let method: 'GET' | 'POST' | 'HEAD' = opts.method ?? 'GET';
     let body: string | undefined;
     const baseHeaders: Record<string, string> = {
@@ -236,7 +309,7 @@ export class HttpSessionClient {
     const redirectChain: string[] = [currentUrl.toString()];
 
     for (let hop = 0; hop <= maxRedirects; hop++) {
-      // 安全边界：每一跳（含初始请求与所有重定向目标）均强制校验 HTTPS + *.xjtu.edu.cn + 严禁写入接口
+      // 安全边界：每一跳（含初始请求与所有重定向目标）均强制校验 HTTPS + 西交官方主机白名单 + 严禁写入接口
       assertSafeXjtuUrl(currentUrl, method);
 
       const reqHeaders: Record<string, string> = { ...baseHeaders };
@@ -249,9 +322,18 @@ export class HttpSessionClient {
         delete reqHeaders['Token'];
         delete reqHeaders['token'];
       }
+      // 跨 Origin 时移除敏感鉴权头
+      if (currentUrl.origin !== initialOrigin) {
+        delete reqHeaders['Authorization'];
+        delete reqHeaders['authorization'];
+      }
 
       const controller = new AbortController();
+      this.activeControllers.add(controller);
       const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const signal = opts.signal
+        ? AbortSignal.any([controller.signal, opts.signal])
+        : controller.signal;
 
       let resp: Response;
       try {
@@ -260,10 +342,11 @@ export class HttpSessionClient {
           headers: reqHeaders,
           body: method === 'POST' ? body : undefined,
           redirect: 'manual',
-          signal: controller.signal,
+          signal,
         });
       } finally {
         clearTimeout(timer);
+        this.activeControllers.delete(controller);
       }
 
       // 捕获每一跳的 Set-Cookie
@@ -285,9 +368,20 @@ export class HttpSessionClient {
       if (followRedirects && isRedirect) {
         const loc = resp.headers.get('location');
         if (loc) {
-          // 消费响应体释放连接
-          await resp.arrayBuffer().catch(() => undefined);
-          currentUrl = new URL(loc, currentUrl);
+          // 立即取消响应流以释放底层连接，不无界缓冲重定向页内容
+          await resp.body?.cancel().catch(() => undefined);
+          const nextUrl = new URL(loc, currentUrl);
+
+          // 安全防护：禁止 307/308 跨 Origin 重定向时重放包含密码或 MFA 凭据的 POST 请求体
+          if (
+            (resp.status === 307 || resp.status === 308) &&
+            method === 'POST' &&
+            nextUrl.origin !== currentUrl.origin
+          ) {
+            throw new Error('安全拦截：禁止 307/308 跨站重定向重放 POST 请求体');
+          }
+
+          currentUrl = nextUrl;
           redirectChain.push(currentUrl.toString());
           if (resp.status === 301 || resp.status === 302 || resp.status === 303) {
             method = 'GET';
@@ -299,8 +393,7 @@ export class HttpSessionClient {
         }
       }
 
-      const arrayBuf = await resp.arrayBuffer();
-      const bodyBuffer = Buffer.from(arrayBuf);
+      const bodyBuffer = await readBodyWithLimit(resp, maxBytes);
       return {
         status: resp.status,
         finalUrl: currentUrl.toString(),

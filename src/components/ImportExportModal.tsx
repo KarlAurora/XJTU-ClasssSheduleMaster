@@ -14,20 +14,17 @@ import {
 import type {
   CatalogSnapshot,
   CourseClass,
-  CoursePoolType,
   SchedulePlan,
   SeasonSchedule,
-  TrainingPlanEntry,
 } from '@shared/types';
 import {
   exportToCourseGeniusConfig,
   exportToICS,
-  sanitizeCourseClass,
   sanitizeFilename,
   sanitizeSnapshotForSharing,
   validateCatalogSnapshot,
 } from '@shared/exporters';
-import { sanitizeNatureOverrides, type PersistedWorkspace } from '../lib/storage';
+import { sanitizeWorkspaceData, type PersistedWorkspace } from '../lib/storage';
 
 const MAX_IMPORT_FILE_BYTES = 20 * 1024 * 1024; // 20 MB 安全上限
 
@@ -56,129 +53,6 @@ function downloadTextFile(filename: string, content: string, mime = 'application
   URL.revokeObjectURL(url);
 }
 
-function sanitizeWorkspaceImport(raw: unknown): PersistedWorkspace {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('不是有效的完整工作区备份文件');
-  }
-  const obj = raw as Record<string, unknown>;
-  const catalog = validateCatalogSnapshot(obj.catalog);
-
-  const crossSelectCourses = Array.isArray(obj.crossSelectCourses)
-    ? obj.crossSelectCourses
-        .slice(0, 5000)
-        .map(sanitizeCourseClass)
-        .filter((c): c is CourseClass => Boolean(c))
-    : [];
-
-  const manualCourses = Array.isArray(obj.manualCourses)
-    ? obj.manualCourses
-        .slice(0, 500)
-        .map(sanitizeCourseClass)
-        .filter((c): c is CourseClass => Boolean(c))
-    : [];
-
-  const rawPlans = Array.isArray(obj.plans) ? obj.plans.slice(0, 50) : [];
-  const plans: SchedulePlan[] = rawPlans
-    .map((p, idx) => {
-      if (!p || typeof p !== 'object' || Array.isArray(p)) return null;
-      const pr = p as Record<string, unknown>;
-      const id = typeof pr.id === 'string' && pr.id.trim() ? pr.id.trim().slice(0, 64) : `plan-${idx + 1}`;
-      const name = typeof pr.name === 'string' && pr.name.trim() ? pr.name.trim().slice(0, 60) : `方案 ${idx + 1}`;
-      const rawSels = Array.isArray(pr.selections) ? pr.selections.slice(0, 200) : [];
-      const selections = rawSels
-        .map((s) => {
-          if (!s || typeof s !== 'object' || Array.isArray(s)) return null;
-          const sr = s as Record<string, unknown>;
-          const tid = typeof sr.teachingClassId === 'string' ? sr.teachingClassId.trim().slice(0, 100) : '';
-          if (!tid) return null;
-          return {
-            teachingClassId: tid,
-            locked: Boolean(sr.locked),
-            volunteerRank: typeof sr.volunteerRank === 'string' ? sr.volunteerRank.slice(0, 16) : '',
-            note: typeof sr.note === 'string' ? sr.note.slice(0, 200) : undefined,
-          };
-        })
-        .filter((x): x is NonNullable<typeof x> => Boolean(x));
-
-      return {
-        id,
-        name,
-        description: typeof pr.description === 'string' ? pr.description.slice(0, 200) : undefined,
-        createdAt: typeof pr.createdAt === 'string' ? pr.createdAt.slice(0, 40) : new Date().toISOString(),
-        updatedAt: typeof pr.updatedAt === 'string' ? pr.updatedAt.slice(0, 40) : new Date().toISOString(),
-        selections,
-      };
-    })
-    .filter((x): x is NonNullable<typeof x> => Boolean(x));
-
-  if (plans.length === 0) {
-    throw new Error('工作区备份缺少有效的排课方案列表');
-  }
-
-  const validPools = new Set<CoursePoolType>(['TJKC', 'FANKC', 'FAWKC', 'XGXK', 'TYKC', 'MANUAL']);
-  const trainingPlan: TrainingPlanEntry[] = Array.isArray(obj.trainingPlan)
-    ? obj.trainingPlan
-        .slice(0, 500)
-        .map((t) => {
-          if (!t || typeof t !== 'object' || Array.isArray(t)) return null;
-          const tr = t as Record<string, unknown>;
-          const courseKey = typeof tr.courseKey === 'string' ? tr.courseKey.trim().slice(0, 120) : '';
-          const courseName = typeof tr.courseName === 'string' ? tr.courseName.trim().slice(0, 140) : '';
-          if (!courseKey || !courseName) return null;
-          const cat = typeof tr.category === 'string' && validPools.has(tr.category as CoursePoolType)
-            ? (tr.category as CoursePoolType)
-            : 'TJKC';
-          return {
-            courseKey,
-            courseNumber: typeof tr.courseNumber === 'string' ? tr.courseNumber.slice(0, 40) : '',
-            courseName,
-            credit: typeof tr.credit === 'number' && Number.isFinite(tr.credit) ? Math.max(0, Math.min(30, tr.credit)) : 0,
-            category: cat,
-            required: Boolean(tr.required),
-            completed: Boolean(tr.completed),
-            note: typeof tr.note === 'string' ? tr.note.slice(0, 200) : undefined,
-          };
-        })
-        .filter((x): x is NonNullable<typeof x> => Boolean(x))
-    : [];
-
-  const activePlanId =
-    typeof obj.activePlanId === 'string' && plans.some((p) => p.id === obj.activePlanId)
-      ? obj.activePlanId
-      : plans[0].id;
-
-  const rawGoal = (obj.creditGoal && typeof obj.creditGoal === 'object' ? obj.creditGoal : {}) as Record<
-    string,
-    unknown
-  >;
-  const toSafeCredit = (v: unknown, def: number) =>
-    typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 60 ? v : def;
-
-  const termStart =
-    typeof obj.termStartMonday === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.termStartMonday)
-      ? obj.termStartMonday
-      : '2026-03-02';
-
-  return {
-    version: 2,
-    catalog,
-    crossSelectCourses,
-    manualCourses,
-    natureOverrides: sanitizeNatureOverrides(obj.natureOverrides),
-    plans,
-    activePlanId,
-    trainingPlan,
-    creditGoal: {
-      minCredits: toSafeCredit(rawGoal.minCredits, 16),
-      targetCredits: toSafeCredit(rawGoal.targetCredits, 22),
-      maxCredits: toSafeCredit(rawGoal.maxCredits, 28),
-    },
-    season: obj.season === 'summer' ? 'summer' : 'winter',
-    showWeekend: Boolean(obj.showWeekend),
-    termStartMonday: termStart,
-  };
-}
-
 export function ImportExportModal({
   open,
   workspace,
@@ -195,6 +69,7 @@ export function ImportExportModal({
 }: ImportExportModalProps) {
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [anonymizeSnapshot, setAnonymizeSnapshot] = useState(true);
+  const [anonymizeWorkspace, setAnonymizeWorkspace] = useState(false);
   const snapshotInputRef = useRef<HTMLInputElement>(null);
   const mergeCrossInputRef = useRef<HTMLInputElement>(null);
   const workspaceInputRef = useRef<HTMLInputElement>(null);
@@ -245,11 +120,22 @@ export function ImportExportModal({
   };
 
   const handleExportWorkspace = () => {
+    const payload: PersistedWorkspace = anonymizeWorkspace
+      ? {
+          ...workspace,
+          catalog: { ...workspace.catalog, studentCode: undefined },
+        }
+      : workspace;
     downloadTextFile(
       `xjtu-schedule-backup-${new Date().toISOString().slice(0, 10)}.json`,
-      JSON.stringify(workspace, null, 2),
+      JSON.stringify(payload, null, 2),
     );
-    setFeedback({ type: 'ok', text: '已导出完整工作区存档（含所有多套模拟方案、跨选候选与培养计划）' });
+    setFeedback({
+      type: 'ok',
+      text: anonymizeWorkspace
+        ? '已脱敏导出完整工作区存档（已隐藏学号，保留全部多套方案与培养计划）'
+        : '已导出完整工作区存档（含所有多套模拟方案、跨选候选与培养计划）',
+    });
   };
 
   const readJsonFileSafely = async (file: File): Promise<unknown> => {
@@ -297,7 +183,7 @@ export function ImportExportModal({
     if (!file) return;
     try {
       const parsed = await readJsonFileSafely(file);
-      const safeWs = sanitizeWorkspaceImport(parsed);
+      const safeWs = sanitizeWorkspaceData(parsed);
       onImportWorkspace(safeWs);
       setFeedback({ type: 'ok', text: `成功恢复工作区备份（包含 ${safeWs.plans.length} 套方案）` });
     } catch (err) {
@@ -476,6 +362,16 @@ export function ImportExportModal({
                   <p className="text-[11px] text-slate-500">
                     包含全部多套模拟方案、志愿标注、教务跨选候选、手动性质标注与培养计划清单
                   </p>
+                  <label className="flex items-center gap-1.5 text-[11px] text-slate-700 bg-slate-50 px-2 py-1 rounded-md border border-slate-200/80 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={anonymizeWorkspace}
+                      onChange={(e) => setAnonymizeWorkspace(e.target.checked)}
+                      className="rounded border-slate-300 text-blue-600"
+                    />
+                    <ShieldCheck className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    <span>备份时隐藏学号（外发分享时勾选）</span>
+                  </label>
                 </div>
                 <div className="flex gap-2 pt-2">
                   <button

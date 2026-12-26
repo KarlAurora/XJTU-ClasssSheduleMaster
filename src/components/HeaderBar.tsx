@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import {
   CalendarRange,
   Check,
@@ -32,7 +32,7 @@ interface HeaderBarProps {
   onOpenImportExport: () => void;
 }
 
-export function HeaderBar({
+export const HeaderBar = memo(function HeaderBar({
   catalog,
   plans,
   activePlanId,
@@ -262,4 +262,4 @@ export function HeaderBar({
       </div>
     </header>
   );
-}
+});

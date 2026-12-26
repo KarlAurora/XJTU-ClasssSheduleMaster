@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -11,6 +12,8 @@ import {
 } from '../shared/exporters';
 import { parseTeachingPlaceString } from '../shared/scheduleParser';
 import { createDemoSnapshot } from '../shared/demoData';
+import { sanitizeWorkspaceData } from '../src/lib/storage';
+import { encryptCasPassword } from '../server/auth/crypto';
 import { normalizeXkfwRecords } from '../server/course/xkfwClient';
 import {
   buildJwxtQuerySetting,
@@ -432,12 +435,15 @@ describe('Security hardening checks', () => {
       assertSafeXjtuUrl(new URL('http://xkfw.xjtu.edu.cn/xsxkapp/sys/xsxkapp/student/register.do')),
     ).toThrow(/非 HTTPS/);
 
-    // 阻止 SSRF / 域名后缀欺骗
+    // 阻止 SSRF / 域名后缀欺骗 / 非教务官方子域（如镜像站、论坛等任意 *.xjtu.edu.cn）
     expect(() => assertSafeXjtuUrl(new URL('https://evil.com/steal'))).toThrow(/非西交官方域/);
     expect(() => assertSafeXjtuUrl(new URL('https://169.254.169.254/latest/meta-data/'))).toThrow(
       /非西交官方域/,
     );
     expect(() => assertSafeXjtuUrl(new URL('https://xkfw.xjtu.edu.cn.evil.com/'))).toThrow(
+      /非西交官方域/,
+    );
+    expect(() => assertSafeXjtuUrl(new URL('https://mirrors.xjtu.edu.cn/ubuntu.iso'))).toThrow(
       /非西交官方域/,
     );
 
@@ -456,7 +462,7 @@ describe('Security hardening checks', () => {
     ).toThrow(/严格只读模式/);
   });
 
-  it('hardens CookieJar against supercookie scope & CRLF header injection', () => {
+  it('hardens CookieJar against supercookie scope, CRLF header injection, oversized headers, and count flooding', () => {
     expect(isSafeCookieDomain('login.xjtu.edu.cn', 'xjtu.edu.cn')).toBe(true);
     expect(isSafeCookieDomain('login.xjtu.edu.cn', 'edu.cn')).toBe(false);
     expect(isSafeCookieDomain('login.xjtu.edu.cn', 'cn')).toBe(false);
@@ -466,26 +472,128 @@ describe('Security hardening checks', () => {
     const casUrl = new URL('https://login.xjtu.edu.cn/cas/login');
     jar.setFromHeader('BAD=1; Domain=.edu.cn; Path=/', casUrl);
     jar.setFromHeader('INJECT=a\r\nX-Evil: 1; Path=/', casUrl);
+    jar.setFromHeader(`HUGE=${'a'.repeat(5000)}; Path=/`, casUrl);
     expect(jar.size()).toBe(0);
+
+    // 超过 128 条上限时自动淘汰，防止内存膨胀
+    for (let i = 0; i < 160; i++) {
+      jar.setFromHeader(`K${i}=v${i}; Path=/`, casUrl);
+    }
+    expect(jar.size()).toBeLessThanOrEqual(128);
   });
 
-  it('validates local Host/Origin, port, and redacts sensitive tokens in errors', () => {
-    expect(isAllowedLocalHost('127.0.0.1:18721')).toBe(true);
-    expect(isAllowedLocalHost('localhost:5173')).toBe(true);
+  it('validates RSA public key type/strength & plaintext length in encryptCasPassword', () => {
+    expect(() => encryptCasPassword('not-a-valid-pem', 'secret')).toThrow(/公钥格式无效/);
+
+    // 非 RSA 公钥 (EC) 应被拒绝
+    const { publicKey: ecPub } = crypto.generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    expect(() => encryptCasPassword(ecPub, 'secret')).toThrow(/非 RSA/);
+
+    // 超出 RSA 单块加密上限的明文应被拦截
+    const { publicKey: rsaPub } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 1024,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    expect(() => encryptCasPassword(rsaPub, 'x'.repeat(200))).toThrow(/超出.*上限/);
+  });
+
+  it('prevents post-logout session resurrection via epoch cancellation', async () => {
+    const cas = new XjtuCasSession();
+    cas.token = 'old-tok';
+    cas.studentCode = '2233710000';
+    cas.http.jar.setFromHeader('TGC=abc; Path=/cas', new URL('https://login.xjtu.edu.cn/cas/login'));
+
+    let resolveReq!: (v: Awaited<ReturnType<typeof cas.http.request>>) => void;
+    cas.http.request = () =>
+      new Promise((resolve) => {
+        resolveReq = resolve;
+      });
+
+    const pendingAlive = cas.isJwxtAlive(true);
+    // 在请求飞行期间立即退出登录
+    cas.logout();
+    // 上游响应姗姗来迟
+    resolveReq({
+      status: 200,
+      finalUrl: 'https://jwxt.xjtu.edu.cn/jwapp/sys/homeapp/api/home/currentUser.do',
+      redirectChain: [],
+      headers: new Headers(),
+      bodyBuffer: Buffer.from(JSON.stringify({ code: '0', datas: { userId: '2233710000' } })),
+      bodyText: JSON.stringify({ code: '0', datas: { userId: '2233710000' } }),
+    });
+
+    expect(await pendingAlive).toBe(false);
+    expect(cas.jwxtLoggedIn).toBe(false);
+    expect(cas.studentCode).toBe('');
+  });
+
+  it('validates local Host/Origin with port scoping and redacts sensitive tokens/HTML in errors', () => {
+    expect(isAllowedLocalHost('127.0.0.1:18721', 18721)).toBe(true);
+    expect(isAllowedLocalHost('localhost:18720', 18720)).toBe(true);
+    expect(isAllowedLocalHost('127.0.0.1:9999', 18721)).toBe(false);
     expect(isAllowedLocalHost('evil.com:18721')).toBe(false);
 
-    expect(isAllowedLocalOrigin('http://127.0.0.1:18721')).toBe(true);
-    expect(isAllowedLocalOrigin('http://localhost:5173')).toBe(true);
-    expect(isAllowedLocalOrigin('https://evil.com')).toBe(false);
-    expect(isAllowedLocalOrigin('http://127.0.0.1.evil.com')).toBe(false);
+    const allowedPorts = new Set([18721, 18720]);
+    expect(isAllowedLocalOrigin('http://127.0.0.1:18721', allowedPorts)).toBe(true);
+    expect(isAllowedLocalOrigin('http://localhost:18720', allowedPorts)).toBe(true);
+    expect(isAllowedLocalOrigin('http://localhost:3000', allowedPorts)).toBe(false);
+    expect(isAllowedLocalOrigin('https://evil.com', allowedPorts)).toBe(false);
+    expect(isAllowedLocalOrigin('http://127.0.0.1.evil.com', allowedPorts)).toBe(false);
 
     expect(parseSafePort('18721')).toBe(18721);
     expect(parseSafePort('80')).toBe(18721);
     expect(parseSafePort('abc')).toBe(18721);
 
-    const sanitized = sanitizeErrorMessage('upstream failed token=secret123456 cookie=TGC-abc');
+    const sanitized = sanitizeErrorMessage(
+      'upstream failed token=secret123456 cookie=TGC-abc ticket=ST-999888 gid=g123 employeeNo=223371',
+    );
     expect(sanitized).not.toContain('secret123456');
     expect(sanitized).not.toContain('TGC-abc');
+    expect(sanitized).not.toContain('ST-999888');
+    expect(sanitized).not.toContain('g123');
+    expect(sanitized).not.toContain('223371');
+
+    expect(sanitizeErrorMessage('<!DOCTYPE html><html><body>502 Bad Gateway</body></html>', '请求失败')).toBe(
+      '请求失败',
+    );
+  });
+
+  it('sanitizes workspace backups preserving trainingPlan courseNature & deduplicating plan IDs', () => {
+    const demo = createDemoSnapshot();
+    const cleaned = sanitizeWorkspaceData({
+      version: 2,
+      catalog: { ...demo, source: 'xkfw' },
+      plans: [
+        { id: 'dup', name: '方案1', selections: [{ teachingClassId: 'T1' }, { teachingClassId: 'T1' }] },
+        { id: 'dup', name: '方案2', selections: [] },
+      ],
+      activePlanId: 'dup',
+      trainingPlan: [
+        {
+          courseKey: 'COMP3012::NO',
+          courseNumber: 'COMP3012',
+          courseName: '操作系统原理',
+          credit: 3.5,
+          category: 'TJKC',
+          courseNature: 'major_required',
+          required: true,
+        },
+      ],
+      natureOverrides: { __proto__: 'major_required', 'COMP3012::NO': 'major_elective' },
+    });
+
+    expect(cleaned.catalog.source).toBe('xkfw');
+    expect(cleaned.plans).toHaveLength(2);
+    expect(cleaned.plans[0].id).not.toBe(cleaned.plans[1].id);
+    expect(cleaned.plans[0].selections).toHaveLength(1);
+    expect(cleaned.trainingPlan[0].courseNature).toBe('major_required');
+    expect(cleaned.natureOverrides['COMP3012::NO']).toBe('major_elective');
+    expect(Object.prototype.hasOwnProperty.call(cleaned.natureOverrides, '__proto__')).toBe(false);
   });
 
   it('sanitizes untrusted JSON snapshots, ICS CRLF injection, filenames, and privacy exports', () => {
@@ -539,7 +647,7 @@ describe('Security hardening checks', () => {
     let port: number;
 
     beforeAll(async () => {
-      const app = createApp();
+      const app = createApp({ allowDevOrigin: true, devPort: 18720 });
       server = http.createServer(app);
       await new Promise<void>((resolve) => {
         server.listen(0, '127.0.0.1', () => resolve());
@@ -585,12 +693,27 @@ describe('Security hardening checks', () => {
     }
 
     it('blocks external Origin CORS, DNS rebinding Host, cross-site Sec-Fetch-Site, and missing CSRF header', async () => {
-      // 1) 外部 Origin 被拒绝（修复原先 cors({ origin: true }) 任意网站可读本地 API 漏洞）
+      // 1) 外部 Origin 及本机未授权其他端口（如 localhost:3000 + same-site）均被拒绝
       const badOrigin = await rawRequest('GET', '/api/health', {
         Origin: 'https://evil.example',
       });
       expect(badOrigin.status).toBe(403);
       expect(badOrigin.headers['access-control-allow-origin']).toBeUndefined();
+
+      const otherLocalPort = await rawRequest('GET', '/api/auth/session', {
+        Origin: 'http://localhost:3000',
+        'Sec-Fetch-Site': 'same-site',
+        'X-XJTU-Planner': '1',
+      });
+      expect(otherLocalPort.status).toBe(403);
+      expect(otherLocalPort.headers['access-control-allow-origin']).toBeUndefined();
+
+      // 专属开发端口 18720 在开启 allowDevOrigin 时放行
+      const devOrigin = await rawRequest('GET', '/api/health', {
+        Origin: 'http://127.0.0.1:18720',
+      });
+      expect(devOrigin.status).toBe(200);
+      expect(devOrigin.headers['access-control-allow-origin']).toBe('http://127.0.0.1:18720');
 
       // 2) DNS Rebinding 非法 Host 被拒绝
       const badHost = await rawRequest('GET', '/api/health', {
@@ -601,10 +724,14 @@ describe('Security hardening checks', () => {
       // 3) cross-site API 请求被拒绝
       const crossSite = await rawRequest('GET', '/api/auth/session', {
         'Sec-Fetch-Site': 'cross-site',
+        'X-XJTU-Planner': '1',
       });
       expect(crossSite.status).toBe(403);
 
-      // 4) POST 缺少自定义 CSRF 头被拒绝
+      // 4) 非 /api/health 的 GET 与 POST 缺少自定义客户端头均被拒绝
+      const getNoHeader = await rawRequest('GET', '/api/xkfw/courses/selected');
+      expect(getNoHeader.status).toBe(403);
+
       const noCsrf = await rawRequest(
         'POST',
         '/api/auth/logout',
@@ -613,7 +740,7 @@ describe('Security hardening checks', () => {
       );
       expect(noCsrf.status).toBe(403);
 
-      // 5) 携带合法本地 Origin 与 X-XJTU-Planner 头放行，且响应含安全头、不暴露 studentCode
+      // 5) 携带合法本地 Origin 与安全响应头（含 API CSP）、不暴露 studentCode
       const okHealth = await rawRequest('GET', '/api/health', {
         Origin: `http://127.0.0.1:${port}`,
       });
@@ -621,11 +748,14 @@ describe('Security hardening checks', () => {
       expect(okHealth.headers['x-content-type-options']).toBe('nosniff');
       expect(okHealth.headers['x-frame-options']).toBe('DENY');
       expect(okHealth.headers['cache-control']).toContain('no-store');
+      expect(okHealth.headers['content-security-policy']).toContain("default-src 'none'");
       expect(okHealth.headers['x-powered-by']).toBeUndefined();
       expect(okHealth.body).not.toContain('studentCode');
 
-      // 6) 非法参数被拦截返回 400
-      const badCap = await rawRequest('GET', '/api/xkfw/capacity/bad$id%20inject');
+      // 6) 非法参数返回 400；畸形 JSON 返回干净 400 JSON 且不泄漏堆栈/磁盘路径；未知 API 返回 404 JSON
+      const badCap = await rawRequest('GET', '/api/xkfw/capacity/bad$id%20inject', {
+        'X-XJTU-Planner': '1',
+      });
       expect(badCap.status).toBe(400);
 
       const badTerm = await rawRequest(
@@ -635,6 +765,24 @@ describe('Security hardening checks', () => {
         JSON.stringify({ termCode: '../bad term!' }),
       );
       expect(badTerm.status).toBe(400);
+
+      const badJson = await rawRequest(
+        'POST',
+        '/api/auth/login',
+        { 'Content-Type': 'application/json', 'X-XJTU-Planner': '1' },
+        '{invalid-json',
+      );
+      expect(badJson.status).toBe(400);
+      expect(badJson.headers['content-type']).toContain('application/json');
+      expect(badJson.body).not.toContain('node_modules');
+      expect(badJson.body).not.toContain('<!DOCTYPE');
+
+      const notFoundApi = await rawRequest('GET', '/api/does-not-exist', {
+        'X-XJTU-Planner': '1',
+      });
+      expect(notFoundApi.status).toBe(404);
+      expect(notFoundApi.headers['content-type']).toContain('application/json');
+      expect(notFoundApi.headers['content-security-policy']).toContain("default-src 'none'");
     });
   });
 });

@@ -62,12 +62,16 @@ export interface JwxtMetadataResponse {
   electiveCategories: ElectiveCategoryOption[];
 }
 
+const CLIENT_HEADERS: Record<string, string> = {
+  'X-XJTU-Planner': '1',
+};
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
-      'X-XJTU-Planner': '1',
+      ...CLIENT_HEADERS,
       ...(init?.headers ?? {}),
     },
   });
@@ -98,7 +102,22 @@ export const xkfwApi = {
       body: JSON.stringify({ account, password, captcha, target }),
     }),
 
-  captchaUrl: () => `/api/auth/captcha?t=${Date.now()}`,
+  /**
+   * 携带自定义客户端请求头拉取图形验证码并转换为本地 Blob URL（调用方需负责 URL.revokeObjectURL）
+   */
+  fetchCaptchaBlobUrl: async (): Promise<string> => {
+    const resp = await fetch(`/api/auth/captcha?t=${Date.now()}`, {
+      method: 'GET',
+      headers: CLIENT_HEADERS,
+      cache: 'no-store',
+    });
+    if (!resp.ok) {
+      const data = (await resp.json().catch(() => ({}))) as { error?: string };
+      throw new Error(data.error || `获取验证码失败 (HTTP ${resp.status})`);
+    }
+    const blob = await resp.blob();
+    return URL.createObjectURL(blob);
+  },
 
   mfaInit: (method: 'securephone' | 'secureemail') =>
     requestJson<{ target: string; type: string }>('/api/auth/mfa/init', {
@@ -169,6 +188,12 @@ export const xkfwApi = {
   jwxtStatus: () =>
     requestJson<{ ready: boolean; needsSafetyVerify: boolean; studentCode: string }>(
       '/api/jwxt/status',
+    ),
+
+  jwxtEnsureSso: () =>
+    requestJson<{ ready: boolean; needsSafetyVerify: boolean; studentCode: string }>(
+      '/api/jwxt/sso',
+      { method: 'POST' },
     ),
 
   jwxtMeta: () => requestJson<JwxtMetadataResponse>('/api/jwxt/meta'),

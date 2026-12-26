@@ -9,8 +9,10 @@ import {
 import {
   analyzePlan,
   checkSessionOverlap,
+  countCrossCampusTransitions,
   evaluateCandidateAgainstPlan,
   findCrossCampusWarnings,
+  layoutDayScheduleBlocks,
 } from '../shared/conflictEngine';
 import { solveSchedules } from '../shared/autoScheduler';
 import { exportToCourseGeniusConfig, exportToICS } from '../shared/exporters';
@@ -156,6 +158,34 @@ describe('conflictEngine', () => {
     );
     expect(ov).toBeNull();
   });
+
+  it('countCrossCampusTransitions matches findCrossCampusWarnings length with zero allocation', () => {
+    const net = byId.get('202520262COMP302101')!;
+    const dlPort = byId.get('202520262COMP411802')!;
+    expect(countCrossCampusTransitions(net, dlPort)).toBe(
+      findCrossCampusWarnings(net, dlPort).length,
+    );
+  });
+
+  it('layoutDayScheduleBlocks assigns uniform cluster totalCols to prevent chain-overlap collisions', () => {
+    const laid = layoutDayScheduleBlocks([
+      { id: 'A', startPeriod: 1, endPeriod: 2 },
+      { id: 'B', startPeriod: 2, endPeriod: 3 },
+      { id: 'C', startPeriod: 3, endPeriod: 4 },
+      { id: 'D', startPeriod: 3, endPeriod: 4 },
+      { id: 'E', startPeriod: 7, endPeriod: 8 },
+    ]);
+
+    const byKey = new Map(laid.map((x) => [x.id, x]));
+    // A/B/C/D 构成连通重叠簇，统一按 3 列切分，确保 A 与 B 绝不横向遮挡
+    for (const k of ['A', 'B', 'C', 'D']) {
+      expect(byKey.get(k)!.totalCols).toBe(3);
+    }
+    expect(byKey.get('A')!.col).not.toBe(byKey.get('B')!.col);
+    // 独立时段 E 占满整列
+    expect(byKey.get('E')!.totalCols).toBe(1);
+    expect(byKey.get('E')!.col).toBe(0);
+  });
 });
 
 describe('autoScheduler', () => {
@@ -262,6 +292,77 @@ describe('autoScheduler', () => {
     );
     expect(res.solutions).toHaveLength(0);
     expect(res.conflictPairs).toEqual([{ courseA: '冲突课甲', courseB: '冲突课乙' }]);
+  });
+
+  it('deduplicates repeated teachingClassId and solves high-branching schedules rapidly via branch-and-bound', () => {
+    const makeGroup = (idx: number): CourseGroup => {
+      const classes: CourseClass[] = [];
+      for (let s = 0; s < 4; s++) {
+        const day = ((idx + s) % 5) + 1;
+        const slot = (Math.floor(idx / 2) + s * 2) % 5;
+        const start = slot * 2 + 1;
+        classes.push({
+          teachingClassId: `BENCH-C${idx}-S${s}`,
+          courseNumber: `BENCH${idx}`,
+          courseKey: `BENCH${idx}::NO`,
+          courseName: `基准课${idx}`,
+          teacherName: `教师${s}`,
+          credit: 2,
+          classType: 'FANKC',
+          courseTypeName: '专业选修',
+          campus: s % 2 === 0 ? '1' : '3',
+          campusName: s % 2 === 0 ? '兴庆校区' : '创新港校区',
+          teachingPlace: '主楼A-101',
+          classTime: `1-16周 周${day} ${start}-${start + 1}节`,
+          sessions: [
+            {
+              dayOfWeek: day,
+              startPeriod: start,
+              endPeriod: Math.min(11, start + 1),
+              weeks: [1, 2, 3, 4, 5, 6, 7, 8],
+              weekText: '1-8周',
+              location: '主楼A-101',
+            },
+          ],
+        });
+      }
+      // 故意塞入重复教学班检验去重
+      classes.push(classes[0]);
+      return {
+        courseKey: `BENCH${idx}::NO`,
+        courseNumber: `BENCH${idx}`,
+        courseName: `基准课${idx}`,
+        credit: 2,
+        classType: 'FANKC',
+        courseTypeName: '专业选修',
+        courseNature: 'major_elective',
+        departmentName: '',
+        classes,
+      };
+    };
+
+    const groups = Array.from({ length: 10 }, (_, i) => makeGroup(i));
+    const t0 = performance.now();
+    const res = solveSchedules([], groups, {
+      avoidEarlyMorning: true,
+      avoidEvening: true,
+      minimizeCrossCampus: true,
+      preferCompactDays: true,
+      avoidFullClasses: false,
+      maxResults: 6,
+    });
+    const elapsedMs = performance.now() - t0;
+
+    expect(elapsedMs).toBeLessThan(200);
+    expect(res.solutions.length).toBeGreaterThan(0);
+    // 验证方案唯一且降序
+    const sigs = new Set(
+      res.solutions.map((s) => s.classes.map((c) => c.teachingClassId).sort().join(',')),
+    );
+    expect(sigs.size).toBe(res.solutions.length);
+    for (let i = 1; i < res.solutions.length; i++) {
+      expect(res.solutions[i - 1].score).toBeGreaterThanOrEqual(res.solutions[i].score);
+    }
   });
 });
 

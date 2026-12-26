@@ -163,10 +163,10 @@ if (-not (Test-Path (Join-Path $ProjectRoot 'node_modules'))) {
 
 # 4. 开发热重载模式 (-Dev)
 if ($Dev) {
-  Write-Info '以开发热重载模式启动 (前端 http://localhost:5173 + 代理 127.0.0.1:18721)...'
+  Write-Info '以开发热重载模式启动 (前端 http://127.0.0.1:18720 + 代理 127.0.0.1:18721)...'
   if (-not $NoBrowser) {
     Start-Job -ScriptBlock {
-      $url = 'http://localhost:5173'
+      $url = 'http://127.0.0.1:18720'
       for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 500
         try {
