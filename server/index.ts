@@ -4,7 +4,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CoursePoolType, SchoolCourseSearchParams } from '../shared/types.js';
 import { XjtuCasSession, type LoginTarget } from './auth/casClient.js';
-import { JwxtSchoolCourseClient } from './course/jwxtClient.js';
+import {
+  inferTermCodeFromBatch,
+  JwxtSchoolCourseClient,
+  mapCampusToJwxtCode,
+  mergeXkfwAndJwxtCourses,
+} from './course/jwxtClient.js';
 import { XkfwReadOnlyClient } from './course/xkfwClient.js';
 import {
   createLocalSecurityMiddleware,
@@ -218,6 +223,14 @@ export function createApp() {
           .map((p) => asBoundedString(p, 16).toUpperCase() as Exclude<CoursePoolType, 'MANUAL'>)
           .filter((p) => VALID_XKFW_POOLS.has(p))
       : undefined;
+    const includeJwxt = body.includeJwxt !== false;
+    const requestedTermCode = asBoundedString(body.jwxtTermCode, 32);
+    const jwxtDepartments = Array.isArray(body.jwxtDepartments)
+      ? body.jwxtDepartments
+          .map((d) => asBoundedString(d, 32))
+          .filter(Boolean)
+          .slice(0, 50)
+      : undefined;
 
     if (Array.isArray(body.pools) && (!pools || pools.length === 0)) {
       res.status(400).json({ error: '至少需要选择一个合法的选课分类' });
@@ -226,7 +239,65 @@ export function createApp() {
 
     try {
       const snapshot = await xkfw.syncCatalog(campuses, pools);
-      res.json({ snapshot });
+      let jwxtIncluded = false;
+      let jwxtNeedsSafetyVerify = false;
+      let jwxtTermCode = '';
+      let jwxtWarning = '';
+      let mergeStats = {
+        xkfwCount: snapshot.courses.length,
+        jwxtAddedCount: 0,
+        jwxtAddedCrossCount: 0,
+        jwxtAddedGeneralCount: 0,
+        enrichedCount: 0,
+      };
+
+      if (includeJwxt) {
+        const sso = await cas.ensureJwxtSso();
+        if (sso.ready) {
+          try {
+            const meta = await jwxt.getMetadata();
+            jwxtTermCode =
+              requestedTermCode ||
+              inferTermCodeFromBatch(
+                snapshot.batchName || snapshot.termLabel,
+                snapshot.batchCode || '',
+                meta.terms,
+                meta.currentTerm,
+              );
+
+            if (jwxtTermCode) {
+              const campusNameByCode = new Map(snapshot.campuses.map((c) => [c.code, c.name]));
+              const jwxtCampuses = (campuses && campuses.length > 0 ? campuses : [snapshot.defaultCampus || '1'])
+                .map((code) => mapCampusToJwxtCode(code, campusNameByCode.get(code) || ''))
+                .filter(Boolean);
+
+              const jwxtCourses = await jwxt.fetchCatalogCourses({
+                termCode: jwxtTermCode,
+                campusCodes: jwxtCampuses,
+                departmentCodes: jwxtDepartments,
+              });
+
+              const merged = mergeXkfwAndJwxtCourses(snapshot.courses, jwxtCourses);
+              snapshot.courses = merged.courses;
+              mergeStats = merged.stats;
+              jwxtIncluded = true;
+            }
+          } catch (jwxtErr) {
+            jwxtWarning = sanitizeErrorMessage(jwxtErr, '合并教务全校课表失败，已保留选课系统数据');
+          }
+        } else if (sso.needsSafetyVerify) {
+          jwxtNeedsSafetyVerify = true;
+        }
+      }
+
+      res.json({
+        snapshot,
+        mergeStats,
+        jwxtIncluded,
+        jwxtNeedsSafetyVerify,
+        jwxtTermCode,
+        ...(jwxtWarning ? { jwxtWarning } : {}),
+      });
     } catch (err) {
       res.status(500).json({ error: sanitizeErrorMessage(err, '同步课程池失败') });
     }
@@ -250,13 +321,42 @@ export function createApp() {
 
   app.get('/api/jwxt/status', async (_req, res) => {
     try {
-      const ready = await cas.ensureJwxtSso();
+      const sso = await cas.ensureJwxtSso();
       res.json({
-        ready,
+        ready: sso.ready,
+        needsSafetyVerify: sso.needsSafetyVerify,
         studentCode: cas.studentCode,
       });
     } catch {
-      res.json({ ready: false, studentCode: cas.studentCode });
+      res.json({ ready: false, needsSafetyVerify: false, studentCode: cas.studentCode });
+    }
+  });
+
+  app.post('/api/jwxt/sync', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const termCode = asBoundedString(body.termCode, 32);
+    const campuses = Array.isArray(body.campuses)
+      ? body.campuses
+          .map((c) => asBoundedString(c, 16))
+          .filter(Boolean)
+          .slice(0, 10)
+      : undefined;
+    const departments = Array.isArray(body.departments)
+      ? body.departments
+          .map((d) => asBoundedString(d, 32))
+          .filter(Boolean)
+          .slice(0, 50)
+      : undefined;
+
+    try {
+      const snapshot = await jwxt.syncStandaloneCatalog({
+        termCode,
+        campusCodes: campuses,
+        departmentCodes: departments,
+      });
+      res.json({ snapshot });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err, '同步教务全校课表失败') });
     }
   });
 

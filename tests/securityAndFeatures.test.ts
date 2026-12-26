@@ -14,8 +14,12 @@ import { createDemoSnapshot } from '../shared/demoData';
 import { normalizeXkfwRecords } from '../server/course/xkfwClient';
 import {
   buildJwxtQuerySetting,
+  inferTermCodeFromBatch,
+  mapCampusToJwxtCode,
+  mergeXkfwAndJwxtCourses,
   normalizeJwxtSchoolCourseRows,
 } from '../server/course/jwxtClient';
+import { XjtuCasSession } from '../server/auth/casClient';
 import { CookieJar } from '../server/http/cookieJar';
 import {
   assertSafeXjtuUrl,
@@ -298,6 +302,119 @@ describe('JWXT full-school cross-selection parser & normalizer', () => {
     expect(qs).toContain('"name":"SFXGXK"');
     expect(qs).toContain('"name":"XNXQDM"');
     expect(qs).not.toContain('"name":"SKJS"');
+  });
+
+  it('merges xkfw and jwxt into one unified catalog, enriching通识核心/选修 and adding missing cross-select courses', () => {
+    const campusMap = new Map([['1', '兴庆校区']]);
+    // xkfw 里的一门通识课未返回核心/选修细分
+    const xkfwCourses = normalizeXkfwRecords(
+      [
+        {
+          teachingClassID: '202520262CORE108801',
+          courseNumber: 'CORE1088',
+          courseName: '中国古代建筑',
+          teacherName: '冯老师',
+          credit: 2,
+          campus: '1',
+          courseTypeName: '基础通识',
+          teachingTimeList: [
+            { weekName: '1-16周', dayOfWeek: '4', beginSection: '7', endSection: '8', teachingPlace: '教二-100' },
+          ],
+        },
+      ],
+      'XGXK',
+      campusMap,
+      '1',
+    );
+    // 故意把 xkfw 的 courseNature 设为 unknown（模拟上游课程号无 CORE 前缀且无细分字段场景）
+    xkfwCourses[0].courseNature = 'unknown';
+    xkfwCourses[0].courseNatureSource = 'inferred';
+
+    const jwxtCourses = normalizeJwxtSchoolCourseRows(
+      [
+        {
+          JXBID: '202520262CORE108801',
+          KCH: 'CORE1088',
+          KCM: '中国古代建筑',
+          KXH: '01',
+          SKJS: '冯老师',
+          KKDWDM_DISPLAY: '人居学院',
+          XF: '2',
+          XXXQDM: '1',
+          XXXQDM_DISPLAY: '兴庆校区',
+          SKBJ: '校公选班',
+          YPSJDD: '1-16周 星期四 7-8节 教二-100',
+          SFXGXK: '1',
+          XGXKLBDM: '07',
+          XGXKLBDM_DISPLAY: '基础通识类核心课',
+          XNXQDM: '2025-2026-2',
+        },
+        {
+          JXBID: '202520262MATH310801',
+          KCH: 'MATH3108',
+          KCM: '随机过程',
+          KXH: '01',
+          SKJS: '唐老师',
+          KKDWDM_DISPLAY: '数学与统计学院',
+          XF: '3',
+          XXXQDM: '1',
+          XXXQDM_DISPLAY: '兴庆校区',
+          SKBJ: '数学2301',
+          YPSJDD: '1-16周 星期一 1-2节 中2-3204',
+          SFXGXK: '0',
+          XNXQDM: '2025-2026-2',
+        },
+      ],
+      '2025-2026-2',
+    );
+
+    const { courses, stats } = mergeXkfwAndJwxtCourses(xkfwCourses, jwxtCourses);
+    expect(courses).toHaveLength(2);
+    expect(stats.enrichedCount).toBe(1);
+    expect(stats.jwxtAddedCrossCount).toBe(1);
+    expect(courses[0].courseNature).toBe('general_core');
+    expect(courses[0].courseNatureSource).toBe('jwxt');
+    expect(courses[0].classGroup).toBe('校公选班');
+    expect(courses[1].classType).toBe('FAWKC');
+    expect(courses[1].courseNature).toBe('cross_elective');
+
+    expect(mapCampusToJwxtCode('3', '创新港校区')).toBe('5');
+    expect(mapCampusToJwxtCode('1', '兴庆校区')).toBe('1');
+    expect(
+      inferTermCodeFromBatch('2025-2026学年第二学期 第一轮预选', '20252026201', [
+        { code: '2025-2026-2', name: '2025-2026学年 第二学期' },
+        { code: '2025-2026-1', name: '2025-2026学年 第一学期' },
+      ]),
+    ).toBe('2025-2026-2');
+  });
+
+  it('recognizes CAS Safety Verify page (with fm1 + execution + secState) instead of misclassifying as captcha', async () => {
+    const cas = new XjtuCasSession();
+    const safetyHtml = `
+      <html><head><title>Safety Verify</title></head><body>
+      <form id="fm1" method="post">
+        <input type="hidden" name="secState" value="sec_jwxt_1675" />
+        <input type="hidden" name="execution" value="e1s2_exec" />
+        <input type="hidden" name="_eventId" value="submit" />
+        <input type="hidden" name="submit" value="Login1" />
+        <div>选择安全认证</div>
+      </form></body></html>
+    `;
+    // 模拟已有 CAS cookie 后访问 jwxt 撞上 Safety Verify
+    cas.http.jar.setFromHeader('TGC=fake-tgc; Path=/cas', new URL('https://login.xjtu.edu.cn/cas/login'));
+    cas.http.request = async () => ({
+      status: 200,
+      finalUrl: 'https://login.xjtu.edu.cn/cas/login?service=https%3A%2F%2Flogin.xjtu.edu.cn%2Fcas%2Foauth2.0%2FcallbackAuthorize',
+      redirectChain: ['https://jwxt.xjtu.edu.cn/jwapp/sys/homeapp/index.do'],
+      headers: new Headers(),
+      bodyBuffer: Buffer.from(safetyHtml, 'utf8'),
+      bodyText: safetyHtml,
+    });
+
+    const sso = await cas.ensureJwxtSso();
+    expect(sso.ready).toBe(false);
+    expect(sso.needsSafetyVerify).toBe(true);
+    expect(cas.getStatus().jwxtNeedsSafetyVerify).toBe(true);
   });
 });
 

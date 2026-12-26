@@ -16,6 +16,7 @@ export interface LoginResponse {
   campus?: string;
   target?: 'xkfw' | 'jwxt';
   jwxtLoggedIn?: boolean;
+  jwxtNeedsSafetyVerify?: boolean;
   captcha_required?: boolean;
   mfa_required?: boolean;
   state?: string;
@@ -30,11 +31,27 @@ export interface SessionStatusResponse {
   jwxtAlive: boolean;
   loggedIn: boolean;
   jwxtLoggedIn: boolean;
+  jwxtNeedsSafetyVerify: boolean;
   studentCode: string;
   campus: string;
   batchCode: string;
   batchType: string;
   hasToken: boolean;
+}
+
+export interface UnifiedSyncResponse {
+  snapshot: CatalogSnapshot;
+  mergeStats?: {
+    xkfwCount: number;
+    jwxtAddedCount: number;
+    jwxtAddedCrossCount: number;
+    jwxtAddedGeneralCount: number;
+    enrichedCount: number;
+  };
+  jwxtIncluded?: boolean;
+  jwxtNeedsSafetyVerify?: boolean;
+  jwxtTermCode?: string;
+  jwxtWarning?: string;
 }
 
 export interface JwxtMetadataResponse {
@@ -127,10 +144,21 @@ export const xkfwApi = {
   syncCatalog: (
     campuses: string[],
     pools: Array<Exclude<CoursePoolType, 'MANUAL'>>,
+    options?: {
+      includeJwxt?: boolean;
+      jwxtTermCode?: string;
+      jwxtDepartments?: string[];
+    },
   ) =>
-    requestJson<{ snapshot: CatalogSnapshot }>('/api/xkfw/sync', {
+    requestJson<UnifiedSyncResponse>('/api/xkfw/sync', {
       method: 'POST',
-      body: JSON.stringify({ campuses, pools }),
+      body: JSON.stringify({
+        campuses,
+        pools,
+        includeJwxt: options?.includeJwxt ?? true,
+        jwxtTermCode: options?.jwxtTermCode,
+        jwxtDepartments: options?.jwxtDepartments,
+      }),
     }),
 
   checkCapacity: (teachingClassId: string) =>
@@ -138,9 +166,22 @@ export const xkfwApi = {
       `/api/xkfw/capacity/${encodeURIComponent(teachingClassId)}`,
     ),
 
-  jwxtStatus: () => requestJson<{ ready: boolean; studentCode: string }>('/api/jwxt/status'),
+  jwxtStatus: () =>
+    requestJson<{ ready: boolean; needsSafetyVerify: boolean; studentCode: string }>(
+      '/api/jwxt/status',
+    ),
 
   jwxtMeta: () => requestJson<JwxtMetadataResponse>('/api/jwxt/meta'),
+
+  jwxtSyncStandalone: (options: {
+    termCode?: string;
+    campuses?: string[];
+    departments?: string[];
+  }) =>
+    requestJson<{ snapshot: CatalogSnapshot }>('/api/jwxt/sync', {
+      method: 'POST',
+      body: JSON.stringify(options),
+    }),
 
   jwxtSearchCourses: (params: SchoolCourseSearchParams) =>
     requestJson<SchoolCourseSearchResult>('/api/jwxt/courses/search', {

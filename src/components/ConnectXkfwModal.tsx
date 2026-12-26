@@ -10,6 +10,7 @@ import {
   Mail,
   Phone,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   UserCheck,
   X,
@@ -20,18 +21,19 @@ import {
   type CampusInfo,
   type CatalogSnapshot,
   type CoursePoolType,
+  type TermOption,
 } from '@shared/types';
-import { xkfwApi } from '../lib/api';
+import { xkfwApi, type UnifiedSyncResponse } from '../lib/api';
 
 interface ConnectXkfwModalProps {
   open: boolean;
-  initialTarget?: 'xkfw' | 'jwxt';
+  preferJwxtVerify?: boolean;
   onClose: () => void;
-  onCatalogSynced: (snapshot: CatalogSnapshot) => void;
-  onJwxtLoginSuccess?: () => void;
+  onCatalogSynced: (snapshot: CatalogSnapshot, meta?: UnifiedSyncResponse) => void;
+  onJwxtVerified?: () => void;
 }
 
-type Step = 'login' | 'mfa' | 'account-choice' | 'round' | 'sync';
+type Step = 'login' | 'mfa' | 'account-choice' | 'round' | 'sync' | 'jwxt-only-sync';
 
 const SYNC_POOLS: Array<Exclude<CoursePoolType, 'MANUAL'>> = [
   'TJKC',
@@ -41,26 +43,34 @@ const SYNC_POOLS: Array<Exclude<CoursePoolType, 'MANUAL'>> = [
   'TYKC',
 ];
 
+const FALLBACK_JWXT_CAMPUSES: CampusInfo[] = [
+  { code: '1', name: '兴庆校区' },
+  { code: '2', name: '雁塔校区' },
+  { code: '3', name: '曲江校区' },
+  { code: '4', name: '苏州校区' },
+  { code: '5', name: '创新港校区' },
+];
+
 export function ConnectXkfwModal({
   open,
-  initialTarget = 'xkfw',
+  preferJwxtVerify = false,
   onClose,
   onCatalogSynced,
-  onJwxtLoginSuccess,
+  onJwxtVerified,
 }: ConnectXkfwModalProps) {
   const [step, setStep] = useState<Step>('login');
-  const [loginTarget, setLoginTarget] = useState<'xkfw' | 'jwxt'>(initialTarget);
+  const [mfaReturnStep, setMfaReturnStep] = useState<Step | 'reopen-search' | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  // Login form
+  // Login form（单入口统一身份认证）
   const [account, setAccount] = useState('');
   const [password, setPassword] = useState('');
   const [captchaRequired, setCaptchaRequired] = useState(false);
   const [captchaCode, setCaptchaCode] = useState('');
   const [captchaSrc, setCaptchaSrc] = useState('');
 
-  // MFA
+  // MFA / Safety Verify
   const [isSafetyVerify, setIsSafetyVerify] = useState(false);
   const [mfaMethod, setMfaMethod] = useState<'securephone' | 'secureemail'>('securephone');
   const [mfaTarget, setMfaTarget] = useState('');
@@ -71,8 +81,13 @@ export function ConnectXkfwModal({
   // Account choices
   const [accountChoices, setAccountChoices] = useState<Array<{ name: string; label: string }>>([]);
 
-  // Round & Sync config
+  // Session & dual-source status
   const [studentCode, setStudentCode] = useState('');
+  const [xkfwReady, setXkfwReady] = useState(false);
+  const [jwxtReady, setJwxtReady] = useState(false);
+  const [jwxtNeedsSafetyVerify, setJwxtNeedsSafetyVerify] = useState(false);
+
+  // Round & unified sync config
   const [batches, setBatches] = useState<BatchInfo[]>([]);
   const [selectedBatch, setSelectedBatch] = useState('');
   const [campuses, setCampuses] = useState<CampusInfo[]>([]);
@@ -82,42 +97,138 @@ export function ConnectXkfwModal({
   ]);
   const [enteredBatchName, setEnteredBatchName] = useState('');
 
+  // 合并教务全校课表配置
+  const [includeJwxt, setIncludeJwxt] = useState(true);
+  const [jwxtTerms, setJwxtTerms] = useState<TermOption[]>([]);
+  const [jwxtTermCode, setJwxtTermCode] = useState('');
+  const [jwxtOnlyCampuses, setJwxtOnlyCampuses] = useState<string[]>(['1']);
+
   useEffect(() => {
     if (countdown <= 0) return;
     const t = setTimeout(() => setCountdown((c) => c - 1), 1000);
     return () => clearTimeout(t);
   }, [countdown]);
 
-  // 打开弹窗时检测是否已有活跃后端会话；关闭时立即清空密码框
+  // 打开弹窗时检测是否已有活跃后端会话；关闭时立即清空敏感输入框
   useEffect(() => {
     if (!open) {
       setPassword('');
       setCaptchaCode('');
       setMfaCode('');
+      setMfaReturnStep(null);
       return;
     }
-    setLoginTarget(initialTarget);
     setError('');
-    xkfwApi
-      .session()
-      .then((st) => {
-        if (initialTarget === 'jwxt' && st.jwxtAlive) {
-          setStudentCode(st.studentCode);
-          onJwxtLoginSuccess?.();
-          onClose();
+    let cancelled = false;
+    (async () => {
+      try {
+        const [st, jw] = await Promise.all([
+          xkfwApi.session(),
+          xkfwApi.jwxtStatus().catch(() => ({
+            ready: false,
+            needsSafetyVerify: false,
+            studentCode: '',
+          })),
+        ]);
+        if (cancelled) return;
+
+        setStudentCode(st.studentCode || jw.studentCode || '');
+        setXkfwReady(st.alive && st.hasToken);
+        setJwxtReady(jw.ready);
+        setJwxtNeedsSafetyVerify(jw.needsSafetyVerify);
+
+        // 若从全校跨选弹窗跳转且仅差一步教务免密二验，直接进入二验界面
+        if (preferJwxtVerify && jw.needsSafetyVerify) {
+          setIsSafetyVerify(true);
+          setMfaReturnStep('reopen-search');
+          setStep('mfa');
+          void startMfaMethod('securephone');
           return;
         }
-        if (st.alive && st.loggedIn) {
-          setStudentCode(st.studentCode);
-          loadBatches();
+
+        if (jw.ready) {
+          void loadJwxtTerms();
         }
-      })
-      .catch(() => {
-        // 后端未连上时留在登录界面提示
-      });
-  }, [open, initialTarget]);
+
+        if (st.alive && st.hasToken) {
+          await loadBatches();
+          return;
+        }
+
+        if (jw.ready) {
+          setStep('jwxt-only-sync');
+          return;
+        }
+
+        setStep('login');
+      } catch {
+        if (!cancelled) setStep('login');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, preferJwxtVerify]);
 
   if (!open) return null;
+
+  const loadJwxtTerms = async () => {
+    try {
+      const meta = await xkfwApi.jwxtMeta();
+      setJwxtTerms(meta.terms);
+      setJwxtTermCode((cur) => cur || meta.currentTerm || meta.terms[0]?.code || '');
+    } catch {
+      // ignore
+    }
+  };
+
+  const startMfaMethod = async (method: 'securephone' | 'secureemail') => {
+    setMfaMethod(method);
+    setMfaCodeSent(false);
+    setMfaCode('');
+    setCountdown(0);
+    setError('');
+    setLoading(true);
+    try {
+      const res = await xkfwApi.mfaInit(method);
+      setMfaTarget(res.target || '');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'MFA 初始化失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const triggerJwxtSafetyVerify = async (returnTo: Step | 'reopen-search') => {
+    setLoading(true);
+    setError('');
+    try {
+      const st = await xkfwApi.jwxtStatus();
+      if (st.ready) {
+        setJwxtReady(true);
+        setJwxtNeedsSafetyVerify(false);
+        await loadJwxtTerms();
+        if (returnTo === 'reopen-search') {
+          onJwxtVerified?.();
+          onClose();
+        }
+        return;
+      }
+      if (st.needsSafetyVerify) {
+        setIsSafetyVerify(true);
+        setMfaReturnStep(returnTo);
+        setStep('mfa');
+        await startMfaMethod('securephone');
+        return;
+      }
+      setError('教务单点会话尚未建立，请重新登录统一身份认证');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '触发教务二次认证失败');
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const handleLogoutSession = async () => {
     setLoading(true);
@@ -125,6 +236,9 @@ export function ConnectXkfwModal({
     try {
       await xkfwApi.logout();
       setStudentCode('');
+      setXkfwReady(false);
+      setJwxtReady(false);
+      setJwxtNeedsSafetyVerify(false);
       setBatches([]);
       setPassword('');
       setStep('login');
@@ -133,24 +247,6 @@ export function ConnectXkfwModal({
     } finally {
       setLoading(false);
     }
-  };
-
-  const finishAuthenticated = async (code: string, target?: 'xkfw' | 'jwxt') => {
-    setPassword('');
-    setCaptchaCode('');
-    setMfaCode('');
-    setStudentCode(code);
-    if ((target ?? loginTarget) === 'jwxt') {
-      onJwxtLoginSuccess?.();
-      onClose();
-      return;
-    }
-    await loadBatches();
-  };
-
-  const refreshCaptcha = () => {
-    setCaptchaSrc(xkfwApi.captchaUrl());
-    setCaptchaCode('');
   };
 
   const loadBatches = async () => {
@@ -171,6 +267,54 @@ export function ConnectXkfwModal({
     }
   };
 
+  const finishAuthenticated = async (res: {
+    studentCode?: string;
+    target?: 'xkfw' | 'jwxt';
+    jwxtLoggedIn?: boolean;
+    jwxtNeedsSafetyVerify?: boolean;
+  }) => {
+    setPassword('');
+    setCaptchaCode('');
+    setMfaCode('');
+    if (res.studentCode) setStudentCode(res.studentCode);
+
+    if (res.jwxtLoggedIn) {
+      setJwxtReady(true);
+      setJwxtNeedsSafetyVerify(false);
+      void loadJwxtTerms();
+    } else if (res.jwxtNeedsSafetyVerify) {
+      setJwxtNeedsSafetyVerify(true);
+    }
+
+    // 若是在选课配置中途顺手完成了教务二验，直接返回原步骤或回到全校跨选弹窗
+    if (mfaReturnStep === 'reopen-search') {
+      setMfaReturnStep(null);
+      onJwxtVerified?.();
+      onClose();
+      return;
+    }
+    if (mfaReturnStep === 'sync' || mfaReturnStep === 'round' || mfaReturnStep === 'jwxt-only-sync') {
+      const back = mfaReturnStep;
+      setMfaReturnStep(null);
+      setStep(back);
+      return;
+    }
+
+    if (res.target === 'jwxt' && !xkfwReady) {
+      await loadJwxtTerms();
+      setStep('jwxt-only-sync');
+      return;
+    }
+
+    setXkfwReady(true);
+    await loadBatches();
+  };
+
+  const refreshCaptcha = () => {
+    setCaptchaSrc(xkfwApi.captchaUrl());
+    setCaptchaCode('');
+  };
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!account.trim() || !password) {
@@ -180,11 +324,12 @@ export function ConnectXkfwModal({
     setLoading(true);
     setError('');
     try {
+      // 单入口统一登录：一次认证自动同时打通 xkfw 选课系统 + jwxt 教务全校课表
       const res = await xkfwApi.login(
         account.trim(),
         password,
         captchaRequired ? captchaCode.trim() : '',
-        loginTarget,
+        'xkfw',
       );
 
       if (res.captcha_required) {
@@ -205,12 +350,17 @@ export function ConnectXkfwModal({
         setStep('mfa');
         setMfaCodeSent(false);
         setMfaCode('');
-        await initMfa('securephone');
+        await startMfaMethod('securephone');
         return;
       }
 
       if (res.success) {
-        await finishAuthenticated(res.studentCode || account.trim(), res.target);
+        await finishAuthenticated({
+          studentCode: res.studentCode || account.trim(),
+          target: res.target,
+          jwxtLoggedIn: res.jwxtLoggedIn,
+          jwxtNeedsSafetyVerify: res.jwxtNeedsSafetyVerify,
+        });
         return;
       }
 
@@ -219,25 +369,8 @@ export function ConnectXkfwModal({
       setError(
         err instanceof Error
           ? err.message
-          : '无法连接本地代理服务，请确认已通过 pnpm dev 启动服务端',
+          : '无法连接本地代理服务，请确认已启动本地服务端',
       );
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const initMfa = async (method: 'securephone' | 'secureemail') => {
-    setMfaMethod(method);
-    setMfaCodeSent(false);
-    setMfaCode('');
-    setCountdown(0);
-    setError('');
-    setLoading(true);
-    try {
-      const res = await xkfwApi.mfaInit(method);
-      setMfaTarget(res.target || '');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'MFA 初始化失败');
     } finally {
       setLoading(false);
     }
@@ -267,8 +400,18 @@ export function ConnectXkfwModal({
     setError('');
     try {
       const res = await xkfwApi.mfaVerify(mfaCode.trim());
+      if (res.account_choice_required && res.choices) {
+        setAccountChoices(res.choices);
+        setStep('account-choice');
+        return;
+      }
+      if (res.mfa_required) {
+        setIsSafetyVerify(Boolean(res.isSafetyVerify));
+        await startMfaMethod('securephone');
+        return;
+      }
       if (res.success) {
-        await finishAuthenticated(res.studentCode || account.trim(), res.target);
+        await finishAuthenticated(res);
       } else {
         setError(res.error || '验证未通过');
       }
@@ -284,8 +427,14 @@ export function ConnectXkfwModal({
     setError('');
     try {
       const res = await xkfwApi.chooseAccount(type);
+      if (res.mfa_required) {
+        setIsSafetyVerify(Boolean(res.isSafetyVerify));
+        setStep('mfa');
+        await startMfaMethod('securephone');
+        return;
+      }
       if (res.success) {
-        await finishAuthenticated(res.studentCode || account.trim(), res.target);
+        await finishAuthenticated(res);
       } else {
         setError(res.error || '身份选择失败');
       }
@@ -311,6 +460,17 @@ export function ConnectXkfwModal({
             ? [res.campuses[0].code]
             : ['1'],
       );
+      // 顺便刷新 jwxt 状态与学期列表，确保合并同步选项开箱即用
+      const jw = await xkfwApi.jwxtStatus().catch(() => ({
+        ready: jwxtReady,
+        needsSafetyVerify: jwxtNeedsSafetyVerify,
+        studentCode: '',
+      }));
+      setJwxtReady(jw.ready);
+      setJwxtNeedsSafetyVerify(jw.needsSafetyVerify);
+      if (jw.ready) {
+        await loadJwxtTerms();
+      }
       setStep('sync');
     } catch (err) {
       setError(err instanceof Error ? err.message : '进入选课轮次失败');
@@ -327,12 +487,15 @@ export function ConnectXkfwModal({
     setLoading(true);
     setError('');
     try {
-      const { snapshot } = await xkfwApi.syncCatalog(selectedCampuses, selectedPools);
-      if (snapshot.courses.length === 0) {
+      const res = await xkfwApi.syncCatalog(selectedCampuses, selectedPools, {
+        includeJwxt: includeJwxt && jwxtReady,
+        jwxtTermCode: jwxtTermCode || undefined,
+      });
+      if (res.snapshot.courses.length === 0) {
         setError('同步完成但未拉取到任何课程（当前轮次可能尚未发布排课数据）');
         return;
       }
-      onCatalogSynced(snapshot);
+      onCatalogSynced(res.snapshot, res);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : '同步课程池失败');
@@ -341,8 +504,35 @@ export function ConnectXkfwModal({
     }
   };
 
+  const handleSyncJwxtStandalone = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const { snapshot } = await xkfwApi.jwxtSyncStandalone({
+        termCode: jwxtTermCode || undefined,
+        campuses: jwxtOnlyCampuses,
+      });
+      if (snapshot.courses.length === 0) {
+        setError('所选学期和校区暂未查到已发布的全校课表');
+        return;
+      }
+      onCatalogSynced(snapshot);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '同步教务全校课表失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const toggleCampus = (code: string) => {
     setSelectedCampuses((prev) =>
+      prev.includes(code) ? prev.filter((c) => c !== code) : [...prev, code],
+    );
+  };
+
+  const toggleJwxtOnlyCampus = (code: string) => {
+    setJwxtOnlyCampuses((prev) =>
       prev.includes(code) ? prev.filter((c) => c !== code) : [...prev, code],
     );
   };
@@ -365,9 +555,9 @@ export function ConnectXkfwModal({
         {/* 顶栏 */}
         <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
           <div>
-            <h2 className="text-base font-bold text-slate-900">连接西交选课系统 (xkfw.xjtu.edu.cn)</h2>
+            <h2 className="text-base font-bold text-slate-900">连接西交选课与教务系统</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              基于 XJTU CAS 统一身份认证 · 同步培养方案与全校跨选课表
+              一次统一身份认证 (CAS) · 自动合并选课系统与全校跨选课表
             </p>
           </div>
           <button
@@ -383,8 +573,7 @@ export function ConnectXkfwModal({
           <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
           <div>
             <span className="font-semibold">严格只读安全模式：</span>
-            本地服务仅调用课程查询与容量接口，<strong>绝不调用选课或退课接口</strong>
-            ，密码仅在认证瞬间经学校 CAS RSA 公钥加密传输，登录完成后立即从内存清除、不落盘、不上传第三方。
+            本地服务底层硬拦截一切选课/退课接口，密码仅在认证瞬间经学校 CAS RSA 公钥加密传输，完成后立即从内存清除、不落盘。
           </div>
         </div>
 
@@ -396,37 +585,10 @@ export function ConnectXkfwModal({
           </div>
         )}
 
-        <div className="p-5">
-          {/* Step 1: CAS 账号密码登录 */}
+        <div className="p-5 max-h-[75vh] overflow-y-auto">
+          {/* Step 1: 统一 CAS 登录 */}
           {step === 'login' && (
             <form onSubmit={handleLogin} className="space-y-3.5">
-              {/* 登录目标切换：同步选课系统 / 直连教务全校课表 */}
-              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setLoginTarget('xkfw')}
-                  className={`py-1.5 px-2.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-                    loginTarget === 'xkfw'
-                      ? 'bg-white text-blue-700 shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  选课系统 + 全校跨选
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLoginTarget('jwxt')}
-                  className={`py-1.5 px-2.5 rounded-lg text-xs font-semibold transition cursor-pointer inline-flex items-center justify-center gap-1 ${
-                    loginTarget === 'jwxt'
-                      ? 'bg-white text-amber-800 shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <Globe className="w-3.5 h-3.5" />
-                  <span>仅登录教务查跨选</span>
-                </button>
-              </div>
-
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   西交统一身份认证账号 (NetID / 学号)
@@ -496,35 +658,31 @@ export function ConnectXkfwModal({
                 {loading ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>正在通过 CAS 认证...</span>
+                    <span>正在通过统一身份认证并接通选课/教务系统...</span>
                   </>
                 ) : (
                   <>
                     <KeyRound className="w-4 h-4" />
-                    <span>
-                      {loginTarget === 'jwxt'
-                        ? '登录本科教务系统检索全校跨选课'
-                        : '登录并获取选课轮次'}
-                    </span>
+                    <span>统一身份认证登录</span>
                   </>
                 )}
               </button>
             </form>
           )}
 
-          {/* Step 2: MFA 二次认证 */}
+          {/* Step 2: MFA / Safety Verify 二次认证 */}
           {step === 'mfa' && (
             <form onSubmit={handleVerifyMfa} className="space-y-4">
-              <div className="text-xs text-slate-600">
+              <div className="text-xs text-slate-600 leading-relaxed">
                 {isSafetyVerify
-                  ? 'CAS 触发了二次安全验证（Safety Verify），请完成手机或邮箱验证码校验：'
+                  ? 'CAS 触发了二次安全验证（Safety Verify，教务系统高敏感接口常触发此校验），完成一次手机/邮箱验证即可免密打通，无需重输密码：'
                   : '西交统一身份认证要求 MFA 动态验证码验证：'}
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  onClick={() => initMfa('securephone')}
+                  onClick={() => void startMfaMethod('securephone')}
                   className={`p-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer ${
                     mfaMethod === 'securephone'
                       ? 'bg-blue-50 border-blue-400 text-blue-700'
@@ -536,7 +694,7 @@ export function ConnectXkfwModal({
                 </button>
                 <button
                   type="button"
-                  onClick={() => initMfa('secureemail')}
+                  onClick={() => void startMfaMethod('secureemail')}
                   className={`p-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer ${
                     mfaMethod === 'secureemail'
                       ? 'bg-blue-50 border-blue-400 text-blue-700'
@@ -569,7 +727,14 @@ export function ConnectXkfwModal({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setStep('login')}
+                  onClick={() => {
+                    if (mfaReturnStep === 'sync' || mfaReturnStep === 'round') {
+                      setStep(mfaReturnStep);
+                      setMfaReturnStep(null);
+                    } else {
+                      setStep('login');
+                    }
+                  }}
                   className="px-4 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
                 >
                   返回
@@ -611,7 +776,7 @@ export function ConnectXkfwModal({
             </div>
           )}
 
-          {/* Step 3: 选择选课轮次（允许预览未开放轮次） */}
+          {/* Step 3: 选择选课轮次（展示双数据源状态） */}
           {step === 'round' && (
             <div className="space-y-4">
               <div className="flex items-center justify-between text-xs gap-2 flex-wrap">
@@ -631,7 +796,6 @@ export function ConnectXkfwModal({
                     onClick={handleLogoutSession}
                     disabled={loading}
                     className="text-rose-600 hover:underline inline-flex items-center gap-1 cursor-pointer"
-                    title="清除本地代理中的西交 Cookie 与 Token"
                   >
                     <LogOut className="w-3 h-3" />
                     退出会话
@@ -639,22 +803,59 @@ export function ConnectXkfwModal({
                 </div>
               </div>
 
+              {/* 双数据源实时状态指示 */}
+              <div className="flex items-center gap-2 flex-wrap text-[11px]">
+                <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  选课系统 (xkfw) 已接通
+                </span>
+                {jwxtReady ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">
+                    <Globe className="w-3.5 h-3.5" />
+                    教务全校课表 (jwxt) 已免密打通
+                  </span>
+                ) : jwxtNeedsSafetyVerify ? (
+                  <button
+                    type="button"
+                    onClick={() => void triggerJwxtSafetyVerify('round')}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 font-semibold cursor-pointer"
+                  >
+                    <ShieldAlert className="w-3.5 h-3.5" />
+                    教务全校课表需一次二验 · 点此免密接通
+                  </button>
+                ) : null}
+              </div>
+
               {batches.length === 0 ? (
-                <div className="p-6 text-center rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                <div className="p-5 text-center rounded-xl bg-slate-50 border border-slate-200 space-y-3">
                   <p className="text-sm font-semibold text-slate-700">
-                    当前教务系统暂未发布可选或可预览轮次
+                    当前选课系统暂未开放可选轮次
                   </p>
                   <p className="text-xs text-slate-500">
-                    你仍可以使用内置演示数据、导入同学分享的离线快照 JSON，或手动添加培养计划课程提前排课。
+                    你仍可直接拉取教务系统下学期全校开课表提前排课！
                   </p>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (jwxtReady) {
+                        await loadJwxtTerms();
+                        setStep('jwxt-only-sync');
+                      } else {
+                        await triggerJwxtSafetyVerify('jwxt-only-sync');
+                      }
+                    }}
+                    className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    直接同步教务全校课表
+                  </button>
                 </div>
               ) : (
                 <>
                   <div className="space-y-1.5">
                     <label className="block text-xs font-semibold text-slate-700">
-                      选择要同步的选课轮次（选课未正式开放前也可尝试进入预览拉取）
+                      选择要同步的选课轮次（未正式开放也可尝试预览拉取）
                     </label>
-                    <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                    <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
                       {batches.map((b) => {
                         const active = selectedBatch === b.code;
                         return (
@@ -703,7 +904,7 @@ export function ConnectXkfwModal({
                     ) : (
                       <>
                         <Layers className="w-4 h-4" />
-                        <span>进入该轮次并配置同步范围</span>
+                        <span>进入该轮次并配置统一同步</span>
                       </>
                     )}
                   </button>
@@ -712,7 +913,7 @@ export function ConnectXkfwModal({
             </div>
           )}
 
-          {/* Step 4: 选择要同步的校区与课程池 */}
+          {/* Step 4: 选课系统 + 教务全校课表统一合并同步 */}
           {step === 'sync' && (
             <div className="space-y-4">
               <div className="text-xs font-semibold text-slate-800 bg-slate-50 px-3 py-2 rounded-lg border border-slate-200">
@@ -721,7 +922,7 @@ export function ConnectXkfwModal({
 
               <div>
                 <div className="text-xs font-semibold text-slate-700 mb-1.5">
-                  选择同步校区（多选可跨校区查询与排课）
+                  选择同步校区（同时作用于选课池与教务全校跨选）
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {campuses.map((cp) => {
@@ -746,7 +947,7 @@ export function ConnectXkfwModal({
 
               <div>
                 <div className="text-xs font-semibold text-slate-700 mb-1.5">
-                  选择同步的选课模块（含培养计划与跨选）
+                  选课系统课程池
                 </div>
                 <div className="grid grid-cols-2 gap-1.5">
                   {SYNC_POOLS.map((code) => {
@@ -776,6 +977,67 @@ export function ConnectXkfwModal({
                 </div>
               </div>
 
+              {/* 统一合并教务全校课表选项 */}
+              <div className="p-3 rounded-xl bg-amber-50/80 border border-amber-200 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <label className="flex items-start gap-2 text-xs text-amber-950 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includeJwxt && jwxtReady}
+                      disabled={!jwxtReady}
+                      onChange={(e) => setIncludeJwxt(e.target.checked)}
+                      className="mt-0.5 rounded border-amber-400 text-amber-600"
+                    />
+                    <span>
+                      <strong className="font-semibold">
+                        同步时自动合并本科教务全校课表 (jwxt)
+                      </strong>
+                      <span className="block text-[11px] text-amber-800 mt-0.5">
+                        自动补齐第一轮选课系统未开放的方案外跨选课（FAWKC），并补全通识核心 / 通识选修分类，统一放进左侧选课目录
+                      </span>
+                    </span>
+                  </label>
+                </div>
+
+                {jwxtReady ? (
+                  jwxtTerms.length > 0 && includeJwxt && (
+                    <div className="flex items-center gap-2 pl-6">
+                      <span className="text-[11px] font-medium text-amber-900 shrink-0">
+                        匹配教务学期：
+                      </span>
+                      <select
+                        value={jwxtTermCode}
+                        onChange={(e) => setJwxtTermCode(e.target.value)}
+                        className="flex-1 px-2 py-1 text-xs bg-white border border-amber-300 rounded-lg outline-none text-slate-800"
+                      >
+                        <option value="">自动根据选课轮次匹配</option>
+                        {jwxtTerms.map((t) => (
+                          <option key={t.code} value={t.code}>
+                            {t.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )
+                ) : (
+                  <div className="pl-6 flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[11px] text-amber-800">
+                      {jwxtNeedsSafetyVerify
+                        ? '教务全校课表需要一次短信/邮箱二次认证（无需重输密码）即可开启合并。'
+                        : '教务单点登录暂未就绪，可点击验证接通，或先仅同步选课系统。'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => void triggerJwxtSafetyVerify('sync')}
+                      className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold cursor-pointer shrink-0"
+                    >
+                      免密验证并开启合并
+                    </button>
+                  </div>
+                )}
+              </div>
+
               <div className="flex items-center gap-2 pt-1">
                 <button
                   type="button"
@@ -793,13 +1055,97 @@ export function ConnectXkfwModal({
                   {loading ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>正在分页拉取全量课表（约 5-15 秒）...</span>
+                      <span>
+                        {includeJwxt && jwxtReady
+                          ? '正在同步选课池并合并全校跨选课（约 8-20 秒）...'
+                          : '正在分页拉取选课池（约 5-12 秒）...'}
+                      </span>
                     </>
                   ) : (
-                    <span>立即拉取并导入排课器</span>
+                    <span>
+                      {includeJwxt && jwxtReady
+                        ? '一键拉取并合并双源课表'
+                        : '拉取选课系统课表'}
+                    </span>
                   )}
                 </button>
               </div>
+            </div>
+          )}
+
+          {/* 兜底：选课系统未开放时的纯教务全校课表同步 */}
+          {step === 'jwxt-only-sync' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between text-xs">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700">
+                  <CheckCircle2 className="w-4 h-4" />
+                  已连接教务全校课表（学号：{studentCode || '已认证'}）
+                </span>
+                <button
+                  onClick={handleLogoutSession}
+                  disabled={loading}
+                  className="text-rose-600 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <LogOut className="w-3 h-3" />
+                  退出会话
+                </button>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  选择要导入的学年学期
+                </label>
+                <select
+                  value={jwxtTermCode}
+                  onChange={(e) => setJwxtTermCode(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-xl outline-none focus:border-blue-400"
+                >
+                  {jwxtTerms.map((t) => (
+                    <option key={t.code} value={t.code}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <div className="text-xs font-semibold text-slate-700 mb-1.5">选择校区</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {FALLBACK_JWXT_CAMPUSES.map((cp) => {
+                    const checked = jwxtOnlyCampuses.includes(cp.code);
+                    return (
+                      <button
+                        key={cp.code}
+                        type="button"
+                        onClick={() => toggleJwxtOnlyCampus(cp.code)}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                          checked
+                            ? 'bg-blue-600 text-white border-blue-600'
+                            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        {cp.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={loading || jwxtOnlyCampuses.length === 0}
+                onClick={handleSyncJwxtStandalone}
+                className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white text-sm font-semibold transition flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {loading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>正在拉取全校课表...</span>
+                  </>
+                ) : (
+                  <span>拉取全校课表并导入排课器</span>
+                )}
+              </button>
             </div>
           )}
         </div>

@@ -1,5 +1,6 @@
 import type {
   CampusInfo,
+  CatalogSnapshot,
   CourseClass,
   CoursePoolType,
   DepartmentOption,
@@ -8,7 +9,7 @@ import type {
   SchoolCourseSearchResult,
   TermOption,
 } from '../../shared/types.js';
-import { classifyCourseNature } from '../../shared/courseClassification.js';
+import { classifyCourseNature, resolveCourseNature } from '../../shared/courseClassification.js';
 import {
   formatLocationsSummary,
   formatSessionsSummary,
@@ -213,9 +214,188 @@ export function buildJwxtQuerySetting(params: SchoolCourseSearchParams): string 
   return JSON.stringify(parts);
 }
 
+export interface UnifiedMergeStats {
+  xkfwCount: number;
+  jwxtAddedCount: number;
+  jwxtAddedCrossCount: number;
+  jwxtAddedGeneralCount: number;
+  enrichedCount: number;
+}
+
+/**
+ * 将选课系统 (xkfw) 校区代码/名称映射为本科教务系统 (jwxt) 的校区代码 (1兴庆/2雁塔/3曲江/4苏州/5创新港)
+ */
+export function mapCampusToJwxtCode(campusCode: string, campusName = ''): string {
+  const name = campusName.trim();
+  if (name.includes('兴庆')) return '1';
+  if (name.includes('雁塔')) return '2';
+  if (name.includes('曲江')) return '3';
+  if (name.includes('苏州')) return '4';
+  if (name.includes('创新港')) return '5';
+  if (['1', '2', '3', '4', '5'].includes(campusCode.trim())) return campusCode.trim();
+  return '';
+}
+
+/**
+ * 根据选课轮次名称/批次号自动匹配教务系统对应的学年学期代码 (如 "2025-2026-2")
+ */
+export function inferTermCodeFromBatch(
+  batchName: string,
+  batchCode: string,
+  terms: TermOption[],
+  currentTerm = '',
+): string {
+  const candidates: string[] = [];
+
+  // 1) 从名称提取如 "2025-2026学年第二学期" 或 "2026-2027-1"
+  const mFull = batchName.match(/(20\d{2})\s*[-–]\s*(20\d{2}).*?(第?([一二三四1234])学期|-([1234]))/);
+  if (mFull) {
+    const semMap: Record<string, string> = { 一: '1', 二: '2', 三: '3', 四: '4' };
+    const rawSem = mFull[4] || mFull[5] || '';
+    const sem = semMap[rawSem] || rawSem;
+    if (sem) candidates.push(`${mFull[1]}-${mFull[2]}-${sem}`);
+  }
+
+  // 2) 从批次号前缀提取如 "202520262..."
+  const mCode = batchCode.match(/(20\d{2})(20\d{2})([1234])/);
+  if (mCode) {
+    candidates.push(`${mCode[1]}-${mCode[2]}-${mCode[3]}`);
+  }
+
+  const termCodeSet = new Set(terms.map((t) => t.code));
+  for (const c of candidates) {
+    if (termCodeSet.size === 0 || termCodeSet.has(c)) {
+      return c;
+    }
+  }
+  if (currentTerm) return currentTerm;
+  return terms[0]?.code || candidates[0] || '';
+}
+
+/**
+ * 将选课系统 (xkfw) 课程池与本科教务全校课表 (jwxt) 合并为单一统一课程目录：
+ * 1) 对已在 xkfw 中的课程：按教学班号/课程号用 jwxt 元数据补强（尤其是用 XGXKLBDM 自动区分通识核心/通识选修，以及补充面向班级 SKBJ、课序号、学时）；
+ * 2) 对 xkfw 中缺失的课程（如第一轮未开放的跨专业课程 FAWKC）：自动并入统一目录并标注来源为 jwxt，实现单入口排课与跨选。
+ */
+export function mergeXkfwAndJwxtCourses(
+  xkfwCourses: CourseClass[],
+  jwxtCourses: CourseClass[],
+): { courses: CourseClass[]; stats: UnifiedMergeStats } {
+  const jwxtById = new Map<string, CourseClass>();
+  const jwxtByCourseNo = new Map<string, CourseClass>();
+
+  for (const jc of jwxtCourses) {
+    if (!jwxtById.has(jc.teachingClassId)) {
+      jwxtById.set(jc.teachingClassId, jc);
+    }
+    if (jc.courseNumber && !jwxtByCourseNo.has(jc.courseNumber)) {
+      jwxtByCourseNo.set(jc.courseNumber, jc);
+    } else if (
+      jc.courseNumber &&
+      (jc.courseNature === 'general_core' || jc.courseNature === 'general_elective')
+    ) {
+      jwxtByCourseNo.set(jc.courseNumber, jc);
+    }
+  }
+
+  const merged: CourseClass[] = [];
+  const seenIds = new Set<string>();
+  let enrichedCount = 0;
+
+  for (const xc of xkfwCourses) {
+    seenIds.add(xc.teachingClassId);
+    const exactMatch = jwxtById.get(xc.teachingClassId);
+    const courseMatch = exactMatch ?? (xc.courseNumber ? jwxtByCourseNo.get(xc.courseNumber) : undefined);
+
+    if (!courseMatch) {
+      merged.push(xc);
+      continue;
+    }
+
+    const updated: CourseClass = { ...xc };
+    let didEnrich = false;
+
+    // 若 xkfw 未给出明确细分性质（尤其通识核心 vs 通识选修），用 jwxt 的权威字段补强
+    const curNature = resolveCourseNature(updated);
+    const jwxtNature = resolveCourseNature(courseMatch);
+    const canUpgradeGeneral =
+      updated.classType === 'XGXK' &&
+      (jwxtNature === 'general_core' || jwxtNature === 'general_elective') &&
+      (curNature === 'unknown' || updated.courseNatureSource === 'inferred');
+    const canUpgradeUnknown =
+      curNature === 'unknown' &&
+      jwxtNature !== 'unknown' &&
+      jwxtNature !== 'cross_elective';
+
+    if (canUpgradeGeneral || canUpgradeUnknown) {
+      updated.courseNature = jwxtNature;
+      updated.courseNatureSource = 'jwxt';
+      if (courseMatch.courseTypeName) updated.courseTypeName = courseMatch.courseTypeName;
+      if (courseMatch.courseTypeCode) updated.courseTypeCode = courseMatch.courseTypeCode;
+      if (courseMatch.rawNatureLabel) {
+        updated.rawNatureLabel = [updated.rawNatureLabel, courseMatch.rawNatureLabel]
+          .filter(Boolean)
+          .join(' / ');
+      }
+      didEnrich = true;
+    }
+
+    if (!updated.classGroup && exactMatch?.classGroup) {
+      updated.classGroup = exactMatch.classGroup;
+      didEnrich = true;
+    }
+    if (!updated.sectionNumber && exactMatch?.sectionNumber) {
+      updated.sectionNumber = exactMatch.sectionNumber;
+      didEnrich = true;
+    }
+    if (!updated.departmentName && courseMatch.departmentName) {
+      updated.departmentName = courseMatch.departmentName;
+      didEnrich = true;
+    }
+    if (!updated.hours && courseMatch.hours) {
+      updated.hours = courseMatch.hours;
+      didEnrich = true;
+    }
+    if (updated.sessions.length === 0 && exactMatch && exactMatch.sessions.length > 0) {
+      updated.sessions = exactMatch.sessions;
+      updated.classTime = exactMatch.classTime;
+      if (!updated.teachingPlace) updated.teachingPlace = exactMatch.teachingPlace;
+      didEnrich = true;
+    }
+
+    if (didEnrich) enrichedCount++;
+    merged.push(updated);
+  }
+
+  let jwxtAddedCrossCount = 0;
+  let jwxtAddedGeneralCount = 0;
+
+  for (const jc of jwxtCourses) {
+    if (seenIds.has(jc.teachingClassId)) continue;
+    seenIds.add(jc.teachingClassId);
+    merged.push(jc);
+    if (jc.classType === 'XGXK') {
+      jwxtAddedGeneralCount++;
+    } else {
+      jwxtAddedCrossCount++;
+    }
+  }
+
+  return {
+    courses: merged,
+    stats: {
+      xkfwCount: xkfwCourses.length,
+      jwxtAddedCount: jwxtAddedCrossCount + jwxtAddedGeneralCount,
+      jwxtAddedCrossCount,
+      jwxtAddedGeneralCount,
+      enrichedCount,
+    },
+  };
+}
+
 /**
  * 严格只读的西交本科教务系统 (jwxt.xjtu.edu.cn) 全校课表查询客户端。
- * 复用统一身份认证 CookieJar 自动单点登录，用于第一轮未开放跨选时提前检索全校开课并排入课表。
+ * 复用统一身份认证 CookieJar 自动单点登录，用于合并全校开课与提前跨选规划。
  */
 export class JwxtSchoolCourseClient {
   private kcbcxInitialized = false;
@@ -231,8 +411,11 @@ export class JwxtSchoolCourseClient {
   }
 
   private async ensureReady(): Promise<void> {
-    const ok = await this.cas.ensureJwxtSso();
-    if (!ok) {
+    const sso = await this.cas.ensureJwxtSso();
+    if (sso.needsSafetyVerify) {
+      throw new Error('本科教务系统需要完成一次短信/邮箱二次认证，请在连接窗口中完成验证');
+    }
+    if (!sso.ready) {
       throw new Error('尚未登录西交教务系统，请先通过统一身份认证登录');
     }
     if (!this.kcbcxInitialized) {
@@ -382,6 +565,119 @@ export class JwxtSchoolCourseClient {
       pageSize,
       termCode,
       courses,
+    };
+  }
+
+  /**
+   * 批量拉取指定学期、校区与学院范围内的全校开课（分页并发限速），用于与选课系统合并为单一课程来源。
+   */
+  public async fetchCatalogCourses(opts: {
+    termCode: string;
+    campusCodes?: string[];
+    departmentCodes?: string[];
+    maxCourses?: number;
+  }): Promise<CourseClass[]> {
+    await this.ensureReady();
+    const maxCourses = Math.max(100, Math.min(8000, opts.maxCourses ?? 6000));
+    const campuses =
+      opts.campusCodes && opts.campusCodes.length > 0
+        ? Array.from(new Set(opts.campusCodes.filter(Boolean)))
+        : [''];
+    const depts =
+      opts.departmentCodes && opts.departmentCodes.length > 0
+        ? Array.from(new Set(opts.departmentCodes.filter(Boolean)))
+        : [''];
+
+    const merged = new Map<string, CourseClass>();
+    const pageSize = 100;
+
+    for (const campusCode of campuses) {
+      for (const departmentCode of depts) {
+        if (merged.size >= maxCourses) break;
+
+        const first = await this.searchCourses({
+          termCode: opts.termCode,
+          campusCode: campusCode || undefined,
+          departmentCode: departmentCode || undefined,
+          page: 1,
+          pageSize,
+        });
+
+        for (const c of first.courses) {
+          if (!merged.has(c.teachingClassId)) {
+            merged.set(c.teachingClassId, c);
+          }
+        }
+
+        const remainingAllowed = Math.max(0, maxCourses - merged.size);
+        const totalPages = Math.min(
+          60,
+          Math.ceil(first.totalSize / pageSize),
+          1 + Math.ceil(remainingAllowed / pageSize),
+        );
+
+        // 每次 3 路轻量并发拉取分页，兼顾速度与对教务系统友好
+        for (let p = 2; p <= totalPages && merged.size < maxCourses; p += 3) {
+          const batchPages: number[] = [];
+          for (let k = p; k < p + 3 && k <= totalPages; k++) batchPages.push(k);
+          const settled = await Promise.allSettled(
+            batchPages.map((pg) =>
+              this.searchCourses({
+                termCode: opts.termCode,
+                campusCode: campusCode || undefined,
+                departmentCode: departmentCode || undefined,
+                page: pg,
+                pageSize,
+              }),
+            ),
+          );
+          for (const s of settled) {
+            if (s.status !== 'fulfilled') continue;
+            for (const c of s.value.courses) {
+              if (!merged.has(c.teachingClassId)) {
+                merged.set(c.teachingClassId, c);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return Array.from(merged.values());
+  }
+
+  /**
+   * 仅基于教务全校课表构建可直接导入排课器的 CatalogSnapshot（用于选课系统暂未开放轮次的提前规划）
+   */
+  public async syncStandaloneCatalog(opts: {
+    termCode: string;
+    campusCodes?: string[];
+    departmentCodes?: string[];
+  }): Promise<CatalogSnapshot> {
+    const meta = await this.getMetadata();
+    const resolvedTerm = opts.termCode.trim() || meta.currentTerm || meta.terms[0]?.code || '';
+    if (!resolvedTerm) {
+      throw new Error('未能获取到可用的学年学期');
+    }
+    const termName = meta.terms.find((t) => t.code === resolvedTerm)?.name || resolvedTerm;
+    const courses = await this.fetchCatalogCourses({
+      termCode: resolvedTerm,
+      campusCodes: opts.campusCodes,
+      departmentCodes: opts.departmentCodes,
+    });
+
+    return {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      source: 'xkfw',
+      termLabel: `${termName}（教务全校课表）`,
+      batchCode: `JWXT-${resolvedTerm}`,
+      batchName: `${termName}（教务全校课表）`,
+      studentCode: this.cas.studentCode,
+      defaultCampus: opts.campusCodes?.[0] || '1',
+      campuses: JWXT_CAMPUS_OPTIONS,
+      courses,
+      selectedIds: [],
     };
   }
 }

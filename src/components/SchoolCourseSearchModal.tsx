@@ -66,6 +66,7 @@ export function SchoolCourseSearchModal({
   onImportCrossCourse,
 }: SchoolCourseSearchModalProps) {
   const [mode, setMode] = useState<'checking' | 'live' | 'demo'>('checking');
+  const [needsSafetyVerify, setNeedsSafetyVerify] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -102,10 +103,20 @@ export function SchoolCourseSearchModal({
 
   const demoCatalog = useMemo(() => createDemoSchoolCourses(), []);
 
-  // 打开弹窗时探测教务系统 SSO 状态（如果刚登录过 xkfw，可免密自动 SSO 进入 jwxt！）
+  // 关键：所有 Hooks 必须声明在任何条件 return 之前，避免 React Hooks 数量变化引发白屏
+  const displayedResults = useMemo(() => {
+    if (!onlyConflictFree) return results;
+    return results.filter((cls) => {
+      const ev = evaluateCandidateAgainstPlan(cls, selectedClasses, true);
+      return ev.isSelected || ev.conflictsWith.length === 0;
+    });
+  }, [results, onlyConflictFree, selectedClasses]);
+
+  // 打开弹窗时探测教务系统 SSO 状态（如果已通过统一认证登录，可免密自动 SSO 进入 jwxt！）
   useEffect(() => {
     if (!open) return;
     setError('');
+    setNeedsSafetyVerify(false);
     setMode('checking');
     if (slotFilter) {
       setWeekday(slotFilter.dayOfWeek);
@@ -118,6 +129,9 @@ export function SchoolCourseSearchModal({
       try {
         const st = await xkfwApi.jwxtStatus();
         if (cancelled) return;
+        if (st.needsSafetyVerify) {
+          setNeedsSafetyVerify(true);
+        }
         if (st.ready) {
           const meta = await xkfwApi.jwxtMeta();
           if (cancelled) return;
@@ -245,14 +259,6 @@ export function SchoolCourseSearchModal({
     }
   };
 
-  const displayedResults = useMemo(() => {
-    if (!onlyConflictFree) return results;
-    return results.filter((cls) => {
-      const ev = evaluateCandidateAgainstPlan(cls, selectedClasses, true);
-      return ev.isSelected || ev.conflictsWith.length === 0;
-    });
-  }, [results, onlyConflictFree, selectedClasses]);
-
   const totalPages = Math.max(1, Math.ceil(totalSize / pageSize));
 
   return (
@@ -307,9 +313,15 @@ export function SchoolCourseSearchModal({
             <div className="flex items-center gap-2">
               <Sparkles className="w-4 h-4 text-blue-600 shrink-0" />
               <span>
-                当前为<strong>演示全校课表</strong>。登录西交统一身份认证后，即可直接检索{' '}
-                <code className="px-1 py-0.5 bg-white/80 rounded text-[11px]">jwxt.xjtu.edu.cn</code>{' '}
-                下学期全校所有学院的真实开课（支持按学院、课程名、时间与通识核心/选修筛选）。
+                {needsSafetyVerify ? (
+                  <>
+                    您已完成统一身份认证，但教务全校课表需要<strong>一次短信/邮箱二次验证（免重输密码）</strong>即可解锁真实全校开课检索。
+                  </>
+                ) : (
+                  <>
+                    当前为<strong>演示全校课表</strong>。通过统一身份认证登录后，即可自动打通选课系统与教务全校课表，直接合并并检索下学期全校开课。
+                  </>
+                )}
               </span>
             </div>
             <button
@@ -319,7 +331,7 @@ export function SchoolCourseSearchModal({
               }}
               className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shrink-0 cursor-pointer"
             >
-              登录教务查真实全校课表
+              {needsSafetyVerify ? '完成教务二次验证' : '统一登录并同步课表'}
             </button>
           </div>
         )}

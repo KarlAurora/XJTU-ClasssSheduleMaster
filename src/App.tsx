@@ -20,7 +20,7 @@ import {
   type PersistedWorkspace,
 } from './lib/storage';
 import { exportTimetablePng } from './lib/exportPng';
-import { xkfwApi } from './lib/api';
+import { xkfwApi, type UnifiedSyncResponse } from './lib/api';
 import { HeaderBar } from './components/HeaderBar';
 import { CourseExplorer, type SlotFilter } from './components/CourseExplorer';
 import { TrainingPlanPanel } from './components/TrainingPlanPanel';
@@ -46,7 +46,7 @@ export default function App() {
 
   // Modals
   const [connectOpen, setConnectOpen] = useState(false);
-  const [connectTarget, setConnectTarget] = useState<'xkfw' | 'jwxt'>('xkfw');
+  const [preferJwxtVerify, setPreferJwxtVerify] = useState(false);
   const [schoolSearchOpen, setSchoolSearchOpen] = useState(false);
   const [autoScheduleOpen, setAutoScheduleOpen] = useState(false);
   const [autoScheduleInitialKeys, setAutoScheduleInitialKeys] = useState<string[]>([]);
@@ -461,7 +461,7 @@ export default function App() {
     showToast(`已从快照追加合并 ${addedCount} 个跨选候选教学班`);
   };
 
-  const handleCatalogSynced = (snapshot: CatalogSnapshot) => {
+  const handleCatalogSynced = (snapshot: CatalogSnapshot, meta?: UnifiedSyncResponse) => {
     setWorkspace((prev) => {
       const fresh = createDefaultWorkspace(snapshot);
       return {
@@ -476,7 +476,14 @@ export default function App() {
     });
     setSlotFilter(null);
     setSearchKeyword('');
-    showToast(`已同步 ${snapshot.courses.length} 个教学班（来自 ${snapshot.termLabel}）`);
+    if (meta?.jwxtIncluded && meta.mergeStats) {
+      const { xkfwCount, jwxtAddedCount, enrichedCount } = meta.mergeStats;
+      showToast(
+        `已统一合并 ${snapshot.courses.length} 个教学班（选课系统 ${xkfwCount} + 教务跨选补齐 ${jwxtAddedCount}，补全性质 ${enrichedCount} 门）`,
+      );
+    } else {
+      showToast(`已同步 ${snapshot.courses.length} 个教学班（来自 ${snapshot.termLabel}）`);
+    }
   };
 
   const handleRefreshCapacity = async (teachingClassId: string) => {
@@ -610,7 +617,7 @@ export default function App() {
         onRenamePlan={handleRenamePlan}
         onDeletePlan={handleDeletePlan}
         onOpenConnect={() => {
-          setConnectTarget('xkfw');
+          setPreferJwxtVerify(false);
           setConnectOpen(true);
         }}
         onOpenSchoolCourseSearch={() => setSchoolSearchOpen(true)}
@@ -807,11 +814,14 @@ export default function App() {
 
       <ConnectXkfwModal
         open={connectOpen}
-        initialTarget={connectTarget}
-        onClose={() => setConnectOpen(false)}
+        preferJwxtVerify={preferJwxtVerify}
+        onClose={() => {
+          setConnectOpen(false);
+          setPreferJwxtVerify(false);
+        }}
         onCatalogSynced={handleCatalogSynced}
-        onJwxtLoginSuccess={() => {
-          showToast('已登录西交本科教务系统，可检索全校跨选开课');
+        onJwxtVerified={() => {
+          showToast('教务全校课表二次认证已通过，可直接检索或合并跨选课程');
           setSchoolSearchOpen(true);
         }}
       />
@@ -823,7 +833,7 @@ export default function App() {
         slotFilter={slotFilter}
         onClose={() => setSchoolSearchOpen(false)}
         onOpenConnectJwxt={() => {
-          setConnectTarget('jwxt');
+          setPreferJwxtVerify(true);
           setConnectOpen(true);
         }}
         onImportCrossCourse={handleImportCrossCourse}
