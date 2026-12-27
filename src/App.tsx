@@ -12,8 +12,8 @@ import type {
 import { COURSE_NATURE_META, COURSE_POOL_META } from '@shared/types';
 import {
   buildNormalizedCourseKey,
+  formatPeGroupName,
   resolveCourseNature,
-  stripSportSuffix,
 } from '@shared/courseClassification';
 import { analyzePlan } from '@shared/conflictEngine';
 import { deriveTrainingPlanFromCatalog } from '@shared/demoData';
@@ -469,7 +469,7 @@ export default function App() {
         courseNumber: cls.courseNumber,
         courseName:
           cls.classType === 'TYKC'
-            ? stripSportSuffix(cls.courseName, cls.sportName) || cls.courseName
+            ? formatPeGroupName(cls.courseNumber, cls.courseName, cls.sportName) || cls.courseName
             : cls.courseName,
         credit: cls.credit,
         category: cls.classType,

@@ -147,7 +147,7 @@ export function CourseDetailModal({
               >
                 {meta.label}
               </span>
-              {course.dataSource === 'jwxt' && (
+              {course.dataSource === 'jwxt' && course.classType !== 'TYKC' && (
                 <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
                   教务全校课表
                 </span>

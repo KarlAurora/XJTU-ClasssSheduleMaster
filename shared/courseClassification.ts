@@ -63,10 +63,82 @@ const GENERIC_POOL_LABELS = new Set([
 
 const PE_COURSE_NUMBER_REGEX = /^(?:PHED|PE|TY|SPOR)\d/i;
 const PE_DEPARTMENT_REGEX = /体育(?:中心|学院|部|系|教学)/;
-const PE_REQUIRED_NAME_REGEX =
-  /^(?:大学|公共)?体育\s*(?:IV|VI|I{1,3}|V|[ⅠⅡⅢⅣⅤⅥ1-6]+|[（(][一二三四五六ⅠⅡⅢⅣI1-6]+[）)])?(?:[\s\-—–_（(]|$)/i;
-const PE_STRONG_NAME_REGEX =
-  /(?:大学体育|公共体育|体育专项|体育选项|体育分项|体育俱乐部|体育拓展|体育提高|保健体育|体育保健|体质健康|体适能|体育\s*(?:[ⅠⅡⅢⅣⅤⅥ]|[1-6](?!\d)|[（(][一二三四五六1-6ⅠⅡⅢⅣ]+[）)]|(?:IV|VI|I{1,3}|V)(?![A-Za-z])))/i;
+const PE_TIER_TOKEN_SOURCE = String.raw`(?:IV|VI|I{1,3}|V|[ⅠⅡⅢⅣⅤⅥ]|[1-6](?!\d)|[（(](?:[一二三四五六ⅠⅡⅢⅣⅤⅥ]|[1-6]|IV|VI|I{1,3}|V)[）)])`;
+const PE_PREFIX_REGEX = new RegExp(
+  `^(?:大学|公共)?体育(?:\\s*[-—–_·]?\\s*${PE_TIER_TOKEN_SOURCE})?`,
+  'i',
+);
+const PE_REQUIRED_NAME_REGEX = new RegExp(
+  `^(?:大学|公共)?体育(?:\\s*[-—–_·]?\\s*${PE_TIER_TOKEN_SOURCE})?(?:[\\s\\-—–_（(]|$)`,
+  'i',
+);
+const PE_STRONG_NAME_REGEX = new RegExp(
+  `(?:大学体育|公共体育|体育专项|体育选项|体育分项|体育俱乐部|体育拓展|体育提高|保健体育|体育保健|体质健康|体适能|体育\\s*[-—–_·]?\\s*${PE_TIER_TOKEN_SOURCE})`,
+  'i',
+);
+
+/** 西交本科培养方案标准体育1~4课程号映射 */
+const XJTU_PE_NUMBER_TIER_MAP: Record<string, number> = {
+  PHED109050: 1,
+  PHED109150: 2,
+  PHED109250: 3,
+  PHED109350: 4,
+};
+
+const TIER_TOKEN_MAP: Record<string, number> = {
+  '1': 1,
+  '2': 2,
+  '3': 3,
+  '4': 4,
+  '5': 5,
+  '6': 6,
+  一: 1,
+  二: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  Ⅰ: 1,
+  Ⅱ: 2,
+  Ⅲ: 3,
+  Ⅳ: 4,
+  Ⅴ: 5,
+  Ⅵ: 6,
+  I: 1,
+  II: 2,
+  III: 3,
+  IV: 4,
+  V: 5,
+  VI: 6,
+};
+
+/**
+ * 提取体育课对应的学期序号（体育1/体育2/体育3/体育4 -> 1..4，非分学期体育如目标课程/俱乐部返回 null）。
+ */
+export function extractPeTier(courseNumber?: string, courseName?: string): number | null {
+  const cno = normalizeText(courseNumber).toUpperCase();
+  if (cno && XJTU_PE_NUMBER_TIER_MAP[cno]) {
+    return XJTU_PE_NUMBER_TIER_MAP[cno];
+  }
+
+  const name = normalizeText(courseName);
+  if (name) {
+    const m = name.match(
+      /(?:大学|公共)?体育\s*[-—–_·]?\s*[（(]?\s*(IV|VI|III|II|I|V|[ⅠⅡⅢⅣⅤⅥ]|[1-6](?!\d)|[一二三四五六])\s*[）)]?(?=$|[\s\-—–_·:：/（(\[【])/i,
+    );
+    if (m?.[1]) {
+      const hit = TIER_TOKEN_MAP[m[1].toUpperCase()];
+      if (hit) return hit;
+    }
+  }
+
+  const numMatch = cno.match(/^(?:PHED|PE)100([1-4])$/i);
+  if (numMatch?.[1]) {
+    return Number(numMatch[1]);
+  }
+
+  return null;
+}
 const PE_GENERAL_THEORY_NAME_REGEX =
   /(?:体育文化|体育欣赏|体育赏析|奥林匹克|运动营养|运动心理学|体育史|体育法|体育产业|体育经济|体育管理|体育新闻)/;
 const PE_SPORT_KEYWORD_REGEX =
@@ -101,7 +173,8 @@ export function cleanSportNameCandidate(raw?: string): string {
 }
 
 /**
- * 从课程名 / 教学班名 / 备注中尝试提取体育专项名称（如 "大学体育IV(羽毛球)" / "大学体育IV-游泳01" / "项目：网球"）。
+ * 从课程名 / 教学班名 / 备注中尝试提取体育专项名称（如 "体育-4-羽毛球" / "大学体育IV(羽毛球)" / "大学体育IV-游泳01" / "项目：网球"）。
+ * 严防把 "体育-1" / "体育-2" / "体育-3" / "体育-4" 中的序号误当成专项名。
  */
 export function extractSportNameFromText(
   courseName?: string,
@@ -111,13 +184,22 @@ export function extractSportNameFromText(
   const candidates = [courseName, teachingClassName].map(normalizeText).filter(Boolean);
 
   for (const text of candidates) {
-    // 1) "大学体育IV-羽毛球" / "体育(四)_游泳01" / 课程名前缀+分隔符+专项
-    const sepMatch = text.match(
-      /^(?:(?:大学|公共)?体育\s*(?:IV|VI|I{1,3}|V|[ⅠⅡⅢⅣⅤⅥ1-6]+|[（(][一二三四五六ⅠⅡⅢⅣ1-6]+|[（(](?:IV|VI|I{1,3}|V)[）)])?[）)]?)\s*[-—–_·:：/]\s*(.+)$/i,
-    );
-    if (sepMatch?.[1]) {
-      const cleaned = cleanSportNameCandidate(sepMatch[1]);
-      if (cleaned) return cleaned;
+    // 1) 优先剥离完整的 "体育-1 / 体育-4 / 大学体育IV / 体育(四)" 前缀，再分析剩余部分
+    const pePrefixMatch = text.match(PE_PREFIX_REGEX);
+    if (pePrefixMatch && pePrefixMatch[0].length < text.length) {
+      const remainder = text.slice(pePrefixMatch[0].length).trim();
+      const sepRest = remainder.match(/^[-—–_·:：/]\s*(.+)$/);
+      if (sepRest?.[1]) {
+        const cleaned = cleanSportNameCandidate(sepRest[1]);
+        if (cleaned) return cleaned;
+      }
+      const remBrackets = Array.from(remainder.matchAll(/[（(\[【]([^()（）\[\]【】]+)[)）\]】]/g));
+      for (let i = remBrackets.length - 1; i >= 0; i--) {
+        const cleaned = cleanSportNameCandidate(remBrackets[i][1]);
+        if (cleaned && (PE_SPORT_KEYWORD_REGEX.test(cleaned) || !/^[男女]$/.test(cleaned))) {
+          return cleaned;
+        }
+      }
     }
 
     // 1b) 若教学班名以课程名+分隔符开头（如 courseName="体育拓展", JXBMC="体育拓展-攀岩01"）
@@ -128,7 +210,7 @@ export function extractSportNameFromText(
       if (cleaned) return cleaned;
     }
 
-    // 2) "大学体育IV(羽毛球)" / "体育（四）（网球）" / "体育[太极拳]"
+    // 2) 通用括号提取（如 "保健体育(太极拳)" / "大学体育IV（网球）"）
     const bracketMatches = Array.from(text.matchAll(/[（(\[【]([^()（）\[\]【】]+)[)）\]】]/g));
     for (let i = bracketMatches.length - 1; i >= 0; i--) {
       const cleaned = cleanSportNameCandidate(bracketMatches[i][1]);
@@ -162,7 +244,7 @@ export function extractSportNameFromText(
 }
 
 /**
- * 去除体育课程名末尾的专项后缀，返回干净的课程组名（例如 "大学体育IV-羽毛球" -> "大学体育IV"）。
+ * 去除体育课程名末尾的专项后缀，返回干净的基础课程名（同时完整保留 "体育-1" / "体育-2" / "体育-3" / "体育-4" 中的序号）。
  */
 export function stripSportSuffix(courseName: string, sportName?: string): string {
   const name = normalizeText(courseName);
@@ -178,16 +260,45 @@ export function stripSportSuffix(courseName: string, sportName?: string): string
     if (stripped) return stripped;
   }
 
-  const hyphenIdx = name.indexOf('-');
-  if (hyphenIdx > 0) {
-    const prefix = name.slice(0, hyphenIdx).trim();
-    if (prefix) return prefix;
+  // 未显式传入 sportName 时，仅当末尾分隔段确为体育专项名（而非 -1/-2/-3/-4 序号）时才剥离
+  const lastSep = name.match(/^(.*?)(\s*[-—–_·:：/]\s*)([^-—–_·:：/]+)$/);
+  if (lastSep?.[1] && lastSep[3]) {
+    const tailCandidate = cleanSportNameCandidate(lastSep[3]);
+    if (tailCandidate) {
+      return lastSep[1].trim();
+    }
   }
+
+  const lastBracket = name.match(/^(.*?)\s*[（(\[【]([^()（）\[\]【】]+)[)）\]】]\s*$/);
+  if (lastBracket?.[1] && lastBracket[2]) {
+    const tailCandidate = cleanSportNameCandidate(lastBracket[2]);
+    if (tailCandidate && (PE_SPORT_KEYWORD_REGEX.test(tailCandidate) || !/^[男女]$/.test(tailCandidate))) {
+      return lastBracket[1].trim();
+    }
+  }
+
   return name;
 }
 
 /**
- * 规范化体育课程展示名：确保包含具体体育专项（如 "大学体育IV-羽毛球"）且不重复拼接。
+ * 规范化体育课程分组标题：
+ * - 对体育1 / 体育-1 / 体育Ⅰ / 大学体育IV 等分学期公共体育课，统一显示为「体育1」「体育2」「体育3」「体育4」；
+ * - 对体育目标课程（长跑、200米游泳等）或体育俱乐部/保健体育，保留干净的课程原名。
+ */
+export function formatPeGroupName(
+  courseNumber: string,
+  courseName: string,
+  sportName?: string,
+): string {
+  const tier = extractPeTier(courseNumber, courseName);
+  if (tier !== null) {
+    return `体育${tier}`;
+  }
+  return stripSportSuffix(courseName, sportName) || normalizeText(courseName);
+}
+
+/**
+ * 规范化体育课程展示名：确保包含具体体育专项（如 "大学体育IV-羽毛球" / "体育-4-羽毛球"）且不重复拼接。
  */
 export function formatPeCourseName(baseCourseName: string, sportName?: string): string {
   const base = normalizeText(baseCourseName);
@@ -200,7 +311,7 @@ export function formatPeCourseName(baseCourseName: string, sportName?: string): 
 
 /**
  * 统一全栈（xkfw / jwxt / courseResult / snapshot / demo）的课程归组键，
- * 保证同一门体育课在不同数据源下共享完全一致的 courseKey。
+ * 体育课优先按课程编号归组（如 PHED109050::TYKC），缺失课程号时按标准「体育1~4」或干净课名归组。
  */
 export function buildNormalizedCourseKey(
   courseNumber: string,
@@ -210,8 +321,11 @@ export function buildNormalizedCourseKey(
 ): string {
   const cno = normalizeText(courseNumber).toUpperCase();
   if (classType === 'TYKC') {
-    const baseName = stripSportSuffix(courseName, sportName) || normalizeText(courseName);
-    return `${cno || baseName}::TYKC`;
+    if (cno) {
+      return `${cno}::TYKC`;
+    }
+    const groupName = formatPeGroupName(cno, courseName, sportName);
+    return `${groupName || normalizeText(courseName)}::TYKC`;
   }
   if (cno) {
     return `${cno}::NO`;

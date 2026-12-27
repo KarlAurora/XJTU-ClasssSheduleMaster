@@ -10,8 +10,8 @@ import {
   buildNormalizedCourseKey,
   classifyCourseNature,
   formatPeCourseName,
+  formatPeGroupName,
   resolveCourseNature,
-  stripSportSuffix,
 } from './courseClassification.js';
 import {
   formatLocationsSummary,
@@ -818,7 +818,7 @@ export function deriveTrainingPlanFromCatalog(courses: CourseClass[]): TrainingP
       courseNumber: c.courseNumber,
       courseName:
         c.classType === 'TYKC'
-          ? stripSportSuffix(c.courseName, c.sportName) || c.courseName
+          ? formatPeGroupName(c.courseNumber, c.courseName, c.sportName) || c.courseName
           : c.courseName,
       credit: c.credit,
       category: c.classType,

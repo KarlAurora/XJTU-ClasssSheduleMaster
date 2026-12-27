@@ -350,7 +350,13 @@ export function normalizeXkfwRecords(
 
     const baseCourseName = asString(parent.courseName ?? parent.kcm ?? parent.KCM);
     const parentCourseNumber = asString(
-      parent.courseNumber ?? parent.courseNo ?? parent.kch ?? parent.KCH,
+      parent.courseNumber ??
+        parent.courseNo ??
+        parent.courseCode ??
+        parent.kch ??
+        parent.KCH ??
+        parent.kcdm ??
+        parent.KCDM,
     );
     const parentCredit = asNumber(parent.credit ?? parent.xf ?? parent.XF) ?? 0;
     const parentHours = asNumber(parent.hours ?? parent.courseHour ?? parent.xs ?? parent.XS);
@@ -363,7 +369,16 @@ export function normalizeXkfwRecords(
       if (!teachingClassId) continue;
 
       const resolvedCourseNumber =
-        parentCourseNumber || asString(tc.courseNumber ?? tc.courseNo ?? tc.kch ?? tc.KCH);
+        parentCourseNumber ||
+        asString(
+          tc.courseNumber ??
+            tc.courseNo ??
+            tc.courseCode ??
+            tc.kch ??
+            tc.KCH ??
+            tc.kcdm ??
+            tc.KCDM,
+        );
       const rawName = baseCourseName || asString(tc.courseName ?? tc.kcm ?? tc.KCM);
       if (!rawName) continue;
 
@@ -538,7 +553,9 @@ export function normalizeSelectedRecords(
     const rawCourseName = asString(raw.courseName);
     if (!teachingClassId || !rawCourseName) continue;
 
-    const courseNumber = asString(raw.courseNumber ?? raw.courseNo ?? raw.kch);
+    const courseNumber = asString(
+      raw.courseNumber ?? raw.courseNo ?? raw.courseCode ?? raw.kch ?? raw.KCH ?? raw.kcdm ?? raw.KCDM,
+    );
     const departmentName = asString(raw.departmentName ?? raw.collegeName ?? raw.kkdw) || undefined;
     const remarkText = asString(raw.extInfo ?? raw.remark) || undefined;
     const campus = asString(raw.campus) || '1';

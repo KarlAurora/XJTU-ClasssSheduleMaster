@@ -261,9 +261,12 @@ export function sanitizeCourseClass(raw: unknown): CourseClass | null {
   const courseNumber = asSafeStr(obj.courseNumber, 40);
   const departmentName = asSafeStr(obj.departmentName, 80) || undefined;
   const sportName = asSafeStr(obj.sportName, 40) || undefined;
+  // 对体育课统一重算 courseKey，自动修复旧缓存中按 ::NO 或截断课名导致的跨源分裂
   const courseKey =
-    asSafeStr(obj.courseKey, 120) ||
-    buildNormalizedCourseKey(courseNumber, courseName, classType, sportName);
+    classType === 'TYKC'
+      ? buildNormalizedCourseKey(courseNumber, courseName, 'TYKC', sportName)
+      : asSafeStr(obj.courseKey, 120) ||
+        buildNormalizedCourseKey(courseNumber, courseName, classType, sportName);
 
   const rawSessions = Array.isArray(obj.sessions) ? obj.sessions.slice(0, MAX_SESSIONS_PER_COURSE) : [];
   const sessions = rawSessions

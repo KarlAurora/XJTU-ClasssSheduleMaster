@@ -4,8 +4,12 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   classifyCourseNature,
+  extractPeTier,
+  extractSportNameFromText,
+  formatPeGroupName,
   isPhysicalEducationCourse,
   resolveCourseNature,
+  stripSportSuffix,
 } from '../shared/courseClassification';
 import { computeCreditSummary } from '../shared/conflictEngine';
 import {
@@ -225,6 +229,22 @@ describe('Course nature classification (专业必修/选修 & 通识核心/选�
         departmentName: '经济与金融学院',
       }),
     ).toBe(false);
+
+    // 5) 西交标准 体育-1 ~ 体育-4（PHED109050 ~ PHED109350）不截断序号、正确提取专项并按 体育1~体育4 归组
+    expect(stripSportSuffix('体育-1')).toBe('体育-1');
+    expect(stripSportSuffix('体育-4-羽毛球', '羽毛球')).toBe('体育-4');
+    expect(stripSportSuffix('体育-4-羽毛球')).toBe('体育-4');
+    expect(extractSportNameFromText('体育-1')).toBe('');
+    expect(extractSportNameFromText('体育-4-羽毛球')).toBe('羽毛球');
+    expect(extractSportNameFromText('体育-1(篮球)')).toBe('篮球');
+    expect(extractPeTier('PHED109050', '体育-1')).toBe(1);
+    expect(extractPeTier('PHED109150', '体育-2')).toBe(2);
+    expect(extractPeTier('PHED109250', '体育-3')).toBe(3);
+    expect(extractPeTier('PHED109350', '体育-4')).toBe(4);
+    expect(extractPeTier('PHED900150', '长跑')).toBeNull();
+    expect(formatPeGroupName('PHED109050', '体育-1-篮球', '篮球')).toBe('体育1');
+    expect(formatPeGroupName('PHED109350', '体育-4-羽毛球', '羽毛球')).toBe('体育4');
+    expect(formatPeGroupName('PHED900150', '长跑')).toBe('长跑');
   });
 });
 
@@ -758,8 +778,107 @@ describe('JWXT full-school cross-selection parser & normalizer', () => {
     // 默认培养计划只自动包含学生本人选课池的 PHED1004，不塞入跨年级 jwxt-only 的 PHED1002
     const plan = deriveTrainingPlanFromCatalog(courses);
     expect(plan.map((p) => p.courseKey)).toEqual(['PHED1004::TYKC']);
-    expect(plan[0].courseName).toBe('大学体育IV');
+    expect(plan[0].courseName).toBe('体育4');
     expect(plan[0].required).toBe(true);
+  });
+
+  it('unifies xkfw and jwxt PE courses by PHED109xxx/体育1-4 without splitting or duplicating same class across different IDs', () => {
+    const campusMap = new Map([['1', '兴庆校区']]);
+    // 选课系统返回 体育-4（假设 courseCode 缺失或采用不同 teachingClassID）
+    const xkfwPe = normalizeXkfwRecords(
+      [
+        {
+          courseName: '体育-4',
+          credit: 0.5,
+          tcList: [
+            {
+              teachingClassID: 'XKFW-PE4-01',
+              teacherName: '高鹏飞',
+              campus: '1',
+              teachingPlace: '1-16周 星期二 7-8节 兴庆体育馆',
+              classCapacity: '36',
+              numberOfSelected: '30',
+            },
+          ],
+        },
+      ],
+      'TYKC',
+      campusMap,
+      '1',
+    );
+
+    const jwxtRows = normalizeJwxtSchoolCourseRows(
+      [
+        // 教务返回同一个班但 JXBID 不同，且带有 PHED109350 与 TYXMDM_DISPLAY
+        {
+          JXBID: 'JWXT-PE4-01',
+          KCH: 'PHED109350',
+          KCM: '体育-4',
+          KXH: '01',
+          SKJS: '高鹏飞',
+          KKDWDM_DISPLAY: '体育学院',
+          TYXMDM_DISPLAY: '羽毛球',
+          XF: '0.5',
+          XXXQDM: '1',
+          YPSJDD: '1-16周 星期二 7-8节 兴庆体育馆',
+          SFXGXK: '0',
+        },
+        // 体育-4 的另一位老师平行班
+        {
+          JXBID: 'JWXT-PE4-02',
+          KCH: 'PHED109350',
+          KCM: '体育-4',
+          KXH: '02',
+          SKJS: '程凯',
+          KKDWDM_DISPLAY: '体育学院',
+          TYXMDM_DISPLAY: '网球',
+          XF: '0.5',
+          XXXQDM: '1',
+          YPSJDD: '1-16周 星期五 7-8节 兴庆室外网球场',
+          SFXGXK: '0',
+        },
+        // 体育-1 课程（按课程编号与体育1独立归组）
+        {
+          JXBID: 'JWXT-PE1-01',
+          KCH: 'PHED109050',
+          KCM: '体育-1',
+          KXH: '01',
+          SKJS: '宋老师',
+          KKDWDM_DISPLAY: '体育学院',
+          TYXMDM_DISPLAY: '游泳',
+          XF: '0.5',
+          XXXQDM: '1',
+          YPSJDD: '1-16周 星期三 1-2节 兴庆游泳馆',
+          SFXGXK: '0',
+        },
+      ],
+      '2025-2026-2',
+    );
+
+    const { courses } = mergeXkfwAndJwxtCourses(xkfwPe, jwxtRows);
+    // 同班（XKFW-PE4-01 与 JWXT-PE4-01）去重合并，总共应只有 3 条而非 4 条
+    expect(courses).toHaveLength(3);
+
+    const pe4Classes = courses.filter((c) => c.courseKey === 'PHED109350::TYKC');
+    expect(pe4Classes).toHaveLength(2);
+    expect(pe4Classes[0]).toMatchObject({
+      teachingClassId: 'XKFW-PE4-01',
+      courseNumber: 'PHED109350',
+      courseKey: 'PHED109350::TYKC',
+      sportName: '羽毛球',
+      capacity: 36,
+    });
+    expect(pe4Classes[1]).toMatchObject({
+      teachingClassId: 'JWXT-PE4-02',
+      courseNumber: 'PHED109350',
+      courseKey: 'PHED109350::TYKC',
+      sportName: '网球',
+      courseTypeName: '公共体育必修',
+    });
+
+    const pe1Classes = courses.filter((c) => c.courseKey === 'PHED109050::TYKC');
+    expect(pe1Classes).toHaveLength(1);
+    expect(formatPeGroupName(pe1Classes[0].courseNumber, pe1Classes[0].courseName, pe1Classes[0].sportName)).toBe('体育1');
   });
 
   it('supplementally fetches PE departments when jwxt full-school fetch hits maxCourses truncation', async () => {

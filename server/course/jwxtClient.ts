@@ -13,6 +13,7 @@ import {
   buildNormalizedCourseKey,
   classifyCourseNature,
   cleanSportNameCandidate,
+  extractPeTier,
   extractSportNameFromText,
   formatPeCourseName,
   isPhysicalEducationCourse,
@@ -416,6 +417,22 @@ export function inferTermCodeFromBatch(
  *    - 课程号属于 TYKC / XGXK -> 归回对应池，避免污染跨专业池；
  *    - 其余真正属于其他专业的课程 -> 归为 FAWKC（跨专业跨选）。
  */
+function buildPeSessionSig(cls: CourseClass): string {
+  if (cls.sessions.length === 0) return '';
+  return cls.sessions
+    .map((s) => `${s.dayOfWeek}:${s.startPeriod}-${s.endPeriod}:${s.weeks.join(',')}`)
+    .sort()
+    .join(';');
+}
+
+function buildPeDedupKey(cls: CourseClass): string {
+  const teacher = cls.teacherName.trim().toLowerCase();
+  const sessSig = buildPeSessionSig(cls);
+  if (!teacher || !sessSig) return '';
+  const campus = (cls.campusName || cls.campus || '').trim();
+  return `${cls.courseKey}|${teacher}|${campus}|${sessSig}`;
+}
+
 export function mergeXkfwAndJwxtCourses(
   xkfwCourses: CourseClass[],
   jwxtCourses: CourseClass[],
@@ -423,6 +440,7 @@ export function mergeXkfwAndJwxtCourses(
 ): { courses: CourseClass[]; stats: UnifiedMergeStats } {
   const jwxtById = new Map<string, CourseClass>();
   const jwxtByCourseNo = new Map<string, CourseClass>();
+  const jwxtPeCourseNoByTier = new Map<number, string>();
 
   for (const jc of jwxtCourses) {
     if (!jwxtById.has(jc.teachingClassId)) {
@@ -437,11 +455,19 @@ export function mergeXkfwAndJwxtCourses(
     ) {
       jwxtByCourseNo.set(cno, jc);
     }
+    if (jc.classType === 'TYKC' && cno) {
+      const tier = extractPeTier(cno, jc.courseName);
+      if (tier !== null && !jwxtPeCourseNoByTier.has(tier)) {
+        jwxtPeCourseNoByTier.set(tier, cno);
+      }
+    }
   }
 
   // 从 xkfw 权威课程池建立「培养方案内 / 体育 / 通识」课程号索引，用于识别 jwxt 新增平行班归属
   const xkfwInPlanByCourseNo = new Map<string, CourseClass>();
   const xkfwPeCourseNos = new Set<string>();
+  const xkfwPeCourseNoByTier = new Map<number, string>();
+  const xkfwPeByDedupKey = new Map<string, CourseClass[]>();
   const xkfwGeneralByCourseNo = new Map<string, CourseClass>();
 
   const merged: CourseClass[] = [];
@@ -454,12 +480,31 @@ export function mergeXkfwAndJwxtCourses(
 
   for (const xc of xkfwCourses) {
     seenIds.add(xc.teachingClassId);
-    const cno = normalizeCourseNumber(xc.courseNumber);
     const exactMatch = jwxtById.get(xc.teachingClassId);
-    const courseMatch = exactMatch ?? (cno ? jwxtByCourseNo.get(cno) : undefined);
 
     const updated: CourseClass = { ...xc };
     let didEnrich = false;
+
+    // 体育课若在选课系统侧缺少课程号，尝试用教务精确匹配或同级体育1~4课程号补齐，彻底避免按来源拆分
+    if (updated.classType === 'TYKC' && !updated.courseNumber) {
+      const tier = extractPeTier(undefined, updated.courseName);
+      const inferredNo =
+        normalizeCourseNumber(exactMatch?.courseNumber) ||
+        (tier !== null ? jwxtPeCourseNoByTier.get(tier) || '' : '');
+      if (inferredNo) {
+        updated.courseNumber = inferredNo;
+        updated.courseKey = buildNormalizedCourseKey(
+          inferredNo,
+          updated.courseName,
+          'TYKC',
+          updated.sportName,
+        );
+        didEnrich = true;
+      }
+    }
+
+    const cno = normalizeCourseNumber(updated.courseNumber);
+    const courseMatch = exactMatch ?? (cno ? jwxtByCourseNo.get(cno) : undefined);
 
     if (courseMatch) {
       // 若 xkfw 未给出明确细分性质（尤其通识核心 vs 通识选修），用 jwxt 的权威字段补强
@@ -506,12 +551,6 @@ export function mergeXkfwAndJwxtCourses(
       ) {
         if (updated.classType !== 'TYKC') {
           updated.classType = 'TYKC';
-          updated.courseKey = buildNormalizedCourseKey(
-            updated.courseNumber,
-            updated.courseName,
-            'TYKC',
-            updated.sportName || exactMatch?.sportName,
-          );
           if (!updated.courseNature || updated.courseNature === 'unknown') {
             updated.courseNature = resolveCourseNature(courseMatch);
             updated.courseNatureSource = 'jwxt';
@@ -521,6 +560,16 @@ export function mergeXkfwAndJwxtCourses(
         if (!updated.sportName && exactMatch?.sportName) {
           updated.sportName = exactMatch.sportName;
           updated.courseName = formatPeCourseName(updated.courseName, exactMatch.sportName);
+          didEnrich = true;
+        }
+        const canonicalPeKey = buildNormalizedCourseKey(
+          updated.courseNumber,
+          updated.courseName,
+          'TYKC',
+          updated.sportName,
+        );
+        if (updated.courseKey !== canonicalPeKey) {
+          updated.courseKey = canonicalPeKey;
           didEnrich = true;
         }
       }
@@ -568,10 +617,23 @@ export function mergeXkfwAndJwxtCourses(
         }
       } else if (updated.classType === 'TYKC') {
         xkfwPeCourseNos.add(cno);
+        const tier = extractPeTier(cno, updated.courseName);
+        if (tier !== null && !xkfwPeCourseNoByTier.has(tier)) {
+          xkfwPeCourseNoByTier.set(tier, cno);
+        }
       } else if (updated.classType === 'XGXK') {
         if (!xkfwGeneralByCourseNo.has(cno)) {
           xkfwGeneralByCourseNo.set(cno, updated);
         }
+      }
+    }
+
+    if (updated.classType === 'TYKC') {
+      const dedupKey = buildPeDedupKey(updated);
+      if (dedupKey) {
+        const bucket = xkfwPeByDedupKey.get(dedupKey) ?? [];
+        bucket.push(updated);
+        xkfwPeByDedupKey.set(dedupKey, bucket);
       }
     }
 
@@ -618,30 +680,77 @@ export function mergeXkfwAndJwxtCourses(
 
     const cno = normalizeCourseNumber(jc.courseNumber);
 
-    // 1) 体育课（含本方案体育平行班 & 教务全校其他体育课）统一归入 TYKC，绝不污染跨专业跨选池
+    // 1) 体育课按课程编号与体育1~4统一归入 TYKC，不按教务/选课来源拆分，并对不同 ID 同班次去重合并
     const isInPlanPe = Boolean(cno && xkfwPeCourseNos.has(cno));
     if (isInPlanPe || jc.classType === 'TYKC') {
-      const peKey = buildNormalizedCourseKey(jc.courseNumber, jc.courseName, 'TYKC', jc.sportName);
+      const peTier = extractPeTier(cno, jc.courseName);
+      const resolvedPeNo = cno || (peTier !== null ? xkfwPeCourseNoByTier.get(peTier) || '' : '');
+      const peKey = buildNormalizedCourseKey(resolvedPeNo, jc.courseName, 'TYKC', jc.sportName);
+      const normalizedPeCandidate: CourseClass = {
+        ...jc,
+        courseNumber: resolvedPeNo || jc.courseNumber,
+        classType: 'TYKC',
+        courseKey: peKey,
+      };
+
+      // 若选课系统与教务使用不同教学班号表示同一位老师同时间同校区的体育班，直接合并补全而不重复列出
+      const dedupKey = buildPeDedupKey(normalizedPeCandidate);
+      const existingPeMatch = dedupKey
+        ? xkfwPeByDedupKey
+            .get(dedupKey)
+            ?.find(
+              (cand) =>
+                !cand.sportName ||
+                !normalizedPeCandidate.sportName ||
+                cand.sportName === normalizedPeCandidate.sportName,
+            )
+        : undefined;
+
+      if (existingPeMatch) {
+        let changed = false;
+        if (!existingPeMatch.sportName && normalizedPeCandidate.sportName) {
+          existingPeMatch.sportName = normalizedPeCandidate.sportName;
+          existingPeMatch.courseName = formatPeCourseName(
+            existingPeMatch.courseName,
+            normalizedPeCandidate.sportName,
+          );
+          changed = true;
+        }
+        if (!existingPeMatch.departmentName && normalizedPeCandidate.departmentName) {
+          existingPeMatch.departmentName = normalizedPeCandidate.departmentName;
+          changed = true;
+        }
+        if (!existingPeMatch.classGroup && normalizedPeCandidate.classGroup) {
+          existingPeMatch.classGroup = normalizedPeCandidate.classGroup;
+          changed = true;
+        }
+        if (normalizedPeCandidate.sessions.length > 0) {
+          const backfilled = backfillSessionLocations(
+            existingPeMatch.sessions,
+            normalizedPeCandidate.sessions,
+          );
+          if (backfilled.filled) {
+            existingPeMatch.sessions = backfilled.sessions;
+            existingPeMatch.teachingPlace = formatLocationsSummary(
+              existingPeMatch.sessions,
+              existingPeMatch.teachingPlace,
+            );
+            changed = true;
+          }
+        }
+        if (changed) enrichedCount++;
+        continue;
+      }
+
       const rawPeNature = resolveCourseNature(jc);
       const peNature =
         rawPeNature === 'general_elective' ? 'general_elective' : 'public_required';
       merged.push({
-        ...jc,
-        classType: 'TYKC',
-        courseKey: peKey,
+        ...normalizedPeCandidate,
         courseNature: peNature,
         courseNatureSource: isInPlanPe ? 'xkfw' : jc.courseNatureSource ?? 'jwxt',
-        courseTypeName: isInPlanPe
-          ? '公共体育（教务平行班）'
-          : jc.courseTypeName || (peNature === 'general_elective' ? '体育选修' : '公共体育'),
-        remark: [
-          jc.classGroup ? `面向班级：${jc.classGroup}` : '',
-          isInPlanPe
-            ? '来源：教务全校课表（本方案体育课其他教学班）'
-            : '来源：教务全校课表（全校体育课程，跨年级/补修/重修可选）',
-        ]
-          .filter(Boolean)
-          .join(' · '),
+        courseTypeName: peNature === 'general_elective' ? '体育选修' : '公共体育必修',
+        remark: jc.classGroup ? `面向班级：${jc.classGroup}` : undefined,
       });
       jwxtAddedInPlanCount++;
       jwxtAddedPeCount++;

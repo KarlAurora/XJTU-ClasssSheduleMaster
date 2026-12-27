@@ -29,7 +29,11 @@ import {
   type CourseNature,
   type CoursePoolType,
 } from '@shared/types';
-import { resolveCourseNature, stripSportSuffix } from '@shared/courseClassification';
+import {
+  extractPeTier,
+  formatPeGroupName,
+  resolveCourseNature,
+} from '@shared/courseClassification';
 import { evaluateCandidateAgainstPlan } from '@shared/conflictEngine';
 import { dayLabel } from '@shared/scheduleParser';
 
@@ -114,7 +118,7 @@ export const CourseExplorer = memo(function CourseExplorer({
   const [sportFilter, setSportFilter] = useState<string>('ALL');
   const [campusFilter, setCampusFilter] = useState<string>('ALL');
   const [onlyConflictFree, setOnlyConflictFree] = useState(false);
-  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
+  const [expandOverrides, setExpandOverrides] = useState<Record<string, boolean>>({});
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState(WINDOW_STEP);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
@@ -126,8 +130,11 @@ export const CourseExplorer = memo(function CourseExplorer({
     () =>
       allCourses.map((c) => {
         const nature = resolveCourseNature(c);
+        const peGroupLabel =
+          c.classType === 'TYKC' ? formatPeGroupName(c.courseNumber, c.courseName, c.sportName) : '';
         const searchText = [
           c.courseName,
+          peGroupLabel,
           c.sportName || '',
           c.courseNumber,
           c.teacherName,
@@ -211,10 +218,21 @@ export const CourseExplorer = memo(function CourseExplorer({
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'));
   }, [indexedCourses, poolFilter, campusFilter]);
 
-  // 过滤并按课程归组
+  // 过滤并按课程归组（体育课统一按课程编号与对应的体育1/体育2/体育3/体育4归组，不按教务/选课来源拆分）
   const groups = useMemo(() => {
     const kw = deferredKeyword.trim().toLowerCase();
     const map = new Map<string, CourseGroup>();
+
+    // 建立 体育1~4 学期序号 -> 已知课程编号 映射，兜底归并缺少课程号的体育记录
+    const peCourseNoByTier = new Map<number, string>();
+    for (const item of indexedCourses) {
+      const c = item.course;
+      if (c.classType !== 'TYKC' || !c.courseNumber) continue;
+      const tier = extractPeTier(c.courseNumber, c.courseName);
+      if (tier !== null && !peCourseNoByTier.has(tier)) {
+        peCourseNoByTier.set(tier, c.courseNumber.trim().toUpperCase());
+      }
+    }
 
     for (const item of indexedCourses) {
       const c = item.course;
@@ -257,9 +275,27 @@ export const CourseExplorer = memo(function CourseExplorer({
         }
       }
 
-      const existing = map.get(c.courseKey);
+      let groupKey = c.courseKey;
+      let resolvedCourseNo = c.courseNumber;
+      if (c.classType === 'TYKC') {
+        const tier = extractPeTier(c.courseNumber, c.courseName);
+        const normalizedNo =
+          c.courseNumber.trim().toUpperCase() ||
+          (tier !== null ? peCourseNoByTier.get(tier) || '' : '');
+        if (normalizedNo) {
+          resolvedCourseNo = normalizedNo;
+          groupKey = `${normalizedNo}::TYKC`;
+        } else if (tier !== null) {
+          groupKey = `体育${tier}::TYKC`;
+        }
+      }
+
+      const existing = map.get(groupKey);
       if (existing) {
         existing.classes.push(c);
+        if (!existing.courseNumber && resolvedCourseNo) {
+          existing.courseNumber = resolvedCourseNo;
+        }
         // 归组代表池按培养方案优先级选取（主修推荐 > 体育 > 方案内跨选 > 通识 > 跨专业跨选）
         if (POOL_PRIORITY[c.classType] < POOL_PRIORITY[existing.classType]) {
           existing.classType = c.classType;
@@ -269,12 +305,12 @@ export const CourseExplorer = memo(function CourseExplorer({
           }
         }
       } else {
-        map.set(c.courseKey, {
-          courseKey: c.courseKey,
-          courseNumber: c.courseNumber,
+        map.set(groupKey, {
+          courseKey: groupKey,
+          courseNumber: resolvedCourseNo,
           courseName:
             c.classType === 'TYKC'
-              ? stripSportSuffix(c.courseName, c.sportName) || c.courseName
+              ? formatPeGroupName(resolvedCourseNo, c.courseName, c.sportName) || c.courseName
               : c.courseName,
           credit: c.credit,
           classType: c.classType,
@@ -302,7 +338,7 @@ export const CourseExplorer = memo(function CourseExplorer({
       }
     }
 
-    // 排序：培养计划内/主修优先，同池内必修优先于选修，通识核心优先于通识选修
+    // 排序：培养计划内/主修优先，同池内必修优先于选修，通识核心优先于通识选修；体育按 体育1->体育2->体育3->体育4 与课程编号排序
     const poolOrder: Record<CoursePoolType, number> = {
       TJKC: 0,
       FANKC: 1,
@@ -324,6 +360,13 @@ export const CourseExplorer = memo(function CourseExplorer({
     return Array.from(map.values()).sort((a, b) => {
       if (poolOrder[a.classType] !== poolOrder[b.classType]) {
         return poolOrder[a.classType] - poolOrder[b.classType];
+      }
+      if (a.classType === 'TYKC' && b.classType === 'TYKC') {
+        const tierA = extractPeTier(a.courseNumber, a.courseName) ?? 99;
+        const tierB = extractPeTier(b.courseNumber, b.courseName) ?? 99;
+        if (tierA !== tierB) return tierA - tierB;
+        const codeCmp = (a.courseNumber || '').localeCompare(b.courseNumber || '');
+        if (codeCmp !== 0) return codeCmp;
       }
       if (natureOrder[a.courseNature] !== natureOrder[b.courseNature]) {
         return natureOrder[a.courseNature] - natureOrder[b.courseNature];
@@ -356,6 +399,11 @@ export const CourseExplorer = memo(function CourseExplorer({
     allCourses,
   ]);
 
+  // 切换选课池、专项或搜索条件时重置手动展开状态，避免旧展开状态残留
+  useEffect(() => {
+    setExpandOverrides({});
+  }, [poolFilter, sportFilter, deferredKeyword, slotFilter]);
+
   useEffect(() => {
     const el = loadMoreRef.current;
     if (!el || visibleCount >= groups.length) return;
@@ -377,13 +425,11 @@ export const CourseExplorer = memo(function CourseExplorer({
     [groups, visibleCount],
   );
 
-  const toggleExpand = (courseKey: string) => {
-    setExpandedKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(courseKey)) next.delete(courseKey);
-      else next.add(courseKey);
-      return next;
-    });
+  const toggleExpand = (courseKey: string, currentExpanded: boolean) => {
+    setExpandOverrides((prev) => ({
+      ...prev,
+      [courseKey]: !currentExpanded,
+    }));
   };
 
   const handleRefreshCap = async (e: React.MouseEvent, id: string) => {
@@ -674,11 +720,21 @@ export const CourseExplorer = memo(function CourseExplorer({
                 selectedIdSet.has(c.teachingClassId),
               );
               const inPlanChecklist = trainingPlanKeys.has(group.courseKey);
-              // 仅在结果较少时自动展开（避免单字搜索匹配数百门课时一次性挂载数万 DOM 节点）
-              const autoExpanded =
-                groups.length <= 4 ||
-                (Boolean(deferredKeyword.trim() || slotFilter) && groups.length <= 12);
-              const isExpanded = expandedKeys.has(group.courseKey) || autoExpanded;
+              // 仅在结果较少且班数可控时默认展开，且用户手动点击展开/折叠永远具有最高优先级
+              const defaultExpanded =
+                (groups.length === 1 && group.classes.length <= 20) ||
+                (poolFilter !== 'TYKC' && groups.length <= 4 && group.classes.length <= 12) ||
+                (Boolean(
+                  deferredKeyword.trim() ||
+                    slotFilter ||
+                    (poolFilter === 'TYKC' && sportFilter !== 'ALL'),
+                ) &&
+                  groups.length <= 12 &&
+                  group.classes.length <= 20);
+              const isExpanded =
+                expandOverrides[group.courseKey] !== undefined
+                  ? expandOverrides[group.courseKey]
+                  : defaultExpanded;
 
             return (
               <div
@@ -691,7 +747,7 @@ export const CourseExplorer = memo(function CourseExplorer({
               >
                 {/* 课程组标题行 */}
                 <div
-                  onClick={() => toggleExpand(group.courseKey)}
+                  onClick={() => toggleExpand(group.courseKey, isExpanded)}
                   className="px-3 py-2.5 flex items-start gap-2 cursor-pointer select-none hover:bg-slate-50/80 transition"
                 >
                   <span className="mt-0.5 text-slate-400 shrink-0">
@@ -734,7 +790,7 @@ export const CourseExplorer = memo(function CourseExplorer({
                           含跨专业班
                         </span>
                       )}
-                      {allFromJwxt && (
+                      {allFromJwxt && group.classType !== 'TYKC' && (
                         <span className="text-[9.5px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
                           教务课表
                         </span>
@@ -833,7 +889,7 @@ export const CourseExplorer = memo(function CourseExplorer({
                                 >
                                   {clsPoolMeta.shortLabel}
                                 </span>
-                                {cls.dataSource === 'jwxt' && (
+                                {cls.dataSource === 'jwxt' && cls.classType !== 'TYKC' && (
                                   <span className="text-[9.5px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
                                     教务课表
                                   </span>
