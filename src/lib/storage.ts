@@ -504,10 +504,14 @@ export function applyCatalogSync(ws: PersistedWorkspace, catalog: CatalogSnapsho
   }
 
   // 只同步教务目录时，教务不提供系统已选列表。
-  const selectedIds = catalog.batchCode?.startsWith('JWXT-') ? previous.selectedIds : catalog.selectedIds;
+  const jwxtOnly = catalog.batchCode?.startsWith('JWXT-');
+  const selectedIds = jwxtOnly ? previous.selectedIds : catalog.selectedIds;
   const selectedSet = new Set(selectedIds);
+  const courses = jwxtOnly ? catalog.courses.map(c =>
+    selectedSet.has(c.teachingClassId) ? { ...c, isPreselected: true } : c,
+  ) : catalog.courses;
   const available = new Map([
-    ...ws.manualCourses, ...ws.crossSelectCourses, ...catalog.courses,
+    ...ws.manualCourses, ...ws.crossSelectCourses, ...courses,
   ].map(c => [c.teachingClassId, c]));
   const referenced = new Set([
     ...selectedIds,
@@ -536,7 +540,7 @@ export function applyCatalogSync(ws: PersistedWorkspace, catalog: CatalogSnapsho
 
   return {
     ...ws,
-    catalog: { ...catalog, selectedIds, studentCode: catalog.studentCode || previous.studentCode },
+    catalog: { ...catalog, courses, selectedIds, studentCode: catalog.studentCode || previous.studentCode },
     crossSelectCourses: retained.length ? [...ws.crossSelectCourses, ...retained] : ws.crossSelectCourses,
     plans,
   };

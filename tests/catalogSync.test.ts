@@ -58,8 +58,9 @@ describe('catalog synchronization', () => {
 
   it('keeps known system selection information when syncing the same term from JWXT only', () => {
     const ws = createDefaultWorkspace(snapshot);
-    const result = applyCatalogSync(ws, { ...snapshot, batchCode: 'JWXT-2025-2026-2', studentCode: undefined, selectedIds: [] });
+    const result = applyCatalogSync(ws, { ...snapshot, batchCode: 'JWXT-2025-2026-2', studentCode: undefined, selectedIds: [], courses: snapshot.courses.map(c => ({ ...c, isPreselected: false })) });
     expect(result.catalog.selectedIds).toEqual(snapshot.selectedIds);
     expect(result.catalog.studentCode).toBe(snapshot.studentCode);
+    expect(result.catalog.courses.filter(c => c.isPreselected).map(c => c.teachingClassId)).toEqual(snapshot.selectedIds);
   });
 });
