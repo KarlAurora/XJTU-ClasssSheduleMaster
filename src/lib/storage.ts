@@ -476,6 +476,43 @@ export function createDefaultWorkspace(catalogInput?: CatalogSnapshot): Persiste
   };
 }
 
+/** Only refresh a workspace in place when the same selection round is known. */
+export function isSameCatalogRound(previous: CatalogSnapshot, next: CatalogSnapshot): boolean {
+  return previous.source !== 'demo' && next.source !== 'demo' &&
+    Boolean(previous.batchCode) && previous.batchCode === next.batchCode &&
+    (!previous.studentCode || !next.studentCode || previous.studentCode === next.studentCode);
+}
+
+export function missingSelectionsOnSync(ws: PersistedWorkspace, catalog: CatalogSnapshot): string[] {
+  const available = new Set([
+    ...catalog.courses, ...ws.crossSelectCourses, ...ws.manualCourses,
+  ].map(c => c.teachingClassId));
+  return [...new Set(ws.plans.flatMap(plan => plan.selections.map(s => s.teachingClassId)))]
+    .filter(id => !available.has(id));
+}
+
+/** Refresh only the directory. The caller must confirm missing selections or a round change. */
+export function applyCatalogSync(ws: PersistedWorkspace, catalog: CatalogSnapshot): PersistedWorkspace {
+  if (isSameCatalogRound(ws.catalog, catalog)) {
+    const missing = new Set(missingSelectionsOnSync(ws, catalog));
+    return {
+      ...ws,
+      catalog,
+      plans: missing.size === 0 ? ws.plans : ws.plans.map(plan => ({
+        ...plan,
+        selections: plan.selections.filter(s => !missing.has(s.teachingClassId)),
+      })),
+    };
+  }
+  return {
+    ...createDefaultWorkspace(catalog),
+    season: ws.season,
+    showWeekend: ws.showWeekend,
+    creditGoal: ws.creditGoal,
+    termStartMonday: ws.termStartMonday,
+  };
+}
+
 /**
  * 检测本地是否存在仅保存于 IndexedDB 的大容量目录（用于首屏等待异步水合，避免误用演示数据覆盖）。
  */

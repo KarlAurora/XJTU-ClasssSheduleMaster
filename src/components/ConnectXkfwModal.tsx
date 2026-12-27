@@ -29,7 +29,7 @@ interface ConnectXkfwModalProps {
   open: boolean;
   preferJwxtVerify?: boolean;
   onClose: () => void;
-  onCatalogSynced: (snapshot: CatalogSnapshot, meta?: UnifiedSyncResponse) => void;
+  onCatalogSynced: (snapshot: CatalogSnapshot, meta?: UnifiedSyncResponse) => boolean;
   onJwxtVerified?: () => void;
 }
 
@@ -516,8 +516,7 @@ export function ConnectXkfwModal({
         setError('同步完成但未拉取到任何课程（当前轮次可能尚未发布排课数据）');
         return;
       }
-      onCatalogSynced(res.snapshot, res);
-      onClose();
+      if (onCatalogSynced(res.snapshot, res)) onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : '同步课程池失败');
     } finally {
@@ -537,8 +536,7 @@ export function ConnectXkfwModal({
         setError('所选学期和校区暂未查到已发布的全校课表');
         return;
       }
-      onCatalogSynced(snapshot);
-      onClose();
+      if (onCatalogSynced(snapshot)) onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : '同步教务全校课表失败');
     } finally {
