@@ -45,7 +45,6 @@
 ### 5. 衔接正式选课的多格式导出
 - **高清课表 PNG 图片**（2x Retina Canvas 渲染）
 - **标准日历 `.ics` 文件**（支持设置开学第一周周一日期与冬春/夏秋作息，兼容 Apple / Google 日历与 WakeUp 课程表）
-- **`XJTU-Course-Genius` 兼容抢课配置 `config.json`**（自动导出选定教学班、志愿序号及需退选的冲突预置课 `delcourses`）
 
 ---
 
