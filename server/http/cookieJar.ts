@@ -49,7 +49,7 @@ export class CookieJar {
     let path = defaultPath(requestUrl.pathname);
     let secure = false;
     let expiresAt: number | undefined;
-    let deleted = false;
+    let maxAge: number | undefined;
 
     for (let i = 1; i < parts.length; i++) {
       const attr = parts[i];
@@ -72,26 +72,19 @@ export class CookieJar {
       } else if (attrName === 'secure') {
         secure = true;
       } else if (attrName === 'max-age') {
-        const secs = parseInt(attrVal, 10);
-        if (!Number.isNaN(secs)) {
-          if (secs <= 0) {
-            deleted = true;
-          } else {
-            expiresAt = Date.now() + secs * 1000;
-          }
-        }
-      } else if (attrName === 'expires' && expiresAt === undefined) {
+        if (/^-?\d+$/.test(attrVal)) maxAge = Number(attrVal);
+      } else if (attrName === 'expires') {
         const parsed = Date.parse(attrVal);
-        if (!Number.isNaN(parsed)) {
-          if (parsed <= Date.now()) {
-            deleted = true;
-          } else {
-            expiresAt = parsed;
-          }
-        }
+        if (!Number.isNaN(parsed)) expiresAt = parsed;
       }
     }
 
+    // Max-Age 优先于 Expires，与属性的排列顺序无关。
+    const now = Date.now();
+    if (maxAge !== undefined) {
+      expiresAt = maxAge <= 0 ? now : now + maxAge * 1000;
+    }
+    const deleted = expiresAt !== undefined && expiresAt <= now;
     const key = this.keyFor({ domain, path, name });
     if (deleted || value === '') {
       this.cookies.delete(key);
