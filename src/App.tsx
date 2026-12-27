@@ -20,8 +20,6 @@ import { deriveTrainingPlanFromCatalog } from '@shared/demoData';
 import {
   createDefaultWorkspace,
   applyCatalogSync,
-  isSameCatalogRound,
-  missingSelectionsOnSync,
   flushHotUserToLocalStorage,
   hasIndexedDbCatalogHint,
   loadWorkspace,
@@ -801,15 +799,6 @@ export default function App() {
 
   const handleCatalogSynced = useCallback(
     (snapshot: CatalogSnapshot, meta?: UnifiedSyncResponse) => {
-      const current = workspaceRef.current;
-      if (isSameCatalogRound(current.catalog, snapshot)) {
-        const missing = missingSelectionsOnSync(current, snapshot);
-        if (missing.length && !window.confirm(
-          `本次同步范围不包含方案里的 ${missing.length} 个教学班。继续同步将从方案中移除这些教学班；取消可保留原工作区。`,
-        )) return false;
-      } else if (!window.confirm(
-        `将切换到「${snapshot.termLabel}」，重新建立方案、培养计划和跨选池。原工作区不会自动合并；如需保留，请先取消并导出完整备份。是否继续？`,
-      )) return false;
       setWorkspace(prev => applyCatalogSync(prev, snapshot));
       setSlotFilter(null);
       setSearchKeyword('');
@@ -826,7 +815,6 @@ export default function App() {
       } else {
         showToast(`已同步 ${snapshot.courses.length} 个教学班（来自 ${snapshot.termLabel}）`);
       }
-      return true;
     },
     [showToast],
   );

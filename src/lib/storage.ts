@@ -7,6 +7,7 @@ import type {
   SeasonSchedule,
   TrainingPlanEntry,
 } from '@shared/types';
+import { extractBatchTermCodes } from '@shared/termCode';
 import { createDemoSnapshot, deriveTrainingPlanFromCatalog } from '@shared/demoData';
 import { sanitizeCourseClass, validateCatalogSnapshot } from '@shared/exporters';
 
@@ -476,40 +477,68 @@ export function createDefaultWorkspace(catalogInput?: CatalogSnapshot): Persiste
   };
 }
 
-/** Only refresh a workspace in place when the same selection round is known. */
-export function isSameCatalogRound(previous: CatalogSnapshot, next: CatalogSnapshot): boolean {
-  return previous.source !== 'demo' && next.source !== 'demo' &&
-    Boolean(previous.batchCode) && previous.batchCode === next.batchCode &&
-    (!previous.studentCode || !next.studentCode || previous.studentCode === next.studentCode);
-}
-
-export function missingSelectionsOnSync(ws: PersistedWorkspace, catalog: CatalogSnapshot): string[] {
-  const available = new Set([
-    ...catalog.courses, ...ws.crossSelectCourses, ...ws.manualCourses,
-  ].map(c => c.teachingClassId));
-  return [...new Set(ws.plans.flatMap(plan => plan.selections.map(s => s.teachingClassId)))]
-    .filter(id => !available.has(id));
-}
-
-/** Refresh only the directory. The caller must confirm missing selections or a round change. */
+/** 已明确切换学期或账户时才重新建立方案；同学期的不同选课轮次仍保留方案。 */
 export function applyCatalogSync(ws: PersistedWorkspace, catalog: CatalogSnapshot): PersistedWorkspace {
-  if (isSameCatalogRound(ws.catalog, catalog)) {
-    const missing = new Set(missingSelectionsOnSync(ws, catalog));
+  const previous = ws.catalog;
+  const previousTerms = extractBatchTermCodes(previous.termLabel, previous.batchCode ?? '');
+  const nextTerms = extractBatchTermCodes(catalog.termLabel, catalog.batchCode ?? '');
+  const changedTerm = previousTerms.length > 0 && nextTerms.length > 0 &&
+    !previousTerms.some(term => nextTerms.includes(term));
+  const changedStudent = Boolean(previous.studentCode && catalog.studentCode &&
+    previous.studentCode !== catalog.studentCode);
+
+  if (previous.source === 'demo' || catalog.source === 'demo' || changedTerm || changedStudent) {
+    // 保留原版重同步时就会保留的自建课程、跨选候选和个人设置。
     return {
       ...ws,
-      catalog,
-      plans: missing.size === 0 ? ws.plans : ws.plans.map(plan => ({
-        ...plan,
-        selections: plan.selections.filter(s => !missing.has(s.teachingClassId)),
-      })),
+      ...createDefaultWorkspace(catalog),
+      crossSelectCourses: ws.crossSelectCourses,
+      manualCourses: ws.manualCourses,
+      natureOverrides: ws.natureOverrides,
+      poolOverrides: ws.poolOverrides,
+      season: ws.season,
+      showWeekend: ws.showWeekend,
+      creditGoal: ws.creditGoal,
+      termStartMonday: ws.termStartMonday,
     };
   }
+
+  // 只同步教务目录时，教务不提供系统已选列表。
+  const selectedIds = catalog.batchCode?.startsWith('JWXT-') ? previous.selectedIds : catalog.selectedIds;
+  const selectedSet = new Set(selectedIds);
+  const available = new Map([
+    ...ws.manualCourses, ...ws.crossSelectCourses, ...catalog.courses,
+  ].map(c => [c.teachingClassId, c]));
+  const referenced = new Set([
+    ...selectedIds,
+    ...ws.plans.flatMap(plan => plan.selections.map(s => s.teachingClassId)),
+  ]);
+  // 部分校区、课程池同步可能没有返回原先已选的课；保留原教学班供规划，而不是删掉方案。
+  const retained = previous.courses.filter(c =>
+    referenced.has(c.teachingClassId) && !available.has(c.teachingClassId),
+  ).map(c => ({ ...c, isPreselected: selectedSet.has(c.teachingClassId) }));
+  for (const c of retained) available.set(c.teachingClassId, c);
+
+  const previouslySelected = new Set(previous.selectedIds);
+  const newlySelected = selectedIds.filter(id => !previouslySelected.has(id));
+  const plans = newlySelected.length === 0 ? ws.plans : ws.plans.map(plan => {
+    const keys = new Set(plan.selections.map(s => available.get(s.teachingClassId)?.courseKey));
+    const additions: SchedulePlan['selections'] = [];
+    for (const id of newlySelected) {
+      const c = available.get(id);
+      // 用户已在此方案安排同门课的其他班时，不覆盖模拟选择。
+      if (!c || keys.has(c.courseKey)) continue;
+      additions.push({ teachingClassId: id, locked: true, volunteerRank: '' });
+      keys.add(c.courseKey);
+    }
+    return additions.length ? { ...plan, selections: [...plan.selections, ...additions] } : plan;
+  });
+
   return {
-    ...createDefaultWorkspace(catalog),
-    season: ws.season,
-    showWeekend: ws.showWeekend,
-    creditGoal: ws.creditGoal,
-    termStartMonday: ws.termStartMonday,
+    ...ws,
+    catalog: { ...catalog, selectedIds, studentCode: catalog.studentCode || previous.studentCode },
+    crossSelectCourses: retained.length ? [...ws.crossSelectCourses, ...retained] : ws.crossSelectCourses,
+    plans,
   };
 }
 
