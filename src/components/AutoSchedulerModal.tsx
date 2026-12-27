@@ -449,7 +449,7 @@ export function AutoSchedulerModal({
               {solving ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>正在搜索排课组合…</span>
+                  <span>正在搜索最优无冲突组合...</span>
                 </>
               ) : (
                 <>
@@ -471,7 +471,7 @@ export function AutoSchedulerModal({
                 </div>
                 <h3 className="text-sm font-bold text-slate-800">准备就绪</h3>
                 <p className="text-xs text-slate-500 mt-1 max-w-sm leading-relaxed">
-                  在左侧勾选本学期想一起上的主修课、方案内选修课与方案外跨选课，点击「立即生成无冲突方案」，计算期间可以关闭弹窗或修改筛选条件。
+                  在左侧勾选本学期想一起上的主修课、方案内选修课与方案外跨选课，点击「立即生成无冲突方案」，系统会在毫秒级内为你找出最优排课组合。
                 </p>
               </div>
             ) : result.solutions.length === 0 ? (
