@@ -110,7 +110,7 @@ export function ConnectXkfwModal({
   const [enteredBatchName, setEnteredBatchName] = useState('');
 
   // 合并教务全校课表配置
-  const [includeJwxt, setIncludeJwxt] = useState(true);
+  const [includeJwxt, setIncludeJwxt] = useState(false);
   const [jwxtTerms, setJwxtTerms] = useState<TermOption[]>([]);
   const [jwxtTermCode, setJwxtTermCode] = useState('');
   const [jwxtOnlyCampuses, setJwxtOnlyCampuses] = useState<string[]>(['1']);

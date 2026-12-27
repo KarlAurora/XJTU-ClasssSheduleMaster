@@ -298,7 +298,7 @@ export function createApp(options: CreateAppOptions = {}) {
           .map((p) => asBoundedString(p, 16).toUpperCase() as Exclude<CoursePoolType, 'MANUAL'>)
           .filter((p) => VALID_XKFW_POOLS.has(p))
       : undefined;
-    const includeJwxt = body.includeJwxt !== false;
+    const includeJwxt = body.includeJwxt === true;
     const requestedTermCode = asBoundedString(body.jwxtTermCode, 32);
     const jwxtDepartments = Array.isArray(body.jwxtDepartments)
       ? body.jwxtDepartments

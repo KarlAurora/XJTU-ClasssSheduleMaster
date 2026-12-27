@@ -176,7 +176,7 @@ export const xkfwApi = {
       body: JSON.stringify({
         campuses,
         pools,
-        includeJwxt: options?.includeJwxt ?? true,
+        includeJwxt: options?.includeJwxt ?? false,
         jwxtTermCode: options?.jwxtTermCode,
         jwxtDepartments: options?.jwxtDepartments,
       }),
