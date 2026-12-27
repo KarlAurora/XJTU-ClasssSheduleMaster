@@ -1221,7 +1221,7 @@ export class JwxtSchoolCourseClient {
           ),
         );
         for (const s of settled) {
-          if (s.status !== 'fulfilled') continue;
+          if (s.status !== 'fulfilled') throw s.reason;
           for (const c of s.value.courses) {
             if (!merged.has(c.teachingClassId)) {
               merged.set(c.teachingClassId, c);

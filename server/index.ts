@@ -313,7 +313,8 @@ export function createApp(options: CreateAppOptions = {}) {
     }
 
     try {
-      const snapshot = await xkfw.syncCatalog(campuses, pools);
+      const syncWarnings: string[] = [];
+      const snapshot = await xkfw.syncCatalog(campuses, pools, syncWarnings);
       let jwxtIncluded = false;
       let jwxtNeedsSafetyVerify = false;
       let jwxtTermCode = '';
@@ -378,6 +379,7 @@ export function createApp(options: CreateAppOptions = {}) {
         jwxtNeedsSafetyVerify,
         jwxtTermCode,
         ...(jwxtWarning ? { jwxtWarning } : {}),
+        ...(syncWarnings.length ? { syncWarnings } : {}),
       });
     } catch (err) {
       res.status(500).json({ error: sanitizeErrorMessage(err, '同步课程池失败') });
