@@ -262,7 +262,6 @@ export function sanitizeWorkspaceData(raw: unknown): PersistedWorkspace {
 
   const crossSelectCourses = Array.isArray(obj.crossSelectCourses)
     ? obj.crossSelectCourses
-        .slice(0, 5000)
         .map(sanitizeCourseClass)
         .filter((c): c is CourseClass => Boolean(c))
     : [];
