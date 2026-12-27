@@ -50,7 +50,8 @@ function downloadTextFile(filename: string, content: string, mime = 'application
   a.href = url;
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(url);
+  // 延迟释放 Object URL，避免 Safari / Firefox 或大体积存档尚未开始读取 Blob 时提前失效
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
 export function ImportExportModal({
@@ -123,7 +124,7 @@ export function ImportExportModal({
     const payload: PersistedWorkspace = anonymizeWorkspace
       ? {
           ...workspace,
-          catalog: { ...workspace.catalog, studentCode: undefined },
+          catalog: sanitizeSnapshotForSharing(workspace.catalog),
         }
       : workspace;
     downloadTextFile(
@@ -133,7 +134,7 @@ export function ImportExportModal({
     setFeedback({
       type: 'ok',
       text: anonymizeWorkspace
-        ? '已脱敏导出完整工作区存档（已隐藏学号，保留全部多套方案与培养计划）'
+        ? '已脱敏导出完整工作区存档（已隐藏学号、系统预选与个人行政班指纹，保留全部多套方案与培养计划）'
         : '已导出完整工作区存档（含所有多套模拟方案、跨选候选与培养计划）',
     });
   };

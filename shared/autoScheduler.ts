@@ -260,16 +260,65 @@ export function solveSchedules(
     });
   }
 
-  const topSolutions: Array<Omit<SchedulerSolution, 'id'>> = [];
+  type RankedSolution = Omit<SchedulerSolution, 'id'> & { prefixSig: string };
+  const topSolutions: RankedSolution[] = [];
   const chosenPrepared: PreparedClass[] = [...preparedLocked];
   const seenSignatures = new Set<string>();
+  const prefixCountAtMin = new Map<string, number>();
+  const hasMultipleDepths = preparedGroups.length >= 2;
   let explored = 0;
   let visitedNodes = 0;
   let truncated = false;
   let minTopScore = -Infinity;
+  let canDiversifyTies = false;
 
-  function insertTopSolution(sol: Omit<SchedulerSolution, 'id'>): void {
-    // 升序二分/线性插入至降序队列，避免反复全量 Array.sort
+  function recomputeTieDiversityState(): void {
+    prefixCountAtMin.clear();
+    canDiversifyTies = false;
+    if (!hasMultipleDepths || topSolutions.length < maxResults) return;
+    minTopScore = topSolutions[maxResults - 1].score;
+    for (let i = 0; i < topSolutions.length; i++) {
+      const s = topSolutions[i];
+      if (s.score === minTopScore) {
+        const nextCnt = (prefixCountAtMin.get(s.prefixSig) ?? 0) + 1;
+        prefixCountAtMin.set(s.prefixSig, nextCnt);
+        if (nextCnt > 1) canDiversifyTies = true;
+      }
+    }
+  }
+
+  function buildCurrentPrefixSig(): string {
+    if (!hasMultipleDepths) return '';
+    // 剥离最深层（班数最多，如体育课），以高层课程（主修/核心课）组合作为多样性指纹
+    const endIdx = chosenPrepared.length - 1;
+    const parts: string[] = [];
+    for (let i = preparedLocked.length; i < endIdx; i++) {
+      parts.push(chosenPrepared[i].raw.teachingClassId);
+    }
+    return parts.join('|');
+  }
+
+  function insertTopSolution(sol: RankedSolution): void {
+    // 若 Top-K 已满且新解与队尾同分，仅当其带来新的高层课程组合多样性时替换队尾重复前缀方案
+    if (topSolutions.length >= maxResults && sol.score === minTopScore) {
+      if (!canDiversifyTies || (prefixCountAtMin.get(sol.prefixSig) ?? 0) > 0) {
+        return;
+      }
+      let victimIdx = -1;
+      for (let i = topSolutions.length - 1; i >= 0; i--) {
+        const cand = topSolutions[i];
+        if (cand.score === minTopScore && (prefixCountAtMin.get(cand.prefixSig) ?? 0) > 1) {
+          victimIdx = i;
+          break;
+        }
+      }
+      if (victimIdx < 0) return;
+      topSolutions[victimIdx] = sol;
+      recomputeTieDiversityState();
+      return;
+    }
+
+    // 升序线性插入至降序队列，避免反复全量 Array.sort
     let pos = topSolutions.length;
     while (pos > 0 && topSolutions[pos - 1].score < sol.score) {
       pos--;
@@ -281,6 +330,7 @@ export function solveSchedules(
     }
     if (topSolutions.length === maxResults) {
       minTopScore = topSolutions[maxResults - 1].score;
+      recomputeTieDiversityState();
     }
   }
 
@@ -307,7 +357,17 @@ export function solveSchedules(
         POPCOUNT_7[curDayMask] * compactWeight;
       const score = Math.round((100 - totalPenalty) * 10) / 10;
 
-      if (topSolutions.length >= maxResults && score <= minTopScore) {
+      if (topSolutions.length >= maxResults) {
+        if (score < minTopScore) return;
+        if (score === minTopScore && !canDiversifyTies) return;
+      }
+
+      const prefixSig = buildCurrentPrefixSig();
+      if (
+        topSolutions.length >= maxResults &&
+        score === minTopScore &&
+        (prefixCountAtMin.get(prefixSig) ?? 0) > 0
+      ) {
         return;
       }
 
@@ -321,6 +381,7 @@ export function solveSchedules(
       insertTopSolution({
         classes: chosenPrepared.map((p) => p.raw),
         score,
+        prefixSig,
         metrics: {
           earlyMorningCount: curEarly,
           eveningCount: curEvening,
@@ -333,6 +394,9 @@ export function solveSchedules(
     }
 
     const { candidates } = preparedGroups[depth];
+    const isLeafDepth = depth === preparedGroups.length - 1;
+    let leafTieAddedForPrefix = 0;
+
     for (let i = 0; i < candidates.length; i++) {
       if (explored >= DEFAULT_MAX_STATES || visitedNodes >= MAX_VISITED_NODES) {
         truncated = true;
@@ -351,18 +415,24 @@ export function solveSchedules(
       const nextCrossCount = curCrossCount + addedCross;
       const nextDayMask = curDayMask | cand.dayMask;
 
-      // 分支限界（Branch-and-Bound）：全部扣分项单调非降，当前部分得分即子树严格上界
+      // 分支限界（Branch-and-Bound）：全部扣分项单调非降，当前部分得分即子树严格上界；
+      // 若同分仍可提升高层课程组合多样性则允许探索新前缀，一旦多样性饱和立即按 <= 剪枝。
       if (topSolutions.length >= maxResults) {
         const upperBoundPenalty =
           nextStaticPenalty +
           nextCrossCount * crossWeight +
           POPCOUNT_7[nextDayMask] * compactWeight;
         const upperBoundScore = Math.round((100 - upperBoundPenalty) * 10) / 10;
-        if (upperBoundScore <= minTopScore) {
+        if (upperBoundScore < minTopScore) {
           continue;
+        }
+        if (upperBoundScore === minTopScore) {
+          if (!canDiversifyTies) continue;
+          if (isLeafDepth && leafTieAddedForPrefix >= 1) continue;
         }
       }
 
+      const beforeTopLen = topSolutions.length;
       applyPlace(grid, cand);
       chosenPrepared.push(cand);
       dfs(
@@ -376,6 +446,10 @@ export function solveSchedules(
       );
       chosenPrepared.pop();
       undoPlace(grid, cand);
+
+      if (isLeafDepth && topSolutions.length >= maxResults && beforeTopLen >= maxResults) {
+        leafTieAddedForPrefix++;
+      }
     }
   }
 
@@ -424,10 +498,14 @@ export function solveSchedules(
     };
   }
 
-  const solutions: SchedulerSolution[] = topSolutions.map((sol, idx) => ({
-    ...sol,
-    id: `sol-${idx + 1}`,
-  }));
+  const solutions: SchedulerSolution[] = topSolutions.map(
+    ({ classes, score, metrics }, idx) => ({
+      id: `sol-${idx + 1}`,
+      classes,
+      score,
+      metrics,
+    }),
+  );
 
   return {
     solutions,

@@ -19,8 +19,11 @@ import { analyzePlan } from '@shared/conflictEngine';
 import { deriveTrainingPlanFromCatalog } from '@shared/demoData';
 import {
   createDefaultWorkspace,
+  flushHotUserToLocalStorage,
+  hasIndexedDbCatalogHint,
   loadWorkspace,
-  saveWorkspaceSplit,
+  loadWorkspaceAsync,
+  saveWorkspaceAsync,
   type CreditGoalConfig,
   type PersistedWorkspace,
   type WorkspaceSaveRefs,
@@ -58,6 +61,9 @@ type LeftTab = 'explorer' | 'plan' | 'selected';
 
 export default function App() {
   const [workspace, setWorkspace] = useState<PersistedWorkspace>(() => loadWorkspace());
+  const [hydratingStorage, setHydratingStorage] = useState<boolean>(() =>
+    hasIndexedDbCatalogHint(),
+  );
   const [leftTab, setLeftTab] = useState<LeftTab>('explorer');
   const [searchKeyword, setSearchKeyword] = useState('');
   const [slotFilter, setSlotFilter] = useState<SlotFilter | null>(null);
@@ -95,37 +101,79 @@ export default function App() {
     };
   }, []);
 
-  // 冷热分片防抖持久化 + pagehide 兜底刷盘 + 配额溢出显式提醒
+  // 冷热混合持久化（IndexedDB 承载大容量目录/跨选池 + localStorage 同步镜像热状态）+ pagehide 兜底刷盘
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
   const saveRefsRef = useRef<WorkspaceSaveRefs>({});
   const quotaWarnedRef = useRef(false);
-  const isFirstSaveRef = useRef(true);
+  const storageHydratedRef = useRef(!hasIndexedDbCatalogHint());
+  const skipNextSaveRef = useRef(true);
+  const userMutatedBeforeHydrateRef = useRef(false);
+
+  // 首屏异步从 IndexedDB 水合大容量目录（支持 10,000+ 双源课程零丢档）
+  useEffect(() => {
+    let cancelled = false;
+    const neededIdb = hasIndexedDbCatalogHint();
+    if (!neededIdb) {
+      saveRefsRef.current = {
+        catalog: workspaceRef.current.catalog,
+        crossSelectCourses: workspaceRef.current.crossSelectCourses,
+      };
+    }
+
+    (async () => {
+      try {
+        const loaded = await loadWorkspaceAsync();
+        if (cancelled) return;
+        if (neededIdb || !userMutatedBeforeHydrateRef.current) {
+          saveRefsRef.current = {
+            catalog: loaded.catalog,
+            crossSelectCourses: loaded.crossSelectCourses,
+          };
+          skipNextSaveRef.current = true;
+          storageHydratedRef.current = true;
+          setWorkspace(loaded);
+        }
+      } finally {
+        if (!cancelled) {
+          storageHydratedRef.current = true;
+          setHydratingStorage(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
-    if (isFirstSaveRef.current) {
-      isFirstSaveRef.current = false;
-      saveRefsRef.current = {
-        catalog: workspace.catalog,
-        crossSelectCourses: workspace.crossSelectCourses,
-      };
+    if (!storageHydratedRef.current) {
+      userMutatedBeforeHydrateRef.current = true;
+      return;
+    }
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
       return;
     }
     const timer = setTimeout(() => {
-      const res = saveWorkspaceSplit(workspaceRef.current, saveRefsRef.current);
-      if (res.quotaExceeded && !quotaWarnedRef.current) {
-        quotaWarnedRef.current = true;
-        showToast('浏览器本地存储空间已满，请前往「导入导出」备份存档或清理冗余跨选课程');
-      } else if (res.ok) {
-        quotaWarnedRef.current = false;
-      }
+      void saveWorkspaceAsync(workspaceRef.current, saveRefsRef.current).then((res) => {
+        if (res.quotaExceeded && !quotaWarnedRef.current) {
+          quotaWarnedRef.current = true;
+          showToast('浏览器本地存储空间已满，请前往「导入导出」备份存档或清理冗余跨选课程');
+        } else if (res.ok) {
+          quotaWarnedRef.current = false;
+        }
+      });
     }, 250);
     return () => clearTimeout(timer);
   }, [workspace, showToast]);
 
   useEffect(() => {
     const flushOnHide = () => {
-      saveWorkspaceSplit(workspaceRef.current, saveRefsRef.current);
+      if (!storageHydratedRef.current) return;
+      flushHotUserToLocalStorage(workspaceRef.current, saveRefsRef.current);
+      void saveWorkspaceAsync(workspaceRef.current, saveRefsRef.current);
     };
     window.addEventListener('pagehide', flushOnHide);
     return () => window.removeEventListener('pagehide', flushOnHide);
@@ -207,6 +255,11 @@ export default function App() {
   const existingCourseIds = useMemo(
     () => new Set(allCourses.map((c) => c.teachingClassId)),
     [allCourses],
+  );
+
+  const crossSelectIdSet = useMemo(
+    () => new Set(workspace.crossSelectCourses.map((c) => c.teachingClassId)),
+    [workspace.crossSelectCourses],
   );
 
   const courseMap = useMemo(() => {
@@ -657,6 +710,14 @@ export default function App() {
 
   const handleDeleteCrossCourse = useCallback(
     (teachingClassId: string) => {
+      const ws = workspaceRef.current;
+      const isLockedInAnyPlan = ws.plans.some((p) =>
+        p.selections.some((s) => s.teachingClassId === teachingClassId && s.locked),
+      );
+      if (isLockedInAnyPlan) {
+        showToast('该跨选课程在某套方案中已锁定，请先解锁后再移出');
+        return;
+      }
       setWorkspace((prev) => ({
         ...prev,
         crossSelectCourses: prev.crossSelectCourses.filter(
@@ -748,6 +809,7 @@ export default function App() {
           season: prev.season,
           showWeekend: prev.showWeekend,
           creditGoal: prev.creditGoal,
+          termStartMonday: prev.termStartMonday,
         };
       });
       setSlotFilter(null);
@@ -879,6 +941,14 @@ export default function App() {
 
   const handleDeleteManualCourse = useCallback(
     (teachingClassId: string) => {
+      const ws = workspaceRef.current;
+      const isLockedInAnyPlan = ws.plans.some((p) =>
+        p.selections.some((s) => s.teachingClassId === teachingClassId && s.locked),
+      );
+      if (isLockedInAnyPlan) {
+        showToast('该自定义课程在某套方案中已锁定，请先解锁后再删除');
+        return;
+      }
       setWorkspace((prev) => ({
         ...prev,
         manualCourses: prev.manualCourses.filter((c) => c.teachingClassId !== teachingClassId),
@@ -978,6 +1048,17 @@ export default function App() {
     setAutoScheduleInitialKeys(keys);
     setAutoScheduleOpen(true);
   }, []);
+
+  if (hydratingStorage) {
+    return (
+      <div className="h-screen w-screen flex items-center justify-center bg-[#F6F8FB]">
+        <div className="px-5 py-4 rounded-2xl bg-white border border-slate-200 shadow-sm text-center space-y-1.5">
+          <div className="text-sm font-bold text-slate-800">正在从本地 IndexedDB 恢复课表工作区...</div>
+          <div className="text-xs text-slate-500">支持万级双源全校课程目录，无需重复同步</div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#F6F8FB]">
@@ -1136,6 +1217,7 @@ export default function App() {
             )}
             inTrainingPlan={trainingPlanKeys.has(inspectClass.courseKey)}
             isLiveConnected={workspace.catalog.source === 'xkfw'}
+            isRemovableCrossCourse={crossSelectIdSet.has(inspectClass.teachingClassId)}
             manualNatureOverride={workspace.natureOverrides[inspectClass.courseKey]}
             manualPoolOverride={workspace.poolOverrides[inspectClass.teachingClassId]}
             onClose={() => setInspectClass(null)}
@@ -1224,6 +1306,10 @@ export default function App() {
                 manualCourses: prev.manualCourses,
                 natureOverrides: prev.natureOverrides,
                 poolOverrides: prev.poolOverrides,
+                season: prev.season,
+                showWeekend: prev.showWeekend,
+                creditGoal: prev.creditGoal,
+                termStartMonday: prev.termStartMonday,
                 trainingPlan: deriveTrainingPlanFromCatalog(snapshot.courses),
               }));
             }}

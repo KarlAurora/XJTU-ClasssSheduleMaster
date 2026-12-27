@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   CopyPlus,
+  Loader2,
   Lock,
   Sparkles,
   Wand2,
@@ -18,7 +19,7 @@ import {
   type SchedulerResult,
   type SchedulerSolution,
 } from '@shared/types';
-import { resolveCourseNature } from '@shared/courseClassification';
+import { formatPeGroupName, resolveCourseNature } from '@shared/courseClassification';
 import { solveSchedules } from '@shared/autoScheduler';
 
 interface AutoSchedulerModalProps {
@@ -53,11 +54,23 @@ export function AutoSchedulerModal({
     maxResults: 6,
   });
   const [result, setResult] = useState<SchedulerResult | null>(null);
+  const [solving, setSolving] = useState(false);
 
   const lockedKeys = useMemo(
     () => new Set(lockedClasses.map((c) => c.courseKey)),
     [lockedClasses],
   );
+
+  // 记录本轮非纯教务来源的体育课程键，避免自动全选教务全校课表的跨年级 体育1~体育4
+  const inStudentPlanPeKeys = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of allCourses) {
+      if (c.classType === 'TYKC' && (c.dataSource !== 'jwxt' || c.isPreselected)) {
+        set.add(c.courseKey);
+      }
+    }
+    return set;
+  }, [allCourses]);
 
   // 所有可供排课器自动挑班的课程组
   const groups = useMemo(() => {
@@ -72,7 +85,9 @@ export function AutoSchedulerModal({
           courseKey: c.courseKey,
           courseNumber: c.courseNumber,
           courseName:
-            c.classType === 'TYKC' ? c.courseName.split('-')[0] || c.courseName : c.courseName,
+            c.classType === 'TYKC'
+              ? formatPeGroupName(c.courseNumber, c.courseName, c.sportName) || c.courseName
+              : c.courseName,
           credit: c.credit,
           classType: c.classType,
           courseTypeName: c.courseTypeName,
@@ -90,14 +105,18 @@ export function AutoSchedulerModal({
     const init = new Set(initialCourseKeys.filter((k) => !lockedKeys.has(k)));
     if (init.size === 0) {
       for (const g of groups) {
-        if (g.classType === 'TJKC' || g.classType === 'TYKC') {
+        if (
+          g.classType === 'TJKC' ||
+          (g.classType === 'TYKC' && inStudentPlanPeKeys.has(g.courseKey))
+        ) {
           init.add(g.courseKey);
         }
       }
     }
     setSelectedKeys(init);
     setResult(null);
-  }, [open, initialCourseKeys, lockedKeys, groups]);
+    setSolving(false);
+  }, [open, initialCourseKeys, lockedKeys, groups, inStudentPlanPeKeys]);
 
   if (!open) return null;
 
@@ -111,9 +130,20 @@ export function AutoSchedulerModal({
   };
 
   const handleSolve = () => {
+    if (solving) return;
     const targetGroups = groups.filter((g) => selectedKeys.has(g.courseKey));
-    const solved = solveSchedules(lockedClasses, targetGroups, prefs);
-    setResult(solved);
+    setSolving(true);
+    // 让出一帧渲染加载状态后再执行回溯搜索，避免高分支组合计算期间按钮无反馈
+    requestAnimationFrame(() => {
+      setTimeout(() => {
+        try {
+          const solved = solveSchedules(lockedClasses, targetGroups, prefs);
+          setResult(solved);
+        } finally {
+          setSolving(false);
+        }
+      }, 0);
+    });
   };
 
   const renderSolutionCard = (sol: SchedulerSolution, idx: number) => {
@@ -379,11 +409,20 @@ export function AutoSchedulerModal({
 
             <button
               onClick={handleSolve}
-              disabled={selectedKeys.size === 0 && lockedClasses.length === 0}
+              disabled={solving || (selectedKeys.size === 0 && lockedClasses.length === 0)}
               className="w-full py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 disabled:opacity-50 text-white text-sm font-semibold shadow-sm transition flex items-center justify-center gap-2 cursor-pointer"
             >
-              <Wand2 className="w-4 h-4" />
-              <span>立即生成无冲突方案</span>
+              {solving ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>正在搜索最优无冲突组合...</span>
+                </>
+              ) : (
+                <>
+                  <Wand2 className="w-4 h-4" />
+                  <span>立即生成无冲突方案</span>
+                </>
+              )}
             </button>
           </div>
 

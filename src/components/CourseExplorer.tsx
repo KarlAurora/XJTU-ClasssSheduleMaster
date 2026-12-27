@@ -35,7 +35,7 @@ import {
   resolveCourseNature,
 } from '@shared/courseClassification';
 import { evaluateCandidateAgainstPlan } from '@shared/conflictEngine';
-import { dayLabel } from '@shared/scheduleParser';
+import { dayLabel, weeksToMask } from '@shared/scheduleParser';
 
 export interface SlotFilter {
   dayOfWeek: number;
@@ -95,6 +95,28 @@ const NATURE_TABS: Array<{ key: NatureFilter; label: string }> = [
 ];
 
 const WINDOW_STEP = 60;
+const GROUP_CLASS_WINDOW = 40;
+
+interface FastCourseSlot {
+  cellIdx: number;
+  weekMask: number;
+}
+
+function buildFastCourseSlots(cls: CourseClass): FastCourseSlot[] {
+  const slots: FastCourseSlot[] = [];
+  for (const s of cls.sessions) {
+    if (s.dayOfWeek < 1 || s.dayOfWeek > 7) continue;
+    const weekMask = weeksToMask(s.weeks);
+    if (weekMask === 0) continue;
+    const dayOffset = (s.dayOfWeek - 1) * 11;
+    for (let p = s.startPeriod; p <= s.endPeriod; p++) {
+      if (p >= 1 && p <= 11) {
+        slots.push({ cellIdx: dayOffset + (p - 1), weekMask });
+      }
+    }
+  }
+  return slots;
+}
 
 export const CourseExplorer = memo(function CourseExplorer({
   allCourses,
@@ -119,13 +141,14 @@ export const CourseExplorer = memo(function CourseExplorer({
   const [campusFilter, setCampusFilter] = useState<string>('ALL');
   const [onlyConflictFree, setOnlyConflictFree] = useState(false);
   const [expandOverrides, setExpandOverrides] = useState<Record<string, boolean>>({});
+  const [groupClassLimits, setGroupClassLimits] = useState<Record<string, number>>({});
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState(WINDOW_STEP);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
 
   const deferredKeyword = useDeferredValue(searchKeyword);
 
-  // 预构建课程检索与性质索引：仅在 allCourses 变化时运行一次，消除每次按键的重复分类与字符串拼接
+  // 预构建课程检索、性质与紧凑位掩码节次索引：仅在 allCourses 变化时运行一次
   const indexedCourses = useMemo(
     () =>
       allCourses.map((c) => {
@@ -148,7 +171,7 @@ export const CourseExplorer = memo(function CourseExplorer({
         ]
           .join(' ')
           .toLowerCase();
-        return { course: c, nature, searchText };
+        return { course: c, nature, searchText, slots: buildFastCourseSlots(c) };
       }),
     [allCourses],
   );
@@ -157,6 +180,35 @@ export const CourseExplorer = memo(function CourseExplorer({
     () => new Set(selectedClasses.map((s) => s.teachingClassId)),
     [selectedClasses],
   );
+
+  // 预计算当前已选课表的 7×11 位掩码网格（及按 courseKey 豁免同门换班的扣除网格），令万级课程无冲突筛选 < 1ms 零分配
+  const selectedOccupancy = useMemo(() => {
+    const totalGrid = new Int32Array(77);
+    const selectedKeys = new Set<string>();
+    const perClassSlots = selectedClasses.map((cls) => {
+      selectedKeys.add(cls.courseKey);
+      const slots = buildFastCourseSlots(cls);
+      for (let i = 0; i < slots.length; i++) {
+        totalGrid[slots[i].cellIdx] |= slots[i].weekMask;
+      }
+      return { courseKey: cls.courseKey, slots };
+    });
+
+    const gridExcludingKey = new Map<string, Int32Array>();
+    for (const excludedKey of selectedKeys) {
+      const subGrid = new Int32Array(77);
+      for (let i = 0; i < perClassSlots.length; i++) {
+        const item = perClassSlots[i];
+        if (item.courseKey === excludedKey) continue;
+        for (let j = 0; j < item.slots.length; j++) {
+          subGrid[item.slots[j].cellIdx] |= item.slots[j].weekMask;
+        }
+      }
+      gridExcludingKey.set(excludedKey, subGrid);
+    }
+
+    return { totalGrid, gridExcludingKey };
+  }, [selectedClasses]);
 
   // 统计各分类课程数
   const poolCounts = useMemo(() => {
@@ -268,9 +320,18 @@ export const CourseExplorer = memo(function CourseExplorer({
         continue;
       }
 
-      if (onlyConflictFree) {
-        const evalRes = evaluateCandidateAgainstPlan(c, selectedClasses, true);
-        if (!evalRes.isSelected && evalRes.conflictsWith.length > 0) {
+      if (onlyConflictFree && !selectedIdSet.has(c.teachingClassId)) {
+        const checkGrid =
+          selectedOccupancy.gridExcludingKey.get(c.courseKey) ?? selectedOccupancy.totalGrid;
+        let hasOverlap = false;
+        const slots = item.slots;
+        for (let i = 0; i < slots.length; i++) {
+          if ((checkGrid[slots[i].cellIdx] & slots[i].weekMask) !== 0) {
+            hasOverlap = true;
+            break;
+          }
+        }
+        if (hasOverlap) {
           continue;
         }
       }
@@ -382,7 +443,8 @@ export const CourseExplorer = memo(function CourseExplorer({
     slotFilter,
     deferredKeyword,
     onlyConflictFree,
-    selectedClasses,
+    selectedIdSet,
+    selectedOccupancy,
   ]);
 
   // 筛选条件变化时重置渐进渲染窗口，避免一次性挂载上千课程组 DOM
@@ -399,9 +461,10 @@ export const CourseExplorer = memo(function CourseExplorer({
     allCourses,
   ]);
 
-  // 切换选课池、专项或搜索条件时重置手动展开状态，避免旧展开状态残留
+  // 切换选课池、专项或搜索条件时重置手动展开状态与大组分页上限，避免旧展开状态残留
   useEffect(() => {
     setExpandOverrides({});
+    setGroupClassLimits({});
   }, [poolFilter, sportFilter, deferredKeyword, slotFilter]);
 
   useEffect(() => {
@@ -841,10 +904,17 @@ export const CourseExplorer = memo(function CourseExplorer({
                   </button>
                 </div>
 
-                {/* 展开的教学班列表 */}
-                {isExpanded && (
+                {/* 展开的教学班列表（大组如体育1-4 渐进分页挂载，消除百级卡片瞬间卡顿） */}
+                {isExpanded && (() => {
+                  const classLimit = groupClassLimits[group.courseKey] ?? GROUP_CLASS_WINDOW;
+                  const displayedClasses =
+                    group.classes.length > classLimit
+                      ? group.classes.slice(0, classLimit)
+                      : group.classes;
+                  const remainingClasses = group.classes.length - displayedClasses.length;
+                  return (
                   <div className="border-t border-slate-100 divide-y divide-slate-100 bg-slate-50/40">
-                    {group.classes.map((cls) => {
+                    {displayedClasses.map((cls) => {
                       const clsPoolMeta = COURSE_POOL_META[cls.classType];
                       const evalRes = evaluateCandidateAgainstPlan(cls, selectedClasses, true);
                       const isSelected = evalRes.isSelected;
@@ -1028,8 +1098,26 @@ export const CourseExplorer = memo(function CourseExplorer({
                         </div>
                       );
                     })}
+                    {remainingClasses > 0 && (
+                      <div className="px-3 py-2 text-center bg-white/80">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setGroupClassLimits((prev) => ({
+                              ...prev,
+                              [group.courseKey]: classLimit + GROUP_CLASS_WINDOW,
+                            }));
+                          }}
+                          className="px-3 py-1 rounded-md text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200/80 transition cursor-pointer"
+                        >
+                          已展示 {displayedClasses.length} / {group.classes.length} 个教学班 · 展开更多（剩余 {remainingClasses} 个）
+                        </button>
+                      </div>
+                    )}
                   </div>
-                )}
+                  );
+                })()}
               </div>
             );
           })}

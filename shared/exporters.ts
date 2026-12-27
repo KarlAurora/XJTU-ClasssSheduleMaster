@@ -44,12 +44,41 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
+const utf8Encoder = new TextEncoder();
+
 function escapeICS(text: string): string {
   return text
     .replace(/\\/g, '\\\\')
     .replace(/;/g, '\\;')
     .replace(/,/g, '\\,')
-    .replace(/\r?\n/g, '\\n');
+    .replace(/\r\n|\r|\n/g, '\\n');
+}
+
+/**
+ * RFC 5545 Section 3.1 行折叠：单行不超过 75 UTF-8 字节，按完整 Unicode 码点安全切分，
+ * 避免拆断多字节中文字符，折行以 CRLF + 单空格续接。
+ */
+function foldICSLine(line: string, maxOctets = 75): string {
+  if (utf8Encoder.encode(line).length <= maxOctets) return line;
+  const out: string[] = [];
+  let current = '';
+  let currentBytes = 0;
+  let limit = maxOctets;
+
+  for (const ch of line) {
+    const chBytes = utf8Encoder.encode(ch).length;
+    if (currentBytes + chBytes > limit && current.length > 0) {
+      out.push(current);
+      current = ` ${ch}`;
+      currentBytes = 1 + chBytes;
+      limit = maxOctets;
+    } else {
+      current += ch;
+      currentBytes += chBytes;
+    }
+  }
+  if (current) out.push(current);
+  return out.join('\r\n');
 }
 
 function sanitizeICSIdentifier(text: string): string {
@@ -93,6 +122,16 @@ export function exportToICS(
     'METHOD:PUBLISH',
     `X-WR-CALNAME:${escapeICS(planName)}`,
     'X-WR-TIMEZONE:Asia/Shanghai',
+    'BEGIN:VTIMEZONE',
+    'TZID:Asia/Shanghai',
+    'X-LIC-LOCATION:Asia/Shanghai',
+    'BEGIN:STANDARD',
+    'TZOFFSETFROM:+0800',
+    'TZOFFSETTO:+0800',
+    'TZNAME:CST',
+    'DTSTART:19700101T000000',
+    'END:STANDARD',
+    'END:VTIMEZONE',
   ];
 
   let seq = 0;
@@ -134,7 +173,7 @@ export function exportToICS(
   }
 
   lines.push('END:VCALENDAR');
-  return lines.join('\r\n');
+  return lines.map((line) => foldICSLine(line)).join('\r\n');
 }
 
 export interface CourseGeniusConfig {
@@ -191,23 +230,42 @@ export function exportToCourseGeniusConfig(
 }
 
 /**
- * 脱敏导出课程池快照：移除学号、个人已选列表及预置标记，安全分享给同学。
+ * 脱敏导出课程池快照：移除学号、个人已选列表、预置标记以及因本人行政班自动推导产生的指纹文案，安全分享给同学。
  */
 export function sanitizeSnapshotForSharing(snapshot: CatalogSnapshot): CatalogSnapshot {
   return {
     ...snapshot,
     studentCode: undefined,
     selectedIds: [],
-    courses: snapshot.courses.map((c) => ({
-      ...c,
-      isPreselected: false,
-    })),
+    courses: snapshot.courses.map((c) => {
+      const sanitizedTypeName =
+        c.courseTypeName === '方案内跨选（面向本班）' ? '方案内跨选' : c.courseTypeName;
+      let sanitizedRemark = c.remark;
+      if (sanitizedRemark && sanitizedRemark.includes('面向本行政班')) {
+        sanitizedRemark =
+          sanitizedRemark
+            .split(' · ')
+            .filter((part) => !part.includes('面向本行政班'))
+            .join(' · ')
+            .trim() || undefined;
+      }
+      return {
+        ...c,
+        courseTypeName: sanitizedTypeName,
+        remark: sanitizedRemark,
+        isPreselected: false,
+      };
+    }),
   };
 }
 
 function asSafeStr(v: unknown, maxLen: number): string {
   if (typeof v !== 'string') return '';
-  return v.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').trim().slice(0, maxLen);
+  return v
+    .replace(/\r\n|\r/g, ' ')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .trim()
+    .slice(0, maxLen);
 }
 
 function asSafeOptNumber(v: unknown, min: number, max: number): number | undefined {

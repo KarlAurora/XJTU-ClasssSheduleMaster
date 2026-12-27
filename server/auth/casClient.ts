@@ -184,6 +184,22 @@ export class XjtuCasSession {
   private accountChoiceExecution = '';
   private accountChoices: AccountChoice[] = [];
 
+  // Singleflight 并发去重槽（绑定会话 epoch，防止并发请求触发多次探测或 register.do 互顶 Token）
+  private xkfwAliveInFlight: { epoch: number; promise: Promise<boolean> } | null = null;
+  private jwxtAliveInFlight: { epoch: number; promise: Promise<boolean> } | null = null;
+  private jwxtSsoInFlight: {
+    epoch: number;
+    promise: Promise<{ ready: boolean; needsSafetyVerify: boolean }>;
+  } | null = null;
+  private reloginInFlight: { epoch: number; promise: Promise<boolean> } | null = null;
+
+  private clearInFlightLocks(): void {
+    this.xkfwAliveInFlight = null;
+    this.jwxtAliveInFlight = null;
+    this.jwxtSsoInFlight = null;
+    this.reloginInFlight = null;
+  }
+
   public get currentEpoch(): number {
     return this.epoch;
   }
@@ -214,6 +230,7 @@ export class XjtuCasSession {
 
   public logout(): void {
     this.epoch++;
+    this.clearInFlightLocks();
     this.http.reset();
     this.account = '';
     this.clearPendingPassword();
@@ -323,30 +340,45 @@ export class XjtuCasSession {
       return true;
     }
     const opEpoch = this.epoch;
-    try {
-      const url = `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/publicinfo/dictionary.do?timestamp=${Date.now()}`;
-      const resp = await this.http.request(url, {
-        headers: { Token: this.token },
-      });
-      if (this.epoch !== opEpoch) return false;
-      if (resp.finalUrl.includes('login.xjtu.edu.cn') || resp.finalUrl.includes('/cas/')) {
-        this.lastXkfwAliveAt = 0;
-        return false;
-      }
-      if (resp.status !== 200) {
-        this.lastXkfwAliveAt = 0;
-        return false;
-      }
-      const j = JSON.parse(resp.bodyText) as {
-        data?: { dictionaryList?: { XQ?: Array<{ code: string }> } };
-      };
-      const ok = Boolean(j?.data?.dictionaryList?.XQ && j.data.dictionaryList.XQ.length > 0);
-      this.lastXkfwAliveAt = ok ? Date.now() : 0;
-      return ok;
-    } catch {
-      if (this.epoch === opEpoch) this.lastXkfwAliveAt = 0;
-      return false;
+    if (this.xkfwAliveInFlight && this.xkfwAliveInFlight.epoch === opEpoch) {
+      return this.xkfwAliveInFlight.promise;
     }
+
+    let entry: { epoch: number; promise: Promise<boolean> } | null = null;
+    const promise = (async () => {
+      try {
+        const url = `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/publicinfo/dictionary.do?timestamp=${Date.now()}`;
+        const resp = await this.http.request(url, {
+          headers: { Token: this.token },
+        });
+        if (this.epoch !== opEpoch) return false;
+        if (resp.finalUrl.includes('login.xjtu.edu.cn') || resp.finalUrl.includes('/cas/')) {
+          this.lastXkfwAliveAt = 0;
+          return false;
+        }
+        if (resp.status !== 200) {
+          this.lastXkfwAliveAt = 0;
+          return false;
+        }
+        const j = JSON.parse(resp.bodyText) as {
+          data?: { dictionaryList?: { XQ?: Array<{ code: string }> } };
+        };
+        const ok = Boolean(j?.data?.dictionaryList?.XQ && j.data.dictionaryList.XQ.length > 0);
+        this.lastXkfwAliveAt = ok ? Date.now() : 0;
+        return ok;
+      } catch {
+        if (this.epoch === opEpoch) this.lastXkfwAliveAt = 0;
+        return false;
+      } finally {
+        if (this.xkfwAliveInFlight === entry) {
+          this.xkfwAliveInFlight = null;
+        }
+      }
+    })();
+
+    entry = { epoch: opEpoch, promise };
+    this.xkfwAliveInFlight = entry;
+    return promise;
   }
 
   public async isJwxtAlive(forceCheck = false): Promise<boolean> {
@@ -354,41 +386,57 @@ export class XjtuCasSession {
       return true;
     }
     const opEpoch = this.epoch;
-    try {
-      const resp = await this.http.request(
-        `${JWXT_BASE_URL}/jwapp/sys/homeapp/api/home/currentUser.do`,
-        {
-          method: 'GET',
-          headers: {
-            Referer: `${JWXT_BASE_URL}/jwapp/sys/homeapp/home/index.html?av=&contextPath=/jwapp`,
-          },
-          timeoutMs: 10000,
-        },
-      );
-      if (this.epoch !== opEpoch) return false;
-      if (resp.status !== 200 || resp.finalUrl.includes('login.xjtu.edu.cn')) {
-        this.jwxtLoggedIn = false;
-        this.lastJwxtAliveAt = 0;
-        return false;
-      }
-      const j = JSON.parse(resp.bodyText) as {
-        code?: string | number;
-        datas?: { userId?: string; userName?: string };
-      };
-      const ok = (j.code === '0' || j.code === 0) && Boolean(j.datas && typeof j.datas === 'object');
-      this.jwxtLoggedIn = ok;
-      this.lastJwxtAliveAt = ok ? Date.now() : 0;
-      if (ok && !this.studentCode && j.datas?.userId) {
-        this.studentCode = String(j.datas.userId).trim();
-      }
-      return ok;
-    } catch {
-      if (this.epoch === opEpoch) {
-        this.jwxtLoggedIn = false;
-        this.lastJwxtAliveAt = 0;
-      }
-      return false;
+    if (this.jwxtAliveInFlight && this.jwxtAliveInFlight.epoch === opEpoch) {
+      return this.jwxtAliveInFlight.promise;
     }
+
+    let entry: { epoch: number; promise: Promise<boolean> } | null = null;
+    const promise = (async () => {
+      try {
+        const resp = await this.http.request(
+          `${JWXT_BASE_URL}/jwapp/sys/homeapp/api/home/currentUser.do`,
+          {
+            method: 'GET',
+            headers: {
+              Referer: `${JWXT_BASE_URL}/jwapp/sys/homeapp/home/index.html?av=&contextPath=/jwapp`,
+            },
+            timeoutMs: 10000,
+          },
+        );
+        if (this.epoch !== opEpoch) return false;
+        if (resp.status !== 200 || resp.finalUrl.includes('login.xjtu.edu.cn')) {
+          this.jwxtLoggedIn = false;
+          this.lastJwxtAliveAt = 0;
+          return false;
+        }
+        const j = JSON.parse(resp.bodyText) as {
+          code?: string | number;
+          datas?: { userId?: string; userName?: string };
+        };
+        const ok =
+          (j.code === '0' || j.code === 0) && Boolean(j.datas && typeof j.datas === 'object');
+        this.jwxtLoggedIn = ok;
+        this.lastJwxtAliveAt = ok ? Date.now() : 0;
+        if (ok && !this.studentCode && j.datas?.userId) {
+          this.studentCode = String(j.datas.userId).trim();
+        }
+        return ok;
+      } catch {
+        if (this.epoch === opEpoch) {
+          this.jwxtLoggedIn = false;
+          this.lastJwxtAliveAt = 0;
+        }
+        return false;
+      } finally {
+        if (this.jwxtAliveInFlight === entry) {
+          this.jwxtAliveInFlight = null;
+        }
+      }
+    })();
+
+    entry = { epoch: opEpoch, promise };
+    this.jwxtAliveInFlight = entry;
+    return promise;
   }
 
   /**
@@ -409,81 +457,117 @@ export class XjtuCasSession {
     }
 
     const opEpoch = this.epoch;
-    try {
-      const resp = await this.http.request(JWXT_HOME_URL, {
-        method: 'GET',
-        timeoutMs: 15000,
-      });
-      if (this.epoch !== opEpoch) {
-        return { ready: false, needsSafetyVerify: false };
-      }
-
-      const sv = this.captureSafetyVerify(resp.finalUrl, resp.bodyText, 'jwxt');
-      if (sv) {
-        this.jwxtLoggedIn = false;
-        this.lastJwxtAliveAt = 0;
-        return { ready: false, needsSafetyVerify: true };
-      }
-
-      if (resp.finalUrl.includes('login.xjtu.edu.cn') || resp.finalUrl.includes('/cas/')) {
-        this.jwxtLoggedIn = false;
-        this.lastJwxtAliveAt = 0;
-        return { ready: false, needsSafetyVerify: false };
-      }
-
-      const alive = await this.isJwxtAlive(true);
-      if (this.epoch !== opEpoch) {
-        return { ready: false, needsSafetyVerify: false };
-      }
-      if (alive) {
-        this.jwxtNeedsSafetyVerify = false;
-        return { ready: true, needsSafetyVerify: false };
-      }
-      // 某些时段 currentUser.do 结构变化但已成功落地 jwxt 首页：按最终 URL 兜底
-      if (resp.status === 200 && resp.finalUrl.startsWith(JWXT_BASE_URL)) {
-        this.jwxtLoggedIn = true;
-        this.jwxtNeedsSafetyVerify = false;
-        this.lastJwxtAliveAt = Date.now();
-        return { ready: true, needsSafetyVerify: false };
-      }
-      return { ready: false, needsSafetyVerify: false };
-    } catch {
-      if (this.epoch === opEpoch) {
-        this.jwxtLoggedIn = false;
-        this.lastJwxtAliveAt = 0;
-      }
-      return { ready: false, needsSafetyVerify: false };
+    if (this.jwxtSsoInFlight && this.jwxtSsoInFlight.epoch === opEpoch) {
+      return this.jwxtSsoInFlight.promise;
     }
+
+    let entry: {
+      epoch: number;
+      promise: Promise<{ ready: boolean; needsSafetyVerify: boolean }>;
+    } | null = null;
+    const promise = (async () => {
+      try {
+        const resp = await this.http.request(JWXT_HOME_URL, {
+          method: 'GET',
+          timeoutMs: 15000,
+        });
+        if (this.epoch !== opEpoch) {
+          return { ready: false, needsSafetyVerify: false };
+        }
+
+        const sv = this.captureSafetyVerify(resp.finalUrl, resp.bodyText, 'jwxt');
+        if (sv) {
+          this.jwxtLoggedIn = false;
+          this.lastJwxtAliveAt = 0;
+          return { ready: false, needsSafetyVerify: true };
+        }
+
+        if (resp.finalUrl.includes('login.xjtu.edu.cn') || resp.finalUrl.includes('/cas/')) {
+          this.jwxtLoggedIn = false;
+          this.lastJwxtAliveAt = 0;
+          return { ready: false, needsSafetyVerify: false };
+        }
+
+        const alive = await this.isJwxtAlive(true);
+        if (this.epoch !== opEpoch) {
+          return { ready: false, needsSafetyVerify: false };
+        }
+        if (alive) {
+          this.jwxtNeedsSafetyVerify = false;
+          return { ready: true, needsSafetyVerify: false };
+        }
+        // 某些时段 currentUser.do 结构变化但已成功落地 jwxt 首页：按最终 URL 兜底
+        if (resp.status === 200 && resp.finalUrl.startsWith(JWXT_BASE_URL)) {
+          this.jwxtLoggedIn = true;
+          this.jwxtNeedsSafetyVerify = false;
+          this.lastJwxtAliveAt = Date.now();
+          return { ready: true, needsSafetyVerify: false };
+        }
+        return { ready: false, needsSafetyVerify: false };
+      } catch {
+        if (this.epoch === opEpoch) {
+          this.jwxtLoggedIn = false;
+          this.lastJwxtAliveAt = 0;
+        }
+        return { ready: false, needsSafetyVerify: false };
+      } finally {
+        if (this.jwxtSsoInFlight === entry) {
+          this.jwxtSsoInFlight = null;
+        }
+      }
+    })();
+
+    entry = { epoch: opEpoch, promise };
+    this.jwxtSsoInFlight = entry;
+    return promise;
   }
 
   public async reloginIfNeeded(): Promise<boolean> {
-    if (await this.isSessionAlive(true)) return true;
     const opEpoch = this.epoch;
-    // 1. 先尝试直接用现有 cookie 调用 register.do 续期
-    try {
-      await this.doRegister(this.studentCode || 'null', opEpoch);
-      if (this.epoch !== opEpoch) return false;
-      if (await this.isSessionAlive(true)) return true;
-    } catch {
-      if (this.epoch !== opEpoch) return false;
+    if (this.reloginInFlight && this.reloginInFlight.epoch === opEpoch) {
+      return this.reloginInFlight.promise;
     }
-    // 2. 尝试通过 CAS TGC Cookie 静默 SSO 重建 xkfw 会话（不依赖内存明文密码）
-    try {
-      const ssoResp = await this.http.request(XKFW_BASE_URL, { method: 'GET' });
-      if (this.epoch !== opEpoch) return false;
-      if (
-        !ssoResp.finalUrl.includes('login.xjtu.edu.cn') &&
-        ssoResp.finalUrl.includes('xkfw.xjtu.edu.cn')
-      ) {
-        const emp = extractEmployeeNoFromChain(ssoResp.redirectChain);
-        await this.doRegister(emp, opEpoch);
-        if (this.epoch !== opEpoch) return false;
+
+    let entry: { epoch: number; promise: Promise<boolean> } | null = null;
+    const promise = (async () => {
+      try {
         if (await this.isSessionAlive(true)) return true;
+        if (this.epoch !== opEpoch) return false;
+        // 1. 先尝试直接用现有 cookie 调用 register.do 续期
+        try {
+          await this.doRegister(this.studentCode || 'null', opEpoch);
+          if (this.epoch !== opEpoch) return false;
+          if (await this.isSessionAlive(true)) return true;
+        } catch {
+          if (this.epoch !== opEpoch) return false;
+        }
+        // 2. 尝试通过 CAS TGC Cookie 静默 SSO 重建 xkfw 会话（不依赖内存明文密码）
+        try {
+          const ssoResp = await this.http.request(XKFW_BASE_URL, { method: 'GET' });
+          if (this.epoch !== opEpoch) return false;
+          if (
+            !ssoResp.finalUrl.includes('login.xjtu.edu.cn') &&
+            ssoResp.finalUrl.includes('xkfw.xjtu.edu.cn')
+          ) {
+            const emp = extractEmployeeNoFromChain(ssoResp.redirectChain);
+            await this.doRegister(emp, opEpoch);
+            if (this.epoch !== opEpoch) return false;
+            if (await this.isSessionAlive(true)) return true;
+          }
+        } catch {
+          // fall through
+        }
+        return false;
+      } finally {
+        if (this.reloginInFlight === entry) {
+          this.reloginInFlight = null;
+        }
       }
-    } catch {
-      // fall through
-    }
-    return false;
+    })();
+
+    entry = { epoch: opEpoch, promise };
+    this.reloginInFlight = entry;
+    return promise;
   }
 
   public async login(
@@ -496,6 +580,7 @@ export class XjtuCasSession {
     if (!isCaptchaRetry) {
       // 新登录会话：递增代际号并中止任何残留飞行请求，重置 cookie jar 与失败计数
       this.epoch++;
+      this.clearInFlightLocks();
       this.http.reset();
       this.token = '';
       this.jwxtLoggedIn = false;
@@ -508,7 +593,8 @@ export class XjtuCasSession {
     const opEpoch = this.epoch;
 
     this.account = account.trim();
-    this.setPendingPassword(password);
+    // 最小化内存暴露：默认不缓存明文密码，仅在 detectMFA 确认进入标准 MFA 流程时短暂暂存
+    this.clearPendingPassword();
     this.loginTarget = target;
 
     const entryUrl = target === 'jwxt' ? JWXT_HOME_URL : XKFW_BASE_URL;
@@ -535,6 +621,7 @@ export class XjtuCasSession {
         if (mfaDetect) {
           mfaState = mfaDetect.state;
           if (mfaDetect.need) {
+            this.setPendingPassword(password);
             this.pendingMFAState = mfaState;
             this.currentMFA = {
               type: 'securephone',
@@ -586,6 +673,7 @@ export class XjtuCasSession {
         if (mfaDetect) {
           mfaState = mfaDetect.state;
           if (mfaDetect.need) {
+            this.setPendingPassword(password);
             this.pendingMFAState = mfaState;
             this.currentMFA = {
               type: 'securephone',
@@ -659,8 +747,12 @@ export class XjtuCasSession {
     }
 
     const rawAttest = (j.data.attestServerUrl || `${CAS_BASE_URL}/attest`).replace(/\/+$/, '');
-    // 防 SSRF：校验远端返回的 attestServerUrl 必须为西交官方 HTTPS 域
-    assertSafeXjtuUrl(new URL(rawAttest), 'GET');
+    // 防 SSRF 与路径污染：校验远端返回的 attestServerUrl 必须为纯净西交官方 HTTPS 基址（无 query/hash）
+    const parsedAttest = new URL(rawAttest);
+    assertSafeXjtuUrl(parsedAttest, 'GET');
+    if (parsedAttest.search || parsedAttest.hash) {
+      throw new Error('安全拦截：MFA 认证服务地址包含非法查询或片段参数');
+    }
 
     this.currentMFA = {
       type: method,
@@ -717,10 +809,15 @@ export class XjtuCasSession {
     }
     const opEpoch = this.epoch;
     const url = `${this.currentMFA.attestServerUrl}/api/guard/${this.currentMFA.type}/valid`;
-    const resp = await this.http.request(url, {
-      method: 'POST',
-      json: { gid: this.currentMFA.gid, code: code.trim() },
-    });
+    let resp;
+    try {
+      resp = await this.http.request(url, {
+        method: 'POST',
+        json: { gid: this.currentMFA.gid, code: code.trim() },
+      });
+    } catch (err) {
+      return { error: `校验动态验证码请求失败：${sanitizeErrorMessage(err)}` };
+    }
     if (this.epoch !== opEpoch) {
       return { error: '会话已被重置，请重新登录' };
     }
@@ -765,18 +862,28 @@ export class XjtuCasSession {
     const picked =
       this.accountChoices.find((c) => c.name.includes(keyword)) ?? this.accountChoices[0];
 
-    const resp = await this.http.request(`${CAS_BASE_URL}/cas/login`, {
-      method: 'POST',
-      form: {
-        execution: this.accountChoiceExecution,
-        _eventId: 'submit',
-        geolocation: '',
-        fpVisitorId: this.fpVisitorId,
-        trustAgent: 'true',
-        username: picked.label,
-        useDefault: 'false',
-      },
-    });
+    let resp;
+    try {
+      resp = await this.http.request(`${CAS_BASE_URL}/cas/login`, {
+        method: 'POST',
+        form: {
+          execution: this.accountChoiceExecution,
+          _eventId: 'submit',
+          geolocation: '',
+          fpVisitorId: this.fpVisitorId,
+          trustAgent: 'true',
+          username: picked.label,
+          useDefault: 'false',
+        },
+      });
+    } catch (err) {
+      if (this.epoch === opEpoch) {
+        this.accountChoiceExecution = '';
+        this.accountChoices = [];
+        this.clearPendingPassword();
+      }
+      return { error: `账户身份选择请求失败：${sanitizeErrorMessage(err)}` };
+    }
     if (this.epoch !== opEpoch) {
       return { error: '会话已被重置，请重新登录' };
     }
@@ -953,6 +1060,8 @@ export class XjtuCasSession {
     }
     this.assertEpoch(opEpoch);
     const encPwd = encryptCasPassword(this.pubKeyPem, pendingPwd);
+    // 读后即焚：密文生成后立即从内存清零明文密码，不再滞留至表单响应返回
+    this.clearPendingPassword();
 
     return this.postCASForm(
       casURL,

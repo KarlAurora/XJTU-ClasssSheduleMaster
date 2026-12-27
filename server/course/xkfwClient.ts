@@ -30,6 +30,8 @@ interface PoolEndpointAttempt {
   endpoint: string;
   isPublicCourse: boolean;
   isMajor: string;
+  /** 非专属体育回退端点需严格按课程特征校验体育课，禁止把普通公选/主修课误标为 TYKC */
+  strictVerifyPe?: boolean;
 }
 
 const POOL_QUERY_CONFIGS: Record<Exclude<CoursePoolType, 'MANUAL'>, PoolQueryConfig> = {
@@ -43,11 +45,11 @@ const POOL_QUERY_CONFIGS: Record<Exclude<CoursePoolType, 'MANUAL'>, PoolQueryCon
 // 西交及金智 xsxkapp 不同批次/部署下，TYKC（体育选课）可能位于 programCourse.do、publicCourse.do、
 // recommendedCourse.do 或 sportCourse.do；主端点返回空时自动按序温和探测，主端点命中时零额外请求。
 const TYKC_ENDPOINT_ATTEMPTS: PoolEndpointAttempt[] = [
-  { endpoint: 'programCourse.do', isPublicCourse: false, isMajor: '1' },
-  { endpoint: 'publicCourse.do', isPublicCourse: true, isMajor: '1' },
-  { endpoint: 'recommendedCourse.do', isPublicCourse: false, isMajor: '1' },
-  { endpoint: 'sportCourse.do', isPublicCourse: false, isMajor: '1' },
-  { endpoint: 'programCourse.do', isPublicCourse: false, isMajor: '0' },
+  { endpoint: 'programCourse.do', isPublicCourse: false, isMajor: '1', strictVerifyPe: false },
+  { endpoint: 'publicCourse.do', isPublicCourse: true, isMajor: '1', strictVerifyPe: true },
+  { endpoint: 'recommendedCourse.do', isPublicCourse: false, isMajor: '1', strictVerifyPe: true },
+  { endpoint: 'sportCourse.do', isPublicCourse: false, isMajor: '1', strictVerifyPe: false },
+  { endpoint: 'programCourse.do', isPublicCourse: false, isMajor: '0', strictVerifyPe: true },
 ];
 
 const ALL_POOLS: Array<Exclude<CoursePoolType, 'MANUAL'>> = [
@@ -335,6 +337,7 @@ export function normalizeXkfwRecords(
   campusMap: Map<string, string>,
   defaultCampus: string,
   dictMaps?: Map<string, Map<string, string>>,
+  strictVerifyPe = false,
 ): CourseClass[] {
   if (!Array.isArray(rawDataList)) return [];
 
@@ -399,7 +402,7 @@ export function normalizeXkfwRecords(
         false,
       );
       const isPeCourse = isPhysicalEducationCourse({
-        classType,
+        classType: strictVerifyPe ? undefined : classType,
         courseNumber: resolvedCourseNumber,
         courseName: rawName,
         departmentName,
@@ -410,6 +413,11 @@ export function normalizeXkfwRecords(
         publicCourseTypeName: hints.publicCourseTypeName,
         isPublicElective: isFlatPublicStyle,
       });
+
+      // 当处于 TYKC 通用端点回退探测模式时，严格丢弃未经体育特征确认的非体育课程，杜绝污染
+      if (strictVerifyPe && classType === 'TYKC' && !isPeCourse) {
+        continue;
+      }
 
       const effectiveClassType: Exclude<CoursePoolType, 'MANUAL'> = isPeCourse ? 'TYKC' : classType;
       const sportName =
@@ -675,6 +683,7 @@ export class XkfwReadOnlyClient {
   private batchTypeMap = new Map<string, string>();
   private batchNameMap = new Map<string, string>();
   private poolCache = new Map<string, CourseClass[]>();
+  private poolInFlight = new Map<string, { epoch: number; promise: Promise<CourseClass[]> }>();
   private studentProfile: StudentProfileHints = {};
   private syncInFlight = false;
 
@@ -690,6 +699,7 @@ export class XkfwReadOnlyClient {
 
   public clearCache(): void {
     this.poolCache.clear();
+    this.poolInFlight.clear();
     this.dictionaryMaps.clear();
     this.studentProfile = {};
   }
@@ -936,13 +946,34 @@ export class XkfwReadOnlyClient {
 
     let courses = !forceRefresh ? this.poolCache.get(cacheKey) : undefined;
     if (!courses) {
-      courses = await this.fetchAllPages(classType, targetCampus, opEpoch);
-      if (this.cas.currentEpoch === opEpoch) {
-        this.poolCache.set(cacheKey, courses);
+      const existingFlight = this.poolInFlight.get(cacheKey);
+      if (existingFlight && existingFlight.epoch === opEpoch) {
+        courses = await existingFlight.promise;
+      } else {
+        let entry: { epoch: number; promise: Promise<CourseClass[]> } | null = null;
+        const promise = (async () => {
+          try {
+            return await this.fetchAllPages(classType, targetCampus, opEpoch);
+          } finally {
+            if (this.poolInFlight.get(cacheKey) === entry) {
+              this.poolInFlight.delete(cacheKey);
+            }
+          }
+        })();
+        entry = { epoch: opEpoch, promise };
+        this.poolInFlight.set(cacheKey, entry);
+        courses = await promise;
+        if (this.cas.currentEpoch === opEpoch) {
+          if (this.poolCache.size >= 30 && !this.poolCache.has(cacheKey)) {
+            const oldestKey = this.poolCache.keys().next().value;
+            if (oldestKey !== undefined) this.poolCache.delete(oldestKey);
+          }
+          this.poolCache.set(cacheKey, courses);
+        }
       }
     }
 
-    if (!keyword.trim()) return courses;
+    if (!keyword.trim()) return [...courses];
     const kw = keyword.trim().toLowerCase();
     return courses.filter(
       (c) =>
@@ -989,6 +1020,7 @@ export class XkfwReadOnlyClient {
       opEpoch,
     );
 
+    const strictVerifyPe = Boolean(attempt.strictVerifyPe);
     const { rawList: firstRawList, totalCount } = extractXkfwPagePayload(firstJson);
     const firstNormalized = normalizeXkfwRecords(
       firstRawList,
@@ -996,6 +1028,7 @@ export class XkfwReadOnlyClient {
       campusMap,
       campus,
       this.dictionaryMaps,
+      strictVerifyPe,
     );
 
     const merged = new Map<string, CourseClass>();
@@ -1006,7 +1039,11 @@ export class XkfwReadOnlyClient {
     }
 
     const firstRawLen = firstRawList.length;
-    if (firstRawLen === 0 || totalCount <= firstRawLen) {
+    if (
+      firstRawLen === 0 ||
+      totalCount <= firstRawLen ||
+      (strictVerifyPe && firstNormalized.length === 0)
+    ) {
       return Array.from(merged.values());
     }
 
@@ -1032,6 +1069,7 @@ export class XkfwReadOnlyClient {
           campusMap,
           campus,
           this.dictionaryMaps,
+          strictVerifyPe,
         );
         let addedOnProbe = 0;
         for (const c of probeNormalized) {
@@ -1080,6 +1118,7 @@ export class XkfwReadOnlyClient {
               campusMap,
               campus,
               this.dictionaryMaps,
+              strictVerifyPe,
             );
           } catch (err) {
             if (this.cas.currentEpoch !== opEpoch) throw err;

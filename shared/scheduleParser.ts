@@ -46,10 +46,15 @@ const LEADING_PARITY_REGEX = new RegExp(
   `^\\s*(?:${PARITY_PAREN}|([单双]周))(?:\\s+|(?=[,，;；]|$))`,
 );
 
+const MAX_SCHEDULE_INPUT_LEN = 1024;
+const MAX_WEEK_INPUT_LEN = 256;
+
 // 星期 + (可选内联周次) + 节次锚点正则
 // 支持：星期一 1-2节、周一 第1节-第2节、星期一、星期三 1-2节、星期一 1-16周 3-4节、星期一(1-2节)、星期一 第1,2,3节、星期一 1-2节,3-4节、星期一 1-2 中2-1200
+// 注意：PERIOD_ATOM_WITH_JIE 严格拆分为「带连字符的第X节-第Y节」与「无内嵌节字的区间/逗号序列」，
+// 彻底消除与外层 PERIOD_MULTI_WITH_JIE 的语法歧义，确保最坏情况保持严格线性 O(N) 无 ReDoS。
 const DAY_GROUP_SOURCE = String.raw`(?:(?:星期|礼拜)\s*[一二三四五六日天七1-7]|(?<![\d单双全)）\]】])周\s*[一二三四五六日天七]|(?<![\d单双全)）\]】\u4e00-\u9fff])周[1-7](?![\d-]*周))(?:\s*[,，、/]\s*(?:(?:星期|礼拜|周)\s*)?[一二三四五六日天七])*`;
-const PERIOD_ATOM_WITH_JIE = String.raw`第?\s*\d{1,2}(?:\s*小?节)?(?:\s*-\s*第?\s*\d{1,2}|\s*[,，、]\s*\d{1,2})*\s*小?节`;
+const PERIOD_ATOM_WITH_JIE = String.raw`第?\s*\d{1,2}(?:\s*小?节\s*-\s*第?\s*\d{1,2}|(?:\s*-\s*第?\s*\d{1,2}|\s*[,，、]\s*\d{1,2})+)?\s*小?节`;
 const PERIOD_MULTI_WITH_JIE = String.raw`${PERIOD_ATOM_WITH_JIE}(?:\s*[,，、]\s*${PERIOD_ATOM_WITH_JIE})*`;
 const PERIOD_WRAPPED_WITH_JIE = String.raw`[（(\[【]\s*${PERIOD_MULTI_WITH_JIE}\s*[)）\]】]`;
 const PERIOD_NO_JIE_RANGE = String.raw`(?:[（(\[【]\s*\d{1,2}\s*-\s*\d{1,2}\s*[)）\]】]|\d{1,2}\s*-\s*\d{1,2}(?!\s*(?:\d|周|[单双全]|[-~～—–−至到])))`;
@@ -103,7 +108,7 @@ export function parseWeekString(raw: string): number[] {
   if (!raw || !raw.trim()) {
     return rangeWeeks(1, 16, 'all');
   }
-  const trimmed = raw.trim();
+  const trimmed = raw.trim().slice(0, MAX_WEEK_INPUT_LEN);
   if (WEEK_BIN_REGEX.test(trimmed)) {
     const binWeeks = parseWeekBinary(trimmed);
     return binWeeks.length > 0 ? binWeeks : rangeWeeks(1, 16, 'all');
@@ -673,7 +678,8 @@ function splitHardChunks(normalized: string): string[] {
 export function parseTeachingPlaceString(raw: string | undefined | null): TeachingSession[] {
   if (!raw || !raw.trim()) return [];
 
-  const normalized = normalizeRawScheduleText(raw);
+  const bounded = raw.length > MAX_SCHEDULE_INPUT_LEN ? raw.slice(0, MAX_SCHEDULE_INPUT_LEN) : raw;
+  const normalized = normalizeRawScheduleText(bounded);
   const chunks = splitHardChunks(normalized);
   const sessions: TeachingSession[] = [];
   let lastExplicitWeeks: number[] | null = null;

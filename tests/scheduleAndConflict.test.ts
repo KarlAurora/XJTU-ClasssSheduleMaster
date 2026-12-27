@@ -224,6 +224,30 @@ describe('scheduleParser', () => {
     expect(backfilled.sessions[1].location).toBe('主楼B-103');
     expect(backfilled.teachingPlace).toBe('中2-1200, 主楼B-103');
   });
+
+  it('stays strictly linear O(N) on pathological unclosed period/week strings (no ReDoS) while keeping valid multi-period syntax', () => {
+    // 确认合法多段节次写法仍完整兼容
+    const validMulti = parseTeachingPlaceString('1-16周 星期一 1-2节,3-4节 中2-1200; 1-16周 星期二 第5节-第6节 主楼A-101; 1-16周 星期三 第1,2,3节 东1-101');
+    expect(validMulti).toHaveLength(4);
+    expect(validMulti[0]).toMatchObject({ dayOfWeek: 1, startPeriod: 1, endPeriod: 2, location: '中2-1200' });
+    expect(validMulti[1]).toMatchObject({ dayOfWeek: 1, startPeriod: 3, endPeriod: 4, location: '中2-1200' });
+    expect(validMulti[2]).toMatchObject({ dayOfWeek: 2, startPeriod: 5, endPeriod: 6, location: '主楼A-101' });
+    expect(validMulti[3]).toMatchObject({ dayOfWeek: 3, startPeriod: 1, endPeriod: 3, location: '东1-101' });
+
+    // 病态未闭合括号重复串（修复前 n=30 即超 106ms、n=45 超 7 分钟），修复后应为毫秒级线性完成
+    const redosPayload = `星期一 (${'1节,'.repeat(60)}X`;
+    const t0 = performance.now();
+    parseTeachingPlaceString(redosPayload);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(30);
+
+    // 超长恶意串入口截断保护
+    const hugePayload = `1-16周 星期一 1-2节 ${'A'.repeat(20_000)}`;
+    const t1 = performance.now();
+    const res = parseTeachingPlaceString(hugePayload);
+    expect(performance.now() - t1).toBeLessThan(30);
+    expect(res).toHaveLength(1);
+  });
 });
 
 describe('conflictEngine', () => {
@@ -487,21 +511,116 @@ describe('autoScheduler', () => {
       expect(res.solutions[i - 1].score).toBeGreaterThanOrEqual(res.solutions[i].score);
     }
   });
+
+  it('preserves high-level course diversity among tied optimal solutions instead of only varying the leaf PE class', () => {
+    // 4 个不冲突且同为满分的主修班 + 10 个不冲突且同为满分的体育班
+    const majorClasses: CourseClass[] = Array.from({ length: 4 }, (_, i) => ({
+      teachingClassId: `MAJOR-${i + 1}`,
+      courseNumber: 'COMP1001',
+      courseKey: 'COMP1001::NO',
+      courseName: '数据结构',
+      teacherName: `主修师${i + 1}`,
+      credit: 3,
+      classType: 'TJKC',
+      courseTypeName: '专业必修',
+      campus: '1',
+      campusName: '兴庆校区',
+      teachingPlace: '中2-1200',
+      classTime: `1-16周 周${i + 1} 3-4节`,
+      sessions: [
+        { dayOfWeek: i + 1, startPeriod: 3, endPeriod: 4, weeks: [1, 2, 3, 4], weekText: '1-4周', location: '中2-1200' },
+      ],
+    }));
+    const peClasses: CourseClass[] = Array.from({ length: 10 }, (_, i) => ({
+      teachingClassId: `PE-${i + 1}`,
+      courseNumber: 'PHED109050',
+      courseKey: 'PHED109050::TYKC',
+      courseName: `体育-1-项目${i + 1}`,
+      teacherName: `体育师${i + 1}`,
+      credit: 0.5,
+      classType: 'TYKC',
+      courseTypeName: '公共体育必修',
+      campus: '1',
+      campusName: '兴庆校区',
+      teachingPlace: '体育馆',
+      classTime: '1-16周 周五 5-6节',
+      sessions: [
+        { dayOfWeek: 5, startPeriod: 5, endPeriod: 6, weeks: [1, 2, 3, 4], weekText: '1-4周', location: '体育馆' },
+      ],
+    }));
+
+    const res = solveSchedules(
+      [],
+      [
+        {
+          courseKey: 'COMP1001::NO',
+          courseNumber: 'COMP1001',
+          courseName: '数据结构',
+          credit: 3,
+          classType: 'TJKC',
+          courseTypeName: '专业必修',
+          courseNature: 'major_required',
+          departmentName: '',
+          classes: majorClasses,
+        },
+        {
+          courseKey: 'PHED109050::TYKC',
+          courseNumber: 'PHED109050',
+          courseName: '体育1',
+          credit: 0.5,
+          classType: 'TYKC',
+          courseTypeName: '公共体育必修',
+          courseNature: 'public_required',
+          departmentName: '',
+          classes: peClasses,
+        },
+      ],
+      {
+        avoidEarlyMorning: true,
+        avoidEvening: true,
+        minimizeCrossCampus: true,
+        preferCompactDays: false,
+        avoidFullClasses: false,
+        maxResults: 4,
+      },
+    );
+
+    expect(res.solutions).toHaveLength(4);
+    const distinctMajors = new Set(
+      res.solutions.map((s) => s.classes.find((c) => c.courseKey === 'COMP1001::NO')?.teachingClassId),
+    );
+    expect(distinctMajors.size).toBe(4);
+  });
 });
 
 describe('exporters', () => {
   const demo = createDemoSnapshot();
   const map = new Map(demo.courses.map((c) => [c.teachingClassId, c]));
 
-  it('exports valid RFC 5545 ICS calendar with exact dates and XJTU bell times', () => {
+  it('exports valid RFC 5545 ICS calendar with VTIMEZONE, standalone CR escaping, and 75-octet UTF-8 line folding', () => {
     const db = map.get('202520262COMP303501')!;
     const ics = exportToICS('主选方案 A', [db], '2026-03-02', 'winter');
     expect(ics).toContain('BEGIN:VCALENDAR');
+    expect(ics).toContain('BEGIN:VTIMEZONE');
+    expect(ics).toContain('TZID:Asia/Shanghai');
     expect(ics).toContain('END:VCALENDAR');
     expect(ics).toContain('SUMMARY:数据库系统');
     // 周三 5-6节 (14:00 - 15:50), 第1周周三 = 2026-03-04
     expect(ics).toContain('DTSTART;TZID=Asia/Shanghai:20260304T140000');
     expect(ics).toContain('DTEND;TZID=Asia/Shanghai:20260304T155000');
+
+    // 验证独立 \r 回车符不会注入原始属性行，且长中文行按 <= 75 UTF-8 字节安全折叠
+    const longCourse: CourseClass = {
+      ...db,
+      courseName: '计算机系统结构与超大规模分布式人工智能工程实践课程设计专题\rBEGIN:VALARM\rTRIGGER:-PT5M',
+    };
+    const safeIcs = exportToICS('方案\rINJECT', [longCourse], '2026-03-02', 'winter');
+    expect(safeIcs).not.toMatch(/\r(?!\n)/);
+    expect(safeIcs).not.toContain('\r\nBEGIN:VALARM');
+    const encoder = new TextEncoder();
+    for (const line of safeIcs.split('\r\n')) {
+      expect(encoder.encode(line).length).toBeLessThanOrEqual(75);
+    }
   });
 
   it('exports XJTU-Course-Genius compatible config.json with auto-computed delcourses', () => {

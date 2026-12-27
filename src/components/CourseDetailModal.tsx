@@ -37,6 +37,7 @@ interface CourseDetailModalProps {
   selectionMeta: PlanSelection | undefined;
   inTrainingPlan: boolean;
   isLiveConnected: boolean;
+  isRemovableCrossCourse?: boolean;
   manualNatureOverride?: CourseNature;
   manualPoolOverride?: CoursePoolType;
   onClose: () => void;
@@ -73,6 +74,7 @@ export function CourseDetailModal({
   selectionMeta,
   inTrainingPlan,
   isLiveConnected,
+  isRemovableCrossCourse = false,
   manualNatureOverride,
   manualPoolOverride,
   onClose,
@@ -542,24 +544,36 @@ export function CourseDetailModal({
 
             {course.classType === 'MANUAL' && onDeleteManualCourse && (
               <button
+                disabled={Boolean(selectionMeta?.locked)}
                 onClick={() => {
                   onDeleteManualCourse(course.teachingClassId);
                   onClose();
                 }}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 cursor-pointer"
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border ${
+                  selectionMeta?.locked
+                    ? 'text-slate-400 bg-slate-100 border-slate-200 cursor-not-allowed'
+                    : 'text-rose-700 bg-rose-50 hover:bg-rose-100 border-rose-200 cursor-pointer'
+                }`}
+                title={selectionMeta?.locked ? '请先解锁后再删除自定义课' : '删除此自定义课程'}
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>删除自定义课</span>
               </button>
             )}
 
-            {course.dataSource === 'jwxt' && onDeleteCrossCourse && (
+            {isRemovableCrossCourse && onDeleteCrossCourse && (
               <button
+                disabled={Boolean(selectionMeta?.locked)}
                 onClick={() => {
                   onDeleteCrossCourse(course.teachingClassId);
                   onClose();
                 }}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 cursor-pointer"
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border ${
+                  selectionMeta?.locked
+                    ? 'text-slate-400 bg-slate-100 border-slate-200 cursor-not-allowed'
+                    : 'text-rose-700 bg-rose-50 hover:bg-rose-100 border-rose-200 cursor-pointer'
+                }`}
+                title={selectionMeta?.locked ? '请先解锁后再移出跨选候选' : '从跨选候选池移出'}
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>移出跨选候选</span>

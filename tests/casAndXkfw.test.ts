@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { CookieJar } from '../server/http/cookieJar';
+import { CookieJar, HttpSessionClient } from '../server/http/cookieJar';
 import { encryptCasPassword, getDeviceFingerprint } from '../server/auth/crypto';
 import {
   codeIsOK,
@@ -39,6 +39,60 @@ describe('CookieJar', () => {
     // Max-Age=0 deletes cookie
     jar.setFromHeader('JSESSIONID=expired; Path=/xsxkapp; Max-Age=0', xkfwUrl);
     expect(jar.getCookieHeader(xkfwUrl)).not.toContain('JSESSIONID=');
+  });
+
+  it('enforces timeout and abortAll during stalled response body streaming and strips headers across cross-origin redirects', async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      // 1) 响应头 200 返回后流式传输无限挂起，必须在 timeoutMs 内中止而非永久卡死
+      globalThis.fetch = (async () => {
+        const stalledStream = new ReadableStream<Uint8Array>({
+          start() {
+            // never enqueues or closes
+          },
+        });
+        return new Response(stalledStream, { status: 200 });
+      }) as typeof fetch;
+
+      const client = new HttpSessionClient();
+      const t0 = performance.now();
+      await expect(
+        client.request('https://xkfw.xjtu.edu.cn/xsxkapp/test-stall', {
+          timeoutMs: 80,
+          totalTimeoutMs: 200,
+        }),
+      ).rejects.toThrow();
+      expect(performance.now() - t0).toBeLessThan(800);
+
+      // 2) 跨 Origin 重定向时自动剥离 Referer / X-Requested-With / Token
+      const capturedHeaders: Array<Record<string, string>> = [];
+      let callCount = 0;
+      globalThis.fetch = (async (_input, init) => {
+        callCount++;
+        capturedHeaders.push({ ...((init?.headers as Record<string, string>) ?? {}) });
+        if (callCount === 1) {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: 'https://login.xjtu.edu.cn/cas/login' },
+          });
+        }
+        return new Response('<html>ok</html>', { status: 200 });
+      }) as typeof fetch;
+
+      client.setDefaultHeader('Token', 'secret-xkfw-token');
+      await client.request('https://jwxt.xjtu.edu.cn/jwapp/sys/kcbcx/test', {
+        headers: {
+          Referer: 'https://jwxt.xjtu.edu.cn/jwapp/sys/kcbcx/index.do',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+      });
+      expect(capturedHeaders).toHaveLength(2);
+      expect(capturedHeaders[1]['Referer']).toBeUndefined();
+      expect(capturedHeaders[1]['X-Requested-With']).toBeUndefined();
+      expect(capturedHeaders[1]['Token']).toBeUndefined();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
 
@@ -462,5 +516,90 @@ describe('xkfw response normalizers', () => {
       courseName: '大学体育IV-羽毛球',
       courseNature: 'public_required',
     });
+  });
+
+  it('discards non-PE courses when TYKC fallback endpoints ignore teachingClassType and return general/major courses', async () => {
+    const cas = new XjtuCasSession();
+    cas.token = 'tok-pe-strict';
+    cas.studentCode = '2233710001';
+    cas.batchCode = '20252026201';
+    cas.campus = '1';
+    cas.isSessionAlive = async () => true;
+
+    cas.http.request = async (url) => {
+      if (url.includes('programCourse.do')) {
+        const body = JSON.stringify({ code: '1', totalCount: 0, dataList: [] });
+        return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(body), bodyText: body };
+      }
+      if (url.includes('publicCourse.do')) {
+        // 模拟某批次 publicCourse.do 忽略 teachingClassType=TYKC 返回普通通识课与主修课
+        const body = JSON.stringify({
+          code: '1',
+          totalCount: 2,
+          dataList: [
+            { teachingClassID: 'NOT-PE-1', courseNumber: 'GENL2088', courseName: '长安历史文化', teacherName: '秦师', campus: '1', teachingPlace: '1-16周 星期一 9-10节 主楼A-103' },
+            { teachingClassID: 'NOT-PE-2', courseNumber: 'COMP3012', courseName: '操作系统原理', teacherName: '张师', campus: '1', teachingPlace: '1-16周 星期二 3-4节 中2-1200' },
+          ],
+        });
+        return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(body), bodyText: body };
+      }
+      const empty = JSON.stringify({ code: '1', totalCount: 0, dataList: [] });
+      return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(empty), bodyText: empty };
+    };
+
+    const client = new XkfwReadOnlyClient(cas);
+    const list = await client.queryPool('TYKC', '1', '', true);
+    expect(list).toHaveLength(0);
+  });
+
+  it('coalesces concurrent reloginIfNeeded calls via singleflight and rejects attestServerUrl with query/hash', async () => {
+    const cas = new XjtuCasSession();
+    cas.token = 'expired-tok';
+    cas.studentCode = '2233710001';
+
+    let registerHits = 0;
+    let aliveAfterReg = false;
+    cas.http.request = async (url) => {
+      if (url.includes('register.do')) {
+        registerHits++;
+        await new Promise((r) => setTimeout(r, 30));
+        aliveAfterReg = true;
+        const body = JSON.stringify({ code: '1', data: { token: `fresh-tok-${registerHits}`, number: '2233710001' } });
+        return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(body), bodyText: body };
+      }
+      if (url.includes('dictionary.do')) {
+        const body = aliveAfterReg
+          ? JSON.stringify({ data: { dictionaryList: { XQ: [{ code: '1', name: '兴庆校区' }] } } })
+          : JSON.stringify({ data: {} });
+        return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(body), bodyText: body };
+      }
+      if (url.includes('/cas/mfa/initByType/')) {
+        const body = JSON.stringify({
+          code: 0,
+          data: {
+            gid: 'gid-1',
+            attestServerUrl: 'https://attest.xjtu.edu.cn/attest?injected=1',
+            securePhone: '138****0000',
+          },
+        });
+        return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(body), bodyText: body };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const results = await Promise.all([
+      cas.reloginIfNeeded(),
+      cas.reloginIfNeeded(),
+      cas.reloginIfNeeded(),
+      cas.reloginIfNeeded(),
+    ]);
+    expect(results).toEqual([true, true, true, true]);
+    // 4 路并发续期只触发 1 次 register.do，彻底杜绝并发互顶 Token
+    expect(registerHits).toBe(1);
+    expect(cas.token).toBe('fresh-tok-1');
+
+    // attestServerUrl 含查询参数时应被安全拦截
+    (cas as unknown as { pendingMFAState: string }).pendingMFAState = 'state-abc';
+    await expect(cas.initMFA('securephone')).rejects.toThrow(/非法查询或片段参数/);
   });
 });

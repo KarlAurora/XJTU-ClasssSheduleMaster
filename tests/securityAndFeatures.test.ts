@@ -20,7 +20,13 @@ import {
 } from '../shared/exporters';
 import { parseTeachingPlaceString } from '../shared/scheduleParser';
 import { createDemoSnapshot, deriveTrainingPlanFromCatalog } from '../shared/demoData';
-import { sanitizeWorkspaceData } from '../src/lib/storage';
+import {
+  createDefaultWorkspace,
+  hasIndexedDbCatalogHint,
+  sanitizeWorkspaceData,
+  saveWorkspaceSplit,
+  type WorkspaceSaveRefs,
+} from '../src/lib/storage';
 import { encryptCasPassword } from '../server/auth/crypto';
 import { normalizeXkfwRecords } from '../server/course/xkfwClient';
 import {
@@ -1121,6 +1127,9 @@ describe('Security hardening checks', () => {
     expect(isAllowedLocalHost('127.0.0.1:18721', 18721)).toBe(true);
     expect(isAllowedLocalHost('localhost:18720', 18720)).toBe(true);
     expect(isAllowedLocalHost('127.0.0.1:9999', 18721)).toBe(false);
+    expect(isAllowedLocalHost('localhost', 18721)).toBe(false);
+    expect(isAllowedLocalHost('localhost', 80)).toBe(true);
+    expect(isAllowedLocalHost(undefined, 18721)).toBe(false);
     expect(isAllowedLocalHost('evil.com:18721')).toBe(false);
 
     const allowedPorts = new Set([18721, 18720]);
@@ -1224,11 +1233,80 @@ describe('Security hardening checks', () => {
     expect(sanitizeFilename('../evil/../../a:b*c?.ics')).not.toContain('/');
     expect(sanitizeFilename('../evil/../../a:b*c?.ics')).not.toContain('..');
 
-    // 脱敏导出隐藏学号与个人已选
-    const shared = sanitizeSnapshotForSharing(createDemoSnapshot());
+    // 脱敏导出隐藏学号、个人已选及因本人行政班自动推导产生的指纹文案
+    const demoWithPersonalTag = createDemoSnapshot();
+    demoWithPersonalTag.courses[0] = {
+      ...demoWithPersonalTag.courses[0],
+      courseTypeName: '方案内跨选（面向本班）',
+      remark: '面向班级：计试2301 · 来源：教务全校课表（面向本行政班，已自动归入方案内跨选，可在课程详情调整）',
+    };
+    const shared = sanitizeSnapshotForSharing(demoWithPersonalTag);
     expect(shared.studentCode).toBeUndefined();
     expect(shared.selectedIds).toEqual([]);
     expect(shared.courses.every((c) => !c.isPreselected)).toBe(true);
+    expect(shared.courses[0].courseTypeName).toBe('方案内跨选');
+    expect(shared.courses[0].remark || '').not.toContain('面向本行政班');
+  });
+
+  it('prevents repeated catalog re-serialization on localStorage quota overflow and detects IndexedDB catalog hint', () => {
+    const store = new Map<string, string>();
+    let catalogWriteAttempts = 0;
+    const origLocalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+
+    const fakeStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        if (k === 'xjtu_schedule_master_catalog_v2') {
+          catalogWriteAttempts++;
+          throw new DOMException('Quota exceeded', 'QuotaExceededError');
+        }
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+      clear: () => store.clear(),
+      key: () => null,
+      get length() {
+        return store.size;
+      },
+    } as Storage;
+
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: fakeStorage,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const ws = createDefaultWorkspace();
+      const refs: WorkspaceSaveRefs = {};
+
+      // 首次写入：catalog 抛配额异常，但 user_v2 与 cross_v2 仍应独立写入成功
+      const r1 = saveWorkspaceSplit(ws, refs);
+      expect(r1.quotaExceeded).toBe(true);
+      expect(catalogWriteAttempts).toBe(1);
+      expect(store.has('xjtu_schedule_master_user_v2')).toBe(true);
+      expect(store.has('xjtu_schedule_master_cross_v2')).toBe(true);
+
+      // 第二次仅热数据变更：不得对未变化的 failedCatalog 重复触发 JSON.stringify 与写入
+      const r2 = saveWorkspaceSplit({ ...ws, activePlanId: ws.plans[1].id }, refs);
+      expect(r2.ok).toBe(true);
+      expect(catalogWriteAttempts).toBe(1);
+
+      // 当 user_v2 存在但 catalog_v2 仅存于 IndexedDB 时，hasIndexedDbCatalogHint 应返回 true
+      expect(hasIndexedDbCatalogHint()).toBe(true);
+    } finally {
+      if (origLocalStorage === undefined) {
+        delete (globalThis as { localStorage?: Storage }).localStorage;
+      } else {
+        Object.defineProperty(globalThis, 'localStorage', {
+          value: origLocalStorage,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
   });
 
   describe('Express server security middleware integration', () => {
@@ -1372,6 +1450,49 @@ describe('Security hardening checks', () => {
       expect(notFoundApi.status).toBe(404);
       expect(notFoundApi.headers['content-type']).toContain('application/json');
       expect(notFoundApi.headers['content-security-policy']).toContain("default-src 'none'");
+
+      // 7) 同步接口具备服务端滑动窗口限流（防止连续全量抓取触发学校 WAF）
+      let hit429 = false;
+      for (let i = 0; i < 6; i++) {
+        const resp = await rawRequest(
+          'POST',
+          '/api/xkfw/sync',
+          { 'Content-Type': 'application/json', 'X-XJTU-Planner': '1' },
+          JSON.stringify({ pools: [] }),
+        );
+        if (resp.status === 429) {
+          hit429 = true;
+          expect(resp.headers['retry-after']).toBeDefined();
+          break;
+        }
+      }
+      expect(hit429).toBe(true);
+
+      // 8) 生产/便携模式（allowDevOrigin=false）下拦截本机其他端口的 same-site 探测
+      const prodApp = createApp({ allowDevOrigin: false });
+      const prodSrv = await new Promise<http.Server>((resolve) => {
+        const s = prodApp.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      const prodPort = (prodSrv.address() as AddressInfo).port;
+      try {
+        const sendProd = (headers: Record<string, string>) =>
+          new Promise<number>((resolve, reject) => {
+            const r = http.request(
+              { hostname: '127.0.0.1', port: prodPort, path: '/api/health', method: 'GET', headers },
+              (res) => {
+                res.resume();
+                res.on('end', () => resolve(res.statusCode ?? 0));
+              },
+            );
+            r.on('error', reject);
+            r.end();
+          });
+
+        expect(await sendProd({ 'Sec-Fetch-Site': 'same-site' })).toBe(403);
+        expect(await sendProd({ 'Sec-Fetch-Site': 'same-origin' })).toBe(200);
+      } finally {
+        await new Promise<void>((resolve) => prodSrv.close(() => resolve()));
+      }
     });
   });
 

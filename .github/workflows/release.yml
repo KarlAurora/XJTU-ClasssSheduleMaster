@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   NODE_VERSION: '24.12.0'
@@ -25,17 +25,32 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
     steps:
       - name: Checkout repository (SHA-256 compatible)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-            clone --depth=1 --branch "${GITHUB_REF_NAME}" \
-            "https://github.com/${GITHUB_REPOSITORY}.git" .
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
+          REPO_URL="https://github.com/${GITHUB_REPOSITORY}.git"
+          TARGET_REF="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" && -n "${INPUT_TAG}" ]]; then
+            if ! [[ "${INPUT_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Invalid release tag format: ${INPUT_TAG}"
+              exit 1
+            fi
+            if git ls-remote --exit-code --tags "$REPO_URL" "refs/tags/${INPUT_TAG}" >/dev/null 2>&1; then
+              TARGET_REF="${INPUT_TAG}"
+            fi
+          fi
+          git clone --depth=1 --branch "${TARGET_REF}" "$REPO_URL" .
+          echo "RESOLVED_CHECKOUT_REF=${TARGET_REF}" >> "$GITHUB_ENV"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -51,19 +66,27 @@ jobs:
       - name: Resolve release version & tag
         id: meta
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
+          set -euo pipefail
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.tag }}" ]]; then
-            TAG="${{ inputs.tag }}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
           else
             PKG_VER="$(node -p "require('./package.json').version")"
             TAG="v${PKG_VER}"
           fi
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag must match SemVer vX.Y.Z: ${TAG}"
+            exit 1
+          fi
           VER="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "Resolved tag=${TAG}, version=${VER}"
+          echo "checkout_ref=${RESOLVED_CHECKOUT_REF}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=${TAG}, version=${VER}, ref=${RESOLVED_CHECKOUT_REF}"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -86,11 +109,14 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          CHECKOUT_REF: ${{ needs.verify.outputs.checkout_ref }}
         run: |
           set -euo pipefail
           AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-            clone --depth=1 --branch "${GITHUB_REF_NAME}" \
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
+          git clone --depth=1 --branch "${CHECKOUT_REF}" \
             "https://github.com/${GITHUB_REPOSITORY}.git" .
 
       - name: Setup pnpm
@@ -108,13 +134,23 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build Windows portable package
-        run: node scripts/build-portable.mjs --target win-x64 --version "${{ needs.verify.outputs.version }}"
+        shell: bash
+        env:
+          RELEASE_VER: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/build-portable.mjs --target win-x64 --version "$RELEASE_VER"
 
       - name: Smoke-test Windows portable package without global Node/pnpm
         shell: pwsh
+        env:
+          RELEASE_VER: ${{ needs.verify.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $ver = "${{ needs.verify.outputs.version }}"
+          $ver = $env:RELEASE_VER
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release version: $ver"
+          }
           $zipPath = (Resolve-Path "release/XJTU-ClasssSheduleMaster-v$ver-win-x64.zip").Path
           $smokeRoot = Join-Path $env:TEMP "排课大师测试 (1)"
           if (Test-Path $smokeRoot) { Remove-Item -Recurse -Force $smokeRoot }
@@ -182,11 +218,14 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          CHECKOUT_REF: ${{ needs.verify.outputs.checkout_ref }}
         run: |
           set -euo pipefail
           AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-            clone --depth=1 --branch "${GITHUB_REF_NAME}" \
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
+          git clone --depth=1 --branch "${CHECKOUT_REF}" \
             "https://github.com/${GITHUB_REPOSITORY}.git" .
 
       - name: Setup pnpm
@@ -204,19 +243,25 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build macOS & Linux portable packages
-        run: >
-          node scripts/build-portable.mjs
-          --target linux-x64
-          --target mac-arm64
-          --target mac-x64
-          --node-version "${{ env.NODE_VERSION }}"
-          --version "${{ needs.verify.outputs.version }}"
+        shell: bash
+        env:
+          RELEASE_VER: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/build-portable.mjs \
+            --target linux-x64 \
+            --target mac-arm64 \
+            --target mac-x64 \
+            --node-version "$NODE_VERSION" \
+            --version "$RELEASE_VER"
 
       - name: Verify executable bits & smoke-test Linux portable package without global Node/pnpm
         shell: bash
+        env:
+          RELEASE_VER: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          VER="${{ needs.verify.outputs.version }}"
+          VER="$RELEASE_VER"
 
           # Verify macOS archives preserve executable bits on launcher and embedded node
           for target in mac-arm64 mac-x64; do
@@ -263,6 +308,8 @@ jobs:
     name: Publish GitHub Release
     needs: [verify, package-windows, package-unix]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all portable artifacts
         uses: actions/download-artifact@v4

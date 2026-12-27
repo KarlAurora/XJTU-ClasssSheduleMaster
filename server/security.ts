@@ -110,14 +110,12 @@ export function isAllowedLocalHost(
   hostHeader: string | undefined,
   expectedPort?: number,
 ): boolean {
-  if (!hostHeader) return true;
+  if (!hostHeader) return false;
   const match = hostHeader.trim().match(LOCAL_HOST_PATTERN);
   if (!match) return false;
-  if (match[2]) {
-    const port = Number(match[2]);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
-    if (expectedPort !== undefined && port !== expectedPort) return false;
-  }
+  const port = match[2] ? Number(match[2]) : 80;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  if (expectedPort !== undefined && port !== expectedPort) return false;
   return true;
 }
 
@@ -231,6 +229,11 @@ export function createLocalSecurityMiddleware(options: LocalSecurityOptions = {}
         res.status(403).json({ error: '已拦截跨站 API 请求' });
         return;
       }
+      const allowsCrossLocalPort = allowDevOrigin || extraPorts.length > 0;
+      if (fetchSite === 'same-site' && (!allowsCrossLocalPort || !originHeader)) {
+        res.status(403).json({ error: '已拦截来自本机其他端口的跨源 API 请求' });
+        return;
+      }
 
       const method = req.method.toUpperCase();
       const isPublicHealthCheck =
@@ -259,17 +262,23 @@ export interface RateLimitOptions {
  * 轻量级内存滑动窗口限流中间件，防止高频重试认证/发短信/全量抓取触发学校风控
  */
 export function createRateLimiter(options: RateLimitOptions) {
-  const hits: number[] = [];
+  let hits: number[] = [];
+  let head = 0;
   const { windowMs, max, message = '请求过于频繁，请稍后再试' } = options;
 
   return (_req: Request, res: Response, next: NextFunction): void => {
     const now = Date.now();
     const cutoff = now - windowMs;
-    while (hits.length > 0 && hits[0] <= cutoff) {
-      hits.shift();
+    while (head < hits.length && hits[head] <= cutoff) {
+      head++;
     }
-    if (hits.length >= max) {
-      const retryAfterSec = Math.max(1, Math.ceil((hits[0] + windowMs - now) / 1000));
+    if (head > 64 && head * 2 >= hits.length) {
+      hits = hits.slice(head);
+      head = 0;
+    }
+    const activeCount = hits.length - head;
+    if (activeCount >= max) {
+      const retryAfterSec = Math.max(1, Math.ceil((hits[head] + windowMs - now) / 1000));
       res.setHeader('Retry-After', String(retryAfterSec));
       res.status(429).json({ error: message });
       return;

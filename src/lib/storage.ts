@@ -15,6 +15,158 @@ const STORAGE_KEY_USER = 'xjtu_schedule_master_user_v2';
 const STORAGE_KEY_CATALOG = 'xjtu_schedule_master_catalog_v2';
 const STORAGE_KEY_CROSS = 'xjtu_schedule_master_cross_v2';
 
+const IDB_NAME = 'xjtu_schedule_master_db';
+const IDB_VERSION = 1;
+const IDB_STORE = 'workspace_kv';
+const IDB_KEY_USER = 'user';
+const IDB_KEY_CATALOG = 'catalog';
+const IDB_KEY_CROSS = 'cross';
+
+/**
+ * 目录/跨选池课程数低于阈值时可顺带镜像到 localStorage 以便首帧零延迟同步加载；
+ * 超过阈值（如双源合并 10,000+ 门课 ~19.9MB UTF-16）时仅存入 IndexedDB，彻底绕开 5MB 硬配额。
+ */
+const LOCAL_STORAGE_CATALOG_COURSE_LIMIT = 1500;
+const LOCAL_STORAGE_CROSS_COURSE_LIMIT = 500;
+
+interface StoredUserHotPayload {
+  version: number;
+  savedAt?: number;
+  catalogKey?: string;
+  catalogStoredInIdb?: boolean;
+  crossStoredInIdb?: boolean;
+  manualCourses: CourseClass[];
+  natureOverrides: Record<string, CourseNature>;
+  poolOverrides: Record<string, CoursePoolType>;
+  plans: SchedulePlan[];
+  activePlanId: string;
+  trainingPlan: TrainingPlanEntry[];
+  creditGoal: CreditGoalConfig;
+  season: SeasonSchedule;
+  showWeekend: boolean;
+  termStartMonday: string;
+}
+
+function buildCatalogKey(catalog: CatalogSnapshot): string {
+  return `${catalog.source}|${catalog.batchCode || ''}|${catalog.exportedAt}|${catalog.courses.length}`;
+}
+
+function buildUserHotPayload(
+  ws: PersistedWorkspace,
+  opts: { savedAt: number; catalogStoredInIdb: boolean; crossStoredInIdb: boolean },
+): StoredUserHotPayload {
+  return {
+    version: ws.version,
+    savedAt: opts.savedAt,
+    catalogKey: buildCatalogKey(ws.catalog),
+    catalogStoredInIdb: opts.catalogStoredInIdb,
+    crossStoredInIdb: opts.crossStoredInIdb,
+    manualCourses: ws.manualCourses,
+    natureOverrides: ws.natureOverrides,
+    poolOverrides: ws.poolOverrides,
+    plans: ws.plans,
+    activePlanId: ws.activePlanId,
+    trainingPlan: ws.trainingPlan,
+    creditGoal: ws.creditGoal,
+    season: ws.season,
+    showWeekend: ws.showWeekend,
+    termStartMonday: ws.termStartMonday,
+  };
+}
+
+function isQuotaError(err: unknown): boolean {
+  return (
+    err instanceof DOMException &&
+    (err.name === 'QuotaExceededError' ||
+      err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+      err.code === 22 ||
+      err.code === 1014)
+  );
+}
+
+function hasIndexedDbSupport(): boolean {
+  try {
+    return typeof indexedDB !== 'undefined' && indexedDB !== null;
+  } catch {
+    return false;
+  }
+}
+
+let cachedDbPromise: Promise<IDBDatabase | null> | null = null;
+
+function openWorkspaceDb(): Promise<IDBDatabase | null> {
+  if (!hasIndexedDbSupport()) return Promise.resolve(null);
+  if (cachedDbPromise) return cachedDbPromise;
+
+  cachedDbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          cachedDbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        cachedDbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => {
+        cachedDbPromise = null;
+        resolve(null);
+      };
+    } catch {
+      cachedDbPromise = null;
+      resolve(null);
+    }
+  });
+  return cachedDbPromise;
+}
+
+function idbReadMany(
+  db: IDBDatabase,
+  keys: string[],
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readonly');
+    const store = tx.objectStore(IDB_STORE);
+    const out: Record<string, unknown> = {};
+    for (const key of keys) {
+      const req = store.get(key);
+      req.onsuccess = () => {
+        out[key] = req.result;
+      };
+    }
+    tx.oncomplete = () => resolve(out);
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB read failed'));
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB read aborted'));
+  });
+}
+
+function idbWriteEntries(
+  db: IDBDatabase,
+  entries: Array<[string, unknown]>,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    for (const [key, val] of entries) {
+      store.put(val, key);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB write aborted'));
+  });
+}
+
 export interface CreditGoalConfig {
   minCredits: number;
   targetCredits: number;
@@ -324,6 +476,22 @@ export function createDefaultWorkspace(catalogInput?: CatalogSnapshot): Persiste
   };
 }
 
+/**
+ * 检测本地是否存在仅保存于 IndexedDB 的大容量目录（用于首屏等待异步水合，避免误用演示数据覆盖）。
+ */
+export function hasIndexedDbCatalogHint(): boolean {
+  try {
+    const rawUser = localStorage.getItem(STORAGE_KEY_USER);
+    if (!rawUser) return false;
+    const parsed = JSON.parse(rawUser) as Partial<StoredUserHotPayload>;
+    if (parsed.catalogStoredInIdb || parsed.crossStoredInIdb) return true;
+    // 若仅有 user_v2 而 localStorage 无 catalog_v2，同样说明大目录存于 IndexedDB
+    return !localStorage.getItem(STORAGE_KEY_CATALOG);
+  } catch {
+    return false;
+  }
+}
+
 export function loadWorkspace(): PersistedWorkspace {
   try {
     // 优先读取 v2 冷热分片存储
@@ -357,62 +525,245 @@ export function loadWorkspace(): PersistedWorkspace {
   }
 }
 
+/**
+ * 异步优先从 IndexedDB 恢复完整工作区（支持 10,000+ 门双源课程无配额压力），
+ * 并自动融合 pagehide 期间同步落盘到 localStorage 的最新热数据 user_v2，兼容无缝迁移旧版 localStorage 数据。
+ */
+export async function loadWorkspaceAsync(): Promise<PersistedWorkspace> {
+  let lsUser: Partial<StoredUserHotPayload> | null = null;
+  try {
+    const rawUser = localStorage.getItem(STORAGE_KEY_USER);
+    if (rawUser) {
+      lsUser = JSON.parse(rawUser) as Partial<StoredUserHotPayload>;
+    }
+  } catch {
+    lsUser = null;
+  }
+
+  try {
+    const db = await openWorkspaceDb();
+    if (db) {
+      const data = await idbReadMany(db, [IDB_KEY_USER, IDB_KEY_CATALOG, IDB_KEY_CROSS]);
+      const idbUser = data[IDB_KEY_USER] as Partial<StoredUserHotPayload> | undefined;
+      const idbCatalog = data[IDB_KEY_CATALOG] as CatalogSnapshot | undefined;
+      const idbCross = Array.isArray(data[IDB_KEY_CROSS]) ? data[IDB_KEY_CROSS] : [];
+
+      if (idbCatalog && idbUser) {
+        // 若浏览器关闭瞬间 pagehide 往 localStorage 写入了更新且同目录版本的 user_v2，优先采纳较新热状态
+        const idbCatalogKey = idbUser.catalogKey || '';
+        const useLsHot =
+          Boolean(lsUser) &&
+          typeof lsUser?.savedAt === 'number' &&
+          lsUser.savedAt > (idbUser.savedAt ?? 0) &&
+          (!idbCatalogKey || !lsUser.catalogKey || lsUser.catalogKey === idbCatalogKey);
+
+        const activeHot = useLsHot ? lsUser! : idbUser;
+        return sanitizeWorkspaceData({
+          ...activeHot,
+          catalog: idbCatalog,
+          crossSelectCourses: idbCross,
+        });
+      }
+    }
+  } catch {
+    // IndexedDB 不可用或损坏时安全回退到 localStorage
+  }
+
+  // IndexedDB 尚无记录：从 localStorage（v2 或 v1）加载，并后台静默迁移进 IndexedDB
+  const fallback = loadWorkspace();
+  if (lsUser || localStorage.getItem(STORAGE_KEY_CATALOG)) {
+    void saveWorkspaceAsync(fallback).catch(() => undefined);
+  }
+  return fallback;
+}
+
 export interface WorkspaceSaveRefs {
   catalog?: CatalogSnapshot;
   crossSelectCourses?: CourseClass[];
+  /** 记录已尝试但触发配额上限的冷数据引用，避免后续每次 250ms 点击重复 JSON.stringify 大对象 */
+  failedCatalog?: CatalogSnapshot;
+  failedCross?: CourseClass[];
 }
 
 export interface SaveWorkspaceResult {
   ok: boolean;
   quotaExceeded: boolean;
+  storedInIndexedDb?: boolean;
 }
 
 /**
- * 冷热分片持久化：
- * - 日常排课（选课/换班/志愿/锁定/培养计划）仅序列化 ~10KB 热数据键，不重写数 MB 的课程池目录；
- * - 仅当 catalog 或 crossSelectCourses 引用变化时才更新对应冷数据键；
- * - 遇到配额溢出显式返回 quotaExceeded 供 UI 告警，绝不静默丢档。
+ * 仅在 pagehide 等同步卸载钩子中调用：毫秒级同步落盘 ~10KB 热数据（plans/selections/trainingPlan），
+ * 防止用户选完课立即关闭标签页时异步 IndexedDB 写入尚未提交而丢改动。
+ */
+export function flushHotUserToLocalStorage(
+  ws: PersistedWorkspace,
+  prevRefs?: WorkspaceSaveRefs,
+): void {
+  try {
+    const catalogNeedsIdb = ws.catalog.courses.length > LOCAL_STORAGE_CATALOG_COURSE_LIMIT;
+    const crossNeedsIdb = ws.crossSelectCourses.length > LOCAL_STORAGE_CROSS_COURSE_LIMIT;
+    const hotPayload = buildUserHotPayload(ws, {
+      savedAt: Date.now(),
+      catalogStoredInIdb: catalogNeedsIdb,
+      crossStoredInIdb: crossNeedsIdb,
+    });
+    localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(hotPayload));
+
+    // 小目录顺手做同步落盘兜底；大目录跳过同步 JSON.stringify 避免主线程阻塞与 QuotaExceeded
+    if (!catalogNeedsIdb && (!prevRefs || prevRefs.catalog !== ws.catalog)) {
+      localStorage.setItem(STORAGE_KEY_CATALOG, JSON.stringify(ws.catalog));
+      if (prevRefs) prevRefs.catalog = ws.catalog;
+    }
+    if (!crossNeedsIdb && (!prevRefs || prevRefs.crossSelectCourses !== ws.crossSelectCourses)) {
+      localStorage.setItem(STORAGE_KEY_CROSS, JSON.stringify(ws.crossSelectCourses));
+      if (prevRefs) prevRefs.crossSelectCourses = ws.crossSelectCourses;
+    }
+  } catch {
+    // 卸载期尽力刷盘，不抛未捕获异常
+  }
+}
+
+/**
+ * 同步冷热分片持久化（保留给无 IndexedDB 环境降级与单元测试）：
+ * - 分键独立捕获异常，防止 catalog 触发配额溢出时阻断 cross 或 user 写入；
+ * - 遇到配额溢出记录 failedCatalog/failedCross 引用，绝不在后续每次点击反复序列化未变大目录。
  */
 export function saveWorkspaceSplit(
   ws: PersistedWorkspace,
   prevRefs?: WorkspaceSaveRefs,
 ): SaveWorkspaceResult {
+  let quotaExceeded = false;
+  let ok = true;
+
   try {
-    const userPayload = {
-      version: ws.version,
-      manualCourses: ws.manualCourses,
-      natureOverrides: ws.natureOverrides,
-      poolOverrides: ws.poolOverrides,
-      plans: ws.plans,
-      activePlanId: ws.activePlanId,
-      trainingPlan: ws.trainingPlan,
-      creditGoal: ws.creditGoal,
-      season: ws.season,
-      showWeekend: ws.showWeekend,
-      termStartMonday: ws.termStartMonday,
-    };
+    const userPayload = buildUserHotPayload(ws, {
+      savedAt: Date.now(),
+      catalogStoredInIdb: false,
+      crossStoredInIdb: false,
+    });
     localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(userPayload));
-
-    if (!prevRefs || prevRefs.catalog !== ws.catalog) {
-      localStorage.setItem(STORAGE_KEY_CATALOG, JSON.stringify(ws.catalog));
-      if (prevRefs) prevRefs.catalog = ws.catalog;
-    }
-
-    if (!prevRefs || prevRefs.crossSelectCourses !== ws.crossSelectCourses) {
-      localStorage.setItem(STORAGE_KEY_CROSS, JSON.stringify(ws.crossSelectCourses));
-      if (prevRefs) prevRefs.crossSelectCourses = ws.crossSelectCourses;
-    }
-
-    return { ok: true, quotaExceeded: false };
   } catch (err) {
-    const isQuota =
-      err instanceof DOMException &&
-      (err.name === 'QuotaExceededError' ||
-        err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
-        err.code === 22 ||
-        err.code === 1014);
-    return { ok: false, quotaExceeded: isQuota };
+    ok = false;
+    if (isQuotaError(err)) quotaExceeded = true;
   }
+
+  if (
+    !prevRefs ||
+    (prevRefs.catalog !== ws.catalog && prevRefs.failedCatalog !== ws.catalog)
+  ) {
+    try {
+      localStorage.setItem(STORAGE_KEY_CATALOG, JSON.stringify(ws.catalog));
+      if (prevRefs) {
+        prevRefs.catalog = ws.catalog;
+        prevRefs.failedCatalog = undefined;
+      }
+    } catch (err) {
+      ok = false;
+      if (isQuotaError(err)) {
+        quotaExceeded = true;
+        if (prevRefs) prevRefs.failedCatalog = ws.catalog;
+      }
+    }
+  }
+
+  if (
+    !prevRefs ||
+    (prevRefs.crossSelectCourses !== ws.crossSelectCourses &&
+      prevRefs.failedCross !== ws.crossSelectCourses)
+  ) {
+    try {
+      localStorage.setItem(STORAGE_KEY_CROSS, JSON.stringify(ws.crossSelectCourses));
+      if (prevRefs) {
+        prevRefs.crossSelectCourses = ws.crossSelectCourses;
+        prevRefs.failedCross = undefined;
+      }
+    } catch (err) {
+      ok = false;
+      if (isQuotaError(err)) {
+        quotaExceeded = true;
+        if (prevRefs) prevRefs.failedCross = ws.crossSelectCourses;
+      }
+    }
+  }
+
+  return { ok, quotaExceeded, storedInIndexedDb: false };
+}
+
+/**
+ * 推荐的异步混合持久化架构：
+ * - 大容量冷数据（catalog / crossSelectCourses）经单一原子事务写入 IndexedDB，彻底解除 5MB 限制且不卡主线程；
+ * - 热数据 user_v2 同步镜像至 localStorage（~10KB），配合 pagehide 钩子实现零数据丢失；
+ * - 若运行环境禁用 IndexedDB，自动优雅降级至 saveWorkspaceSplit。
+ */
+export async function saveWorkspaceAsync(
+  ws: PersistedWorkspace,
+  prevRefs?: WorkspaceSaveRefs,
+): Promise<SaveWorkspaceResult> {
+  const db = await openWorkspaceDb();
+  if (!db) {
+    return saveWorkspaceSplit(ws, prevRefs);
+  }
+
+  const catalogDirty = !prevRefs || prevRefs.catalog !== ws.catalog;
+  const crossDirty = !prevRefs || prevRefs.crossSelectCourses !== ws.crossSelectCourses;
+  const catalogNeedsIdb = ws.catalog.courses.length > LOCAL_STORAGE_CATALOG_COURSE_LIMIT;
+  const crossNeedsIdb = ws.crossSelectCourses.length > LOCAL_STORAGE_CROSS_COURSE_LIMIT;
+  const savedAt = Date.now();
+
+  const hotPayload = buildUserHotPayload(ws, {
+    savedAt,
+    catalogStoredInIdb: catalogNeedsIdb,
+    crossStoredInIdb: crossNeedsIdb,
+  });
+
+  const entries: Array<[string, unknown]> = [[IDB_KEY_USER, hotPayload]];
+  if (catalogDirty) entries.push([IDB_KEY_CATALOG, ws.catalog]);
+  if (crossDirty) entries.push([IDB_KEY_CROSS, ws.crossSelectCourses]);
+
+  try {
+    await idbWriteEntries(db, entries);
+  } catch (err) {
+    if (isQuotaError(err)) {
+      if (prevRefs) {
+        if (catalogDirty) prevRefs.failedCatalog = ws.catalog;
+        if (crossDirty) prevRefs.failedCross = ws.crossSelectCourses;
+      }
+      return { ok: false, quotaExceeded: true, storedInIndexedDb: false };
+    }
+    return saveWorkspaceSplit(ws, prevRefs);
+  }
+
+  if (prevRefs) {
+    if (catalogDirty) {
+      prevRefs.catalog = ws.catalog;
+      prevRefs.failedCatalog = undefined;
+    }
+    if (crossDirty) {
+      prevRefs.crossSelectCourses = ws.crossSelectCourses;
+      prevRefs.failedCross = undefined;
+    }
+  }
+
+  // 同步更新轻量 localStorage 热镜像，并清理超阈值时遗留的旧大键以释放配额
+  try {
+    if (catalogNeedsIdb) {
+      localStorage.removeItem(STORAGE_KEY_CATALOG);
+    } else if (catalogDirty) {
+      localStorage.setItem(STORAGE_KEY_CATALOG, JSON.stringify(ws.catalog));
+    }
+
+    if (crossNeedsIdb) {
+      localStorage.removeItem(STORAGE_KEY_CROSS);
+    } else if (crossDirty) {
+      localStorage.setItem(STORAGE_KEY_CROSS, JSON.stringify(ws.crossSelectCourses));
+    }
+
+    localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(hotPayload));
+  } catch {
+    // IndexedDB 已完整提交，localStorage 镜像失败不影响数据持久性
+  }
+
+  return { ok: true, quotaExceeded: false, storedInIndexedDb: true };
 }
 
 export function saveWorkspace(ws: PersistedWorkspace): SaveWorkspaceResult {

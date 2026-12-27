@@ -97,6 +97,21 @@ export function createApp(options: CreateAppOptions = {}) {
     max: 45,
     message: '全校开课检索过于频繁，请稍后再试',
   });
+  const syncRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 4,
+    message: '全量同步课程目录过于频繁，请 1 分钟后再试',
+  });
+  const queryRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 60,
+    message: '课程查询请求过于频繁，请稍后再试',
+  });
+  const sessionRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 30,
+    message: '会话状态探测过于频繁，请稍后再试',
+  });
 
   // 健康检查（不透出学号等个人敏感字段，仅返回只读模式与登录布尔态）
   app.get('/api/health', (_req, res) => {
@@ -187,10 +202,11 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json(result);
   });
 
-  app.get('/api/auth/session', async (_req, res) => {
+  app.get('/api/auth/session', sessionRateLimiter, async (req, res) => {
+    const forceCheck = req.query.force === '1';
     const [alive, jwxtAlive] = await Promise.all([
-      cas.isSessionAlive(true),
-      cas.jwxtLoggedIn ? cas.isJwxtAlive(true) : Promise.resolve(false),
+      cas.isSessionAlive(forceCheck),
+      cas.jwxtLoggedIn ? cas.isJwxtAlive(forceCheck) : Promise.resolve(false),
     ]);
     res.json({ alive, jwxtAlive, ...cas.getStatus() });
   });
@@ -204,7 +220,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
   // ── 选课轮次与只读课程拉取 API (xkfw.xjtu.edu.cn) ──
 
-  app.get('/api/xkfw/batches', async (_req, res) => {
+  app.get('/api/xkfw/batches', queryRateLimiter, async (_req, res) => {
     try {
       const batches = await xkfw.getBatches();
       res.json({ batches });
@@ -213,7 +229,7 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.post('/api/xkfw/batches/enter', async (req, res) => {
+  app.post('/api/xkfw/batches/enter', queryRateLimiter, async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const batchCode = asBoundedString(body.batchCode, 64);
     if (!batchCode) {
@@ -232,7 +248,7 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json({ campuses: xkfw.getCampuses(), currentCampus: cas.campus });
   });
 
-  app.get('/api/xkfw/courses/selected', async (_req, res) => {
+  app.get('/api/xkfw/courses/selected', queryRateLimiter, async (_req, res) => {
     try {
       const courses = await xkfw.querySelected();
       res.json({ courses });
@@ -241,7 +257,7 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.get('/api/xkfw/courses/pool/:type', async (req, res) => {
+  app.get('/api/xkfw/courses/pool/:type', queryRateLimiter, async (req, res) => {
     const type = asBoundedString(req.params.type, 16).toUpperCase() as Exclude<
       CoursePoolType,
       'MANUAL'
@@ -264,7 +280,7 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.post('/api/xkfw/sync', async (req, res) => {
+  app.post('/api/xkfw/sync', syncRateLimiter, async (req, res) => {
     if (xkfw.isSyncInFlight()) {
       res.status(429).json({ error: '正在同步课程目录，请等待当前同步完成' });
       return;
@@ -368,7 +384,7 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.get('/api/xkfw/capacity/:teachingClassId', async (req, res) => {
+  app.get('/api/xkfw/capacity/:teachingClassId', queryRateLimiter, async (req, res) => {
     const teachingClassId = asBoundedString(req.params.teachingClassId, 80);
     if (!teachingClassId || !/^[A-Za-z0-9_.-]+$/.test(teachingClassId)) {
       res.status(400).json({ error: '教学班编号格式不合法' });
@@ -385,7 +401,7 @@ export function createApp(options: CreateAppOptions = {}) {
   // ── 本科教务系统全校开课只读查询 API (jwxt.xjtu.edu.cn，用于合并全校开课与提前跨选) ──
 
   // 纯只读状态查询（不触发跨站 SSO 跳转副作用）
-  app.get('/api/jwxt/status', async (_req, res) => {
+  app.get('/api/jwxt/status', sessionRateLimiter, async (_req, res) => {
     try {
       const st = cas.getStatus();
       const ready = st.jwxtLoggedIn ? await cas.isJwxtAlive() : false;
@@ -413,7 +429,7 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.post('/api/jwxt/sync', async (req, res) => {
+  app.post('/api/jwxt/sync', syncRateLimiter, async (req, res) => {
     if (jwxt.isSyncInFlight()) {
       res.status(429).json({ error: '正在同步教务全校课表，请等待当前任务完成' });
       return;
@@ -445,7 +461,7 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.get('/api/jwxt/meta', async (_req, res) => {
+  app.get('/api/jwxt/meta', queryRateLimiter, async (_req, res) => {
     try {
       const meta = await jwxt.getMetadata();
       res.json(meta);
