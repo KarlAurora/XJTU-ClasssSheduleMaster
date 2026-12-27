@@ -687,13 +687,27 @@ export class XkfwReadOnlyClient {
   private studentProfile: StudentProfileHints = {};
   private syncInFlight = false;
 
-  constructor(private readonly cas: XjtuCasSession) {}
+  private cacheEpoch: number;
+
+  constructor(private readonly cas: XjtuCasSession) {
+    this.cacheEpoch = cas.currentEpoch;
+  }
+
+  private ensureCacheEpoch(): void {
+    if (this.cacheEpoch === this.cas.currentEpoch) return;
+    this.cacheEpoch = this.cas.currentEpoch;
+    this.clearCache();
+    this.batchTypeMap.clear();
+    this.batchNameMap.clear();
+    this.setCampusList([]);
+  }
 
   public isSyncInFlight(): boolean {
     return this.syncInFlight;
   }
 
   public getStudentProfile(): StudentProfileHints {
+    this.ensureCacheEpoch();
     return { ...this.studentProfile };
   }
 
@@ -705,6 +719,7 @@ export class XkfwReadOnlyClient {
   }
 
   public getCampuses(): CampusInfo[] {
+    this.ensureCacheEpoch();
     return this.campusList;
   }
 
@@ -718,6 +733,7 @@ export class XkfwReadOnlyClient {
   }
 
   private async ensureAlive(): Promise<void> {
+    this.ensureCacheEpoch();
     if (!this.cas.token) {
       throw new Error('尚未登录西交选课系统');
     }
