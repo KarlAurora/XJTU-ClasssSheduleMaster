@@ -433,7 +433,7 @@ export function AutoSchedulerModal({
                 <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-500 flex items-center justify-center mb-3">
                   <Wand2 className="w-6 h-6" />
                 </div>
-                <h3 className="text-sm font-bold text-slate-800">尚未搜索</h3>
+                <h3 className="text-sm font-bold text-slate-800">准备就绪</h3>
                 <p className="text-xs text-slate-500 mt-1 max-w-sm leading-relaxed">
                   勾选课程和偏好后开始排课。
                 </p>
@@ -442,10 +442,10 @@ export function AutoSchedulerModal({
               <div className="p-5 rounded-xl bg-rose-50 border border-rose-200 space-y-2.5">
                 <div className="flex items-center gap-2 text-sm font-bold text-rose-800">
                   <AlertTriangle className="w-5 h-5 text-rose-600" />
-                  <span>{result.truncated ? '已达搜索上限，尚未找到方案' : '未找到无冲突方案'}</span>
+                  <span>{result.truncated && !result.conflictPairs?.length ? '已达搜索上限，尚未找到方案' : '未找到无冲突方案'}</span>
                 </div>
                 <p className="text-xs text-rose-700 leading-relaxed">
-                  {result.truncated ? '本次搜索未完成，可减少课程后重试。' : result.unsolvableReason}
+                  {result.truncated && !result.conflictPairs?.length ? '可减少课程后重试。' : result.unsolvableReason}
                 </p>
                 {result.conflictPairs && result.conflictPairs.length > 0 && (
                   <div className="pt-1 space-y-1">
@@ -467,8 +467,7 @@ export function AutoSchedulerModal({
                   <span>
                     共探索到 <strong className="text-slate-800">{result.totalExplored}</strong>{' '}
                     种合法组合
-                    {result.truncated ? '（已达搜索上限）' : ''}，显示评分最高的{' '}
-                    {result.solutions.length}：
+                    {result.truncated ? '（已达搜索上限）' : ''}，推荐 {result.solutions.length} 套方案：
                   </span>
                 </div>
                 {result.solutions.map((sol, idx) => renderSolutionCard(sol, idx))}

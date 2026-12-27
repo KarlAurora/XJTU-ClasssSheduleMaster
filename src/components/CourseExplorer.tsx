@@ -709,7 +709,7 @@ export const CourseExplorer = memo(function CourseExplorer({
               </button>
             </div>
             <p className="text-[11px] opacity-90 leading-relaxed">
-              可在全校课表中查找尚未开放选课的体育课程。
+              体育选课尚未开放时，可在同步时合并全校课表，或直接检索体育中心开课。
             </p>
           </div>
         )}
@@ -747,7 +747,7 @@ export const CourseExplorer = memo(function CourseExplorer({
             </div>
             <p className="text-[11px] opacity-90 leading-relaxed">
               {poolFilter === 'FANKC'
-                ? '依据课程号和行政班推断，归类可在课程详情中调整。'
+                ? '按本专业课程号和行政班归类，可在全校开课或课程详情中调整。'
                 : '可在课程详情中调整归类。'}
             </p>
           </div>

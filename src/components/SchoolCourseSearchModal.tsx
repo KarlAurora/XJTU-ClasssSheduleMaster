@@ -331,7 +331,7 @@ export function SchoolCourseSearchModal({
               <span>
                 {needsSafetyVerify ? (
                   <>
-                    需完成<strong>短信或邮箱验证</strong>才能查看真实课表。
+                    需完成<strong>短信或邮箱验证（免重输密码）</strong>才能查看真实课表。
                   </>
                 ) : (
                   <>

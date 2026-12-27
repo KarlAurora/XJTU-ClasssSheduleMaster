@@ -1011,7 +1011,7 @@ export function ConnectXkfwModal({
                         同时同步教务全校课表
                       </strong>
                       <span className="block text-[11px] text-amber-800 mt-0.5">
-                        补充尚未开放选课的教学班，并尝试按培养方案归类。
+                        补充尚未开放选课的教学班，按课程号和行政班归类，可手动调整。
                       </span>
                     </span>
                   </label>
@@ -1075,8 +1075,8 @@ export function ConnectXkfwModal({
                       <Loader2 className="w-4 h-4 animate-spin" />
                       <span>
                         {includeJwxt && jwxtReady
-                          ? '正在同步选课池和全校课表…'
-                          : '正在同步选课池…'}
+                          ? '正在同步选课池和全校课表（约 8–20 秒）…'
+                          : '正在同步选课池（约 5–12 秒）…'}
                       </span>
                     </>
                   ) : (
