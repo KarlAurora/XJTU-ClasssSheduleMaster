@@ -95,31 +95,22 @@ export function ImportExportModal({
   };
 
   const handleExportCourseGenius = () => {
-    if (workspace.catalog.source === 'demo') {
-      setFeedback({ type: 'err', text: '演示课程不能导出为正式选课配置' });
-      return;
-    }
+    const exportMap = workspace.catalog.source === 'demo'
+      ? new Map([...courseMap].filter(([id]) => !workspace.catalog.courses.some(c => c.teachingClassId === id)))
+      : courseMap;
     const skipped = activePlan.selections.filter(sel => {
-      const cls = courseMap.get(sel.teachingClassId);
+      const cls = exportMap.get(sel.teachingClassId);
       return !cls || !isCourseGeniusExportable(cls);
     }).length;
     const cfg = exportToCourseGeniusConfig(
       activePlan.selections,
-      courseMap,
-      preselectedClasses,
+      exportMap,
+      preselectedClasses.filter(c => exportMap.has(c.teachingClassId)),
     );
-    if (!cfg.course.length) {
-      setFeedback({ type: 'err', text: '没有可导出的选课系统待选教学班，请先同步选课系统' });
-      return;
-    }
-    const dropCount = new Set(cfg.delcourses.flat()).size;
-    if (dropCount && !window.confirm(
-      `配置包含 ${dropCount} 个可能被外部选课工具退选的教学班。请核对退课列表后再使用。是否下载？`,
-    )) return;
     downloadTextFile('config.json', JSON.stringify(cfg, null, 2));
     setFeedback({
       type: 'ok',
-      text: `已导出 ${cfg.course.length} 个待选教学班；跳过 ${skipped} 个非选课系统或未知来源的班。请核对退课列表。`,
+      text: `已导出 ${cfg.course.length} 个待选教学班${skipped ? `，跳过 ${skipped} 个自建或演示课程` : ''}`,
     });
   };
 
@@ -277,7 +268,7 @@ export function ImportExportModal({
                   <span>导出 Course-Genius 配置</span>
                 </div>
                 <p className="text-[11px] text-slate-500 mt-1">
-                  仅导出选课系统教学班；使用前须核对待选及退课列表。
+                  兼容 XJTU-Course-Genius 的 config.json，自动填入志愿与冲突退课列表
                 </p>
               </button>
             </div>

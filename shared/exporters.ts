@@ -181,10 +181,10 @@ export interface CourseGeniusConfig {
   delcourses: string[][];
 }
 
-/** Only export actual selection-system classes; a planner-only ID is not an enrollment ID. */
+/** 排除自建、演示和缺少真实教学班号的课程。 */
 export function isCourseGeniusExportable(c: CourseClass): boolean {
-  return c.dataSource === 'xkfw' && c.classType !== 'MANUAL' &&
-    !c.teachingClassId.startsWith('JWXT-');
+  return c.dataSource !== 'manual' && c.dataSource !== 'demo' && c.classType !== 'MANUAL' &&
+    !c.teachingClassId.startsWith('MANUAL-') && !c.teachingClassId.startsWith('JWXT-');
 }
 
 /**
@@ -199,8 +199,8 @@ export function exportToCourseGeniusConfig(
 ): CourseGeniusConfig {
   const course: string[][] = [];
   const delcourses: string[][] = [];
-  const verifiedPreselected = preselectedClasses.filter(isCourseGeniusExportable);
-  const preselectedIds = new Set(verifiedPreselected.map((c) => c.teachingClassId));
+  const exportablePreselected = preselectedClasses.filter(isCourseGeniusExportable);
+  const preselectedIds = new Set(exportablePreselected.map((c) => c.teachingClassId));
 
   for (const sel of selections) {
     const c = courseMap.get(sel.teachingClassId);
@@ -222,7 +222,7 @@ export function exportToCourseGeniusConfig(
     ]);
 
     // 找出已预置/已选课程中与该课时间冲突或同门不同班的课，填入 delcourses
-    const toDelete = verifiedPreselected
+    const toDelete = exportablePreselected
       .filter(
         (pre) =>
           pre.teachingClassId !== c.teachingClassId &&

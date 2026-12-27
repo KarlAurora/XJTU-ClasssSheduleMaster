@@ -624,8 +624,8 @@ describe('exporters', () => {
   });
 
   it('exports XJTU-Course-Genius compatible config.json with auto-computed delcourses', () => {
-    const preOs1 = { ...map.get('202520262COMP301201')!, dataSource: 'xkfw' as const };
-    const os2 = { ...map.get('202520262COMP301202')!, dataSource: 'xkfw' as const };
+    const preOs1 = { ...map.get('202520262COMP301201')!, dataSource: undefined };
+    const os2 = { ...map.get('202520262COMP301202')!, dataSource: 'jwxt' as const };
     const verifiedMap = new Map(map).set(os2.teachingClassId, os2);
     const cfg = exportToCourseGeniusConfig(
       [{ teachingClassId: os2.teachingClassId, volunteerRank: '1' }],
@@ -639,7 +639,7 @@ describe('exporters', () => {
     // 同门课的预置班应自动出现在 delcourses 中
     expect(cfg.delcourses[0]).toContain(preOs1.teachingClassId);
   });
-  it('does not emit planner-only, demonstration or unverified identifiers in enrollment/withdrawal fields', () => {
+  it('does not emit planner-only, demonstration or synthetic identifiers in enrollment/withdrawal fields', () => {
     const base = map.get('202520262COMP301202')!;
     const classes: CourseClass[] = [
       { ...base, teachingClassId: 'real', dataSource: 'xkfw' },
@@ -648,14 +648,15 @@ describe('exporters', () => {
       { ...base, teachingClassId: 'jwxt', dataSource: 'jwxt' },
       { ...base, teachingClassId: 'JWXT-SYNTHETIC', dataSource: 'xkfw' },
       { ...base, teachingClassId: 'legacy', dataSource: undefined },
+      { ...base, teachingClassId: 'MANUAL-123', dataSource: undefined },
     ];
     const cfg = exportToCourseGeniusConfig(
       classes.map(c => ({ teachingClassId: c.teachingClassId })),
       new Map(classes.map(c => [c.teachingClassId, c])),
-      classes.slice(1),
+      classes.filter(c => !['real', 'jwxt', 'legacy'].includes(c.teachingClassId)),
     );
-    expect(cfg.course.map(c => c[0])).toEqual(['real']);
-    expect(cfg.delcourses).toEqual([[]]);
+    expect(cfg.course.map(c => c[0])).toEqual(['real', 'jwxt', 'legacy']);
+    expect(cfg.delcourses).toEqual([[], [], []]);
   });
 
 });
