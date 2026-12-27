@@ -32,6 +32,8 @@ import {
 import {
   extractPeTier,
   formatPeGroupName,
+  matchesCoursePoolFilter,
+  type CoursePoolFilter,
   resolveCourseNature,
 } from '@shared/courseClassification';
 import { evaluateCandidateAgainstPlan } from '@shared/conflictEngine';
@@ -60,11 +62,11 @@ interface CourseExplorerProps {
   onOpenSchoolCourseSearch: () => void;
 }
 
-type PoolFilter = 'ALL' | 'PRESELECTED' | CoursePoolType;
+type PoolFilter = CoursePoolFilter;
 type NatureFilter = 'ALL' | CourseNature;
 
 const POOL_TABS: Array<{ key: PoolFilter; label: string }> = [
-  { key: 'ALL', label: '全部' },
+  { key: 'IN_PLAN', label: '培养方案内' },
   { key: 'TJKC', label: '主修推荐' },
   { key: 'FANKC', label: '方案内跨选' },
   { key: 'FAWKC', label: '跨专业跨选' },
@@ -72,6 +74,7 @@ const POOL_TABS: Array<{ key: PoolFilter; label: string }> = [
   { key: 'TYKC', label: '体育' },
   { key: 'MANUAL', label: '自定义' },
   { key: 'PRESELECTED', label: '系统已选' },
+  { key: 'ALL', label: '全部' },
 ];
 
 const POOL_PRIORITY: Record<CoursePoolType, number> = {
@@ -135,7 +138,7 @@ export const CourseExplorer = memo(function CourseExplorer({
   onRefreshCapacity,
   onOpenSchoolCourseSearch,
 }: CourseExplorerProps) {
-  const [poolFilter, setPoolFilter] = useState<PoolFilter>('ALL');
+  const [poolFilterChoice, setPoolFilter] = useState<PoolFilter | null>(null);
   const [natureFilter, setNatureFilter] = useState<NatureFilter>('ALL');
   const [sportFilter, setSportFilter] = useState<string>('ALL');
   const [campusFilter, setCampusFilter] = useState<string>('ALL');
@@ -214,6 +217,7 @@ export const CourseExplorer = memo(function CourseExplorer({
   const poolCounts = useMemo(() => {
     const counts: Record<PoolFilter, number> = {
       ALL: allCourses.length,
+      IN_PLAN: 0,
       PRESELECTED: 0,
       TJKC: 0,
       FANKC: 0,
@@ -224,10 +228,13 @@ export const CourseExplorer = memo(function CourseExplorer({
     };
     for (const c of allCourses) {
       counts[c.classType]++;
+      if (matchesCoursePoolFilter(c, 'IN_PLAN')) counts.IN_PLAN++;
       if (c.isPreselected) counts.PRESELECTED++;
     }
     return counts;
   }, [allCourses]);
+  // 仅有全校教务目录时，默认展示全部，避免首屏为空。
+  const poolFilter = poolFilterChoice ?? (poolCounts.IN_PLAN > 0 ? 'IN_PLAN' : 'ALL');
 
   // 统计当前选课池下各细分性质课程数（复用预计算索引）
   const natureCounts = useMemo(() => {
@@ -243,10 +250,7 @@ export const CourseExplorer = memo(function CourseExplorer({
     };
     for (const item of indexedCourses) {
       const c = item.course;
-      if (poolFilter === 'PRESELECTED' && !c.isPreselected) continue;
-      if (poolFilter !== 'ALL' && poolFilter !== 'PRESELECTED' && c.classType !== poolFilter) {
-        continue;
-      }
+      if (!matchesCoursePoolFilter(c, poolFilter)) continue;
       counts.ALL++;
       counts[item.nature]++;
     }
@@ -288,11 +292,7 @@ export const CourseExplorer = memo(function CourseExplorer({
 
     for (const item of indexedCourses) {
       const c = item.course;
-      if (poolFilter === 'PRESELECTED') {
-        if (!c.isPreselected) continue;
-      } else if (poolFilter !== 'ALL' && c.classType !== poolFilter) {
-        continue;
-      }
+      if (!matchesCoursePoolFilter(c, poolFilter)) continue;
 
       if (natureFilter !== 'ALL' && item.nature !== natureFilter) {
         continue;
