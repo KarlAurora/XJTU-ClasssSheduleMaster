@@ -16,6 +16,7 @@ import {
   resolveCourseNature,
 } from '@shared/courseClassification';
 import { analyzePlan } from '@shared/conflictEngine';
+import { selectionsForSchedule } from '@shared/scheduleSelections';
 import { deriveTrainingPlanFromCatalog } from '@shared/demoData';
 import {
   createDefaultWorkspace,
@@ -862,16 +863,9 @@ export default function App() {
   const handleApplyAutoSchedule = useCallback(
     (classes: CourseClass[]) => {
       updateActivePlan((plan) => {
-        const lockedIdSet = new Set(
-          plan.selections.filter((s) => s.locked).map((s) => s.teachingClassId),
-        );
         return {
           ...plan,
-          selections: classes.map((c) => ({
-            teachingClassId: c.teachingClassId,
-            locked: lockedIdSet.has(c.teachingClassId),
-            volunteerRank: c.isPreselected ? '' : '1',
-          })),
+          selections: selectionsForSchedule(classes, plan.selections),
         };
       });
       showToast(`已应用智能无冲突方案（共 ${classes.length} 门课）`);
@@ -885,19 +879,12 @@ export default function App() {
       const id = `plan-${Date.now()}`;
       setWorkspace((prev) => {
         const curPlan = prev.plans.find((p) => p.id === prev.activePlanId) ?? prev.plans[0];
-        const lockedIdSet = new Set(
-          curPlan.selections.filter((s) => s.locked).map((s) => s.teachingClassId),
-        );
         const newPlan: SchedulePlan = {
           id,
           name,
           createdAt: now,
           updatedAt: now,
-          selections: classes.map((c) => ({
-            teachingClassId: c.teachingClassId,
-            locked: lockedIdSet.has(c.teachingClassId),
-            volunteerRank: c.isPreselected ? '' : '1',
-          })),
+          selections: selectionsForSchedule(classes, curPlan.selections),
         };
         return {
           ...prev,
