@@ -835,20 +835,17 @@ export class XjtuCasSession {
       return { error: '验证码错误' };
     }
 
-    this.currentMFA.trustAgent = 'true';
+    const verifiedMFA = this.currentMFA;
+    verifiedMFA.trustAgent = 'true';
 
     try {
-      if (this.currentMFA.flow === 'sec') {
-        const outcome = await this.finishSafetyVerifyLogin(opEpoch);
-        if (this.epoch === opEpoch) this.currentMFA = null;
-        return outcome;
-      }
-
-      const outcome = await this.completeMFALogin(opEpoch);
-      if (this.epoch === opEpoch) this.currentMFA = null;
+      const outcome = verifiedMFA.flow === 'sec'
+        ? await this.finishSafetyVerifyLogin(opEpoch)
+        : await this.completeMFALogin(opEpoch);
+      if (this.epoch === opEpoch && this.currentMFA === verifiedMFA) this.currentMFA = null;
       return outcome;
     } catch (err) {
-      if (this.epoch === opEpoch) this.currentMFA = null;
+      if (this.epoch === opEpoch && this.currentMFA === verifiedMFA) this.currentMFA = null;
       return { error: `MFA 验证通过但完成登录失败：${sanitizeErrorMessage(err)}` };
     }
   }
