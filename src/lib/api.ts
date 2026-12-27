@@ -44,6 +44,7 @@ export interface UnifiedSyncResponse {
   mergeStats?: {
     xkfwCount: number;
     jwxtAddedCount: number;
+    jwxtAddedInPlanCount?: number;
     jwxtAddedCrossCount: number;
     jwxtAddedGeneralCount: number;
     enrichedCount: number;

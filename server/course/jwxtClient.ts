@@ -11,11 +11,13 @@ import type {
 } from '../../shared/types.js';
 import { classifyCourseNature, resolveCourseNature } from '../../shared/courseClassification.js';
 import {
+  backfillSessionLocations,
+  extractCourseSchedule,
   formatLocationsSummary,
-  formatSessionsSummary,
-  parseTeachingPlaceString,
+  type RawTeachingTimeItem,
 } from '../../shared/scheduleParser.js';
 import { JWXT_BASE_URL, XjtuCasSession } from '../auth/casClient.js';
+import type { StudentProfileHints } from './xkfwClient.js';
 
 const KCBCX_BASE = `${JWXT_BASE_URL}/jwapp/sys/kcbcx`;
 const KCBCX_INDEX_URL = `${KCBCX_BASE}/*default/index.do`;
@@ -88,7 +90,8 @@ export function normalizeJwxtSchoolCourseRows(
 
     const classified = classifyCourseNature({
       classType,
-      courseTypeName: electiveDisplay || natureDisplay || (isGeneral ? '基础通识' : '全校开课 · 跨选预览'),
+      courseTypeName:
+        electiveDisplay || natureDisplay || (isGeneral ? '基础通识' : '跨专业跨选（全校课表）'),
       courseTypeCode: electiveCode || natureCode,
       courseNatureName: natureDisplay,
       courseNatureCode: natureCode,
@@ -107,7 +110,28 @@ export function normalizeJwxtSchoolCourseRows(
       campusCode;
 
     const rawTimePlace = asString(raw.YPSJDD);
-    const sessions = parseTeachingPlaceString(rawTimePlace);
+    const rawTimeFallback = asString(raw.SKSJ ?? raw.SKSJDD);
+    const rawLocFallback = asString(raw.SKDD ?? raw.JASMC);
+    const syntheticTimeList: RawTeachingTimeItem[] | undefined =
+      !rawTimePlace && !rawTimeFallback && raw.SKXQ && raw.KSJC
+        ? [
+            {
+              dayOfWeek: asString(raw.SKXQ),
+              beginSection: asString(raw.KSJC),
+              endSection: asString(raw.JSJC) || asString(raw.KSJC),
+              weekBin: asString(raw.SKZC),
+              weekName: asString(raw.ZCMC),
+              classroomName: rawLocFallback,
+            },
+          ]
+        : undefined;
+
+    const schedule = extractCourseSchedule({
+      teachingTimeList: syntheticTimeList,
+      teachingPlace: rawTimePlace,
+      timeText: rawTimeFallback,
+      locationText: rawLocFallback,
+    });
 
     const classGroup = asString(raw.SKBJ);
     const remarkParts: string[] = [];
@@ -128,7 +152,7 @@ export function normalizeJwxtSchoolCourseRows(
         classified.displayLabel ||
         electiveDisplay ||
         natureDisplay ||
-        (isGeneral ? '基础通识' : '全校开课 · 跨选预览'),
+        (isGeneral ? '基础通识' : '跨专业跨选（全校课表）'),
       courseTypeCode: electiveCode || natureCode || undefined,
       courseNature: classified.nature,
       courseNatureSource: classified.source,
@@ -139,9 +163,10 @@ export function normalizeJwxtSchoolCourseRows(
       departmentName: asString(raw.KKDWDM_DISPLAY) || undefined,
       campus: campusCode,
       campusName,
-      teachingPlace: formatLocationsSummary(sessions, rawTimePlace),
-      classTime: sessions.length > 0 ? formatSessionsSummary(sessions) : rawTimePlace || '时间待定',
-      sessions,
+      teachingPlace: schedule.teachingPlace,
+      classTime: schedule.classTime,
+      rawSchedule: schedule.rawSchedule,
+      sessions: schedule.sessions,
       capacity: asNumber(raw.KRL),
       selectedCount: asNumber(raw.XKZRS ?? raw.NSXKRS),
       remark: remarkParts.join(' · '),
@@ -217,10 +242,50 @@ export function buildJwxtQuerySetting(params: SchoolCourseSearchParams): string 
 export interface UnifiedMergeStats {
   xkfwCount: number;
   jwxtAddedCount: number;
+  jwxtAddedInPlanCount: number;
   jwxtAddedCrossCount: number;
   jwxtAddedGeneralCount: number;
   enrichedCount: number;
 }
+
+export interface MergeCatalogOptions {
+  studentProfile?: StudentProfileHints;
+}
+
+const GENERIC_CLASS_GROUP_REGEX = /^(?:全校|校公选|通识|公选|跨选|体育|重修|辅修)/;
+
+function splitClassGroupTokens(classGroup?: string): string[] {
+  if (!classGroup) return [];
+  return Array.from(
+    new Set(
+      classGroup
+        .split(/[,，、;；/\s]+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 2 && !GENERIC_CLASS_GROUP_REGEX.test(s)),
+    ),
+  );
+}
+
+function normalizeCourseNumber(code?: string): string {
+  return (code || '').trim().toUpperCase();
+}
+
+const GENERIC_XKFW_TYPE_NAMES = new Set([
+  '',
+  'TJKC',
+  'FANKC',
+  'FAWKC',
+  'XGXK',
+  'TYKC',
+  '主修推荐',
+  '方案内',
+  '方案内课程',
+  '方案内跨选',
+  '方案外',
+  '方案外课程',
+  '方案外跨选',
+  '跨专业跨选',
+]);
 
 /**
  * 将选课系统 (xkfw) 校区代码/名称映射为本科教务系统 (jwxt) 的校区代码 (1兴庆/2雁塔/3曲江/4苏州/5创新港)
@@ -274,12 +339,17 @@ export function inferTermCodeFromBatch(
 
 /**
  * 将选课系统 (xkfw) 课程池与本科教务全校课表 (jwxt) 合并为单一统一课程目录：
- * 1) 对已在 xkfw 中的课程：按教学班号/课程号用 jwxt 元数据补强（尤其是用 XGXKLBDM 自动区分通识核心/通识选修，以及补充面向班级 SKBJ、课序号、学时）；
- * 2) 对 xkfw 中缺失的课程（如第一轮未开放的跨专业课程 FAWKC）：自动并入统一目录并标注来源为 jwxt，实现单入口排课与跨选。
+ * 1) 对已在 xkfw 中的课程：按教学班号/课程号用 jwxt 元数据补强（包括 XGXKLBDM 通识核心/选修分类、面向班级 SKBJ、缺失教室回填）；
+ * 2) 对 xkfw 中缺失的教务教学班，精准区分「方案内跨选 (FANKC)」与「跨专业跨选 (FAWKC)」：
+ *    - 课程号已存在于 xkfw 的 TJKC / FANKC 中 -> 自动归为 FANKC（方案内跨选 · 同课平行班）并继承原课程性质；
+ *    - 面向行政班 SKBJ 精准命中本学生行政班 -> 自动归为 FANKC（方案内跨选 · 面向本班）；
+ *    - 课程号属于 TYKC / XGXK -> 归回对应池，避免污染跨专业池；
+ *    - 其余真正属于其他专业的课程 -> 归为 FAWKC（跨专业跨选）。
  */
 export function mergeXkfwAndJwxtCourses(
   xkfwCourses: CourseClass[],
   jwxtCourses: CourseClass[],
+  options?: MergeCatalogOptions,
 ): { courses: CourseClass[]; stats: UnifiedMergeStats } {
   const jwxtById = new Map<string, CourseClass>();
   const jwxtByCourseNo = new Map<string, CourseClass>();
@@ -288,105 +358,267 @@ export function mergeXkfwAndJwxtCourses(
     if (!jwxtById.has(jc.teachingClassId)) {
       jwxtById.set(jc.teachingClassId, jc);
     }
-    if (jc.courseNumber && !jwxtByCourseNo.has(jc.courseNumber)) {
-      jwxtByCourseNo.set(jc.courseNumber, jc);
+    const cno = normalizeCourseNumber(jc.courseNumber);
+    if (cno && !jwxtByCourseNo.has(cno)) {
+      jwxtByCourseNo.set(cno, jc);
     } else if (
-      jc.courseNumber &&
+      cno &&
       (jc.courseNature === 'general_core' || jc.courseNature === 'general_elective')
     ) {
-      jwxtByCourseNo.set(jc.courseNumber, jc);
+      jwxtByCourseNo.set(cno, jc);
     }
   }
+
+  // 从 xkfw 权威课程池建立「培养方案内 / 体育 / 通识」课程号索引，用于识别 jwxt 新增平行班归属
+  const xkfwInPlanByCourseNo = new Map<string, CourseClass>();
+  const xkfwPeCourseNos = new Set<string>();
+  const xkfwGeneralByCourseNo = new Map<string, CourseClass>();
 
   const merged: CourseClass[] = [];
   const seenIds = new Set<string>();
   let enrichedCount = 0;
 
+  // 统计主修推荐 (TJKC) 在 jwxt 中精确匹配到的行政班频次，用于精准推导学生本人行政班
+  const adminClassCourseHits = new Map<string, Set<string>>();
+  const matchedTjkcCourseKeys = new Set<string>();
+
   for (const xc of xkfwCourses) {
     seenIds.add(xc.teachingClassId);
+    const cno = normalizeCourseNumber(xc.courseNumber);
     const exactMatch = jwxtById.get(xc.teachingClassId);
-    const courseMatch =
-      exactMatch ?? (xc.courseNumber ? jwxtByCourseNo.get(xc.courseNumber) : undefined);
-
-    if (!courseMatch) {
-      merged.push(xc);
-      continue;
-    }
+    const courseMatch = exactMatch ?? (cno ? jwxtByCourseNo.get(cno) : undefined);
 
     const updated: CourseClass = { ...xc };
     let didEnrich = false;
 
-    // 若 xkfw 未给出明确细分性质（尤其通识核心 vs 通识选修），用 jwxt 的权威字段补强
-    const curNature = resolveCourseNature(updated);
-    const jwxtNature = resolveCourseNature(courseMatch);
-    const canUpgradeGeneral =
-      updated.classType === 'XGXK' &&
-      (jwxtNature === 'general_core' || jwxtNature === 'general_elective') &&
-      (curNature === 'unknown' || updated.courseNatureSource === 'inferred');
-    const canUpgradeUnknown =
-      curNature === 'unknown' &&
-      jwxtNature !== 'unknown' &&
-      jwxtNature !== 'cross_elective';
+    if (courseMatch) {
+      // 若 xkfw 未给出明确细分性质（尤其通识核心 vs 通识选修），用 jwxt 的权威字段补强
+      const curNature = resolveCourseNature(updated);
+      const jwxtNature = resolveCourseNature(courseMatch);
+      const canUpgradeGeneral =
+        updated.classType === 'XGXK' &&
+        (jwxtNature === 'general_core' || jwxtNature === 'general_elective') &&
+        (curNature === 'unknown' || updated.courseNatureSource === 'inferred');
+      const canUpgradeUnknown =
+        curNature === 'unknown' &&
+        jwxtNature !== 'unknown' &&
+        jwxtNature !== 'cross_elective';
 
-    if (canUpgradeGeneral || canUpgradeUnknown) {
-      updated.courseNature = jwxtNature;
-      updated.courseNatureSource = 'jwxt';
-      if (courseMatch.courseTypeName) updated.courseTypeName = courseMatch.courseTypeName;
-      if (courseMatch.courseTypeCode) updated.courseTypeCode = courseMatch.courseTypeCode;
-      if (courseMatch.rawNatureLabel) {
-        updated.rawNatureLabel = [updated.rawNatureLabel, courseMatch.rawNatureLabel]
-          .filter(Boolean)
-          .join(' / ');
+      if (canUpgradeGeneral || canUpgradeUnknown) {
+        updated.courseNature = jwxtNature;
+        updated.courseNatureSource = 'jwxt';
+        if (courseMatch.courseTypeName) updated.courseTypeName = courseMatch.courseTypeName;
+        if (courseMatch.courseTypeCode) updated.courseTypeCode = courseMatch.courseTypeCode;
+        if (courseMatch.rawNatureLabel) {
+          updated.rawNatureLabel = [updated.rawNatureLabel, courseMatch.rawNatureLabel]
+            .filter(Boolean)
+            .join(' / ');
+        }
+        didEnrich = true;
       }
-      didEnrich = true;
+
+      if (!updated.classGroup && exactMatch?.classGroup) {
+        updated.classGroup = exactMatch.classGroup;
+        didEnrich = true;
+      }
+      if (!updated.sectionNumber && exactMatch?.sectionNumber) {
+        updated.sectionNumber = exactMatch.sectionNumber;
+        didEnrich = true;
+      }
+      if (!updated.departmentName && courseMatch.departmentName) {
+        updated.departmentName = courseMatch.departmentName;
+        didEnrich = true;
+      }
+      if (!updated.hours && courseMatch.hours) {
+        updated.hours = courseMatch.hours;
+        didEnrich = true;
+      }
+      if (exactMatch && exactMatch.sessions.length > 0) {
+        if (updated.sessions.length === 0) {
+          updated.sessions = exactMatch.sessions;
+          updated.classTime = exactMatch.classTime;
+          updated.teachingPlace = formatLocationsSummary(
+            exactMatch.sessions,
+            exactMatch.teachingPlace || updated.teachingPlace,
+          );
+          if (!updated.rawSchedule && exactMatch.rawSchedule) {
+            updated.rawSchedule = exactMatch.rawSchedule;
+          }
+          didEnrich = true;
+        } else {
+          const backfilled = backfillSessionLocations(updated.sessions, exactMatch.sessions);
+          if (backfilled.filled) {
+            updated.sessions = backfilled.sessions;
+            updated.teachingPlace = formatLocationsSummary(
+              updated.sessions,
+              updated.teachingPlace,
+            );
+            didEnrich = true;
+          }
+        }
+      }
     }
 
-    if (!updated.classGroup && exactMatch?.classGroup) {
-      updated.classGroup = exactMatch.classGroup;
-      didEnrich = true;
+    if (cno) {
+      if (updated.classType === 'TJKC' || updated.classType === 'FANKC') {
+        const prev = xkfwInPlanByCourseNo.get(cno);
+        const prevNature = prev ? resolveCourseNature(prev) : 'unknown';
+        const curNature = resolveCourseNature(updated);
+        if (
+          !prev ||
+          (prev.classType !== 'TJKC' && updated.classType === 'TJKC') ||
+          (prevNature === 'unknown' && curNature !== 'unknown')
+        ) {
+          xkfwInPlanByCourseNo.set(cno, updated);
+        }
+      } else if (updated.classType === 'TYKC') {
+        xkfwPeCourseNos.add(cno);
+      } else if (updated.classType === 'XGXK') {
+        if (!xkfwGeneralByCourseNo.has(cno)) {
+          xkfwGeneralByCourseNo.set(cno, updated);
+        }
+      }
     }
-    if (!updated.sectionNumber && exactMatch?.sectionNumber) {
-      updated.sectionNumber = exactMatch.sectionNumber;
-      didEnrich = true;
-    }
-    if (!updated.departmentName && courseMatch.departmentName) {
-      updated.departmentName = courseMatch.departmentName;
-      didEnrich = true;
-    }
-    if (!updated.hours && courseMatch.hours) {
-      updated.hours = courseMatch.hours;
-      didEnrich = true;
-    }
-    if (updated.sessions.length === 0 && exactMatch && exactMatch.sessions.length > 0) {
-      updated.sessions = exactMatch.sessions;
-      updated.classTime = exactMatch.classTime;
-      if (!updated.teachingPlace) updated.teachingPlace = exactMatch.teachingPlace;
-      didEnrich = true;
+
+    if (updated.classType === 'TJKC' && updated.classGroup) {
+      const tokens = splitClassGroupTokens(updated.classGroup);
+      if (tokens.length > 0) {
+        matchedTjkcCourseKeys.add(updated.courseKey);
+        for (const tk of tokens) {
+          let hitSet = adminClassCourseHits.get(tk);
+          if (!hitSet) {
+            hitSet = new Set<string>();
+            adminClassCourseHits.set(tk, hitSet);
+          }
+          hitSet.add(updated.courseKey);
+        }
+      }
     }
 
     if (didEnrich) enrichedCount++;
     merged.push(updated);
   }
 
+  // 构建学生本人行政班集合（优先使用选课系统学生档案显式 className，其次用多门 TJKC 交集推导）
+  const studentAdminClasses = new Set<string>(
+    splitClassGroupTokens(options?.studentProfile?.className),
+  );
+  if (matchedTjkcCourseKeys.size >= 2) {
+    const threshold = Math.max(2, Math.ceil(matchedTjkcCourseKeys.size * 0.5));
+    for (const [token, coursesHit] of adminClassCourseHits.entries()) {
+      if (coursesHit.size >= threshold) {
+        studentAdminClasses.add(token);
+      }
+    }
+  }
+
+  let jwxtAddedInPlanCount = 0;
   let jwxtAddedCrossCount = 0;
   let jwxtAddedGeneralCount = 0;
 
   for (const jc of jwxtCourses) {
     if (seenIds.has(jc.teachingClassId)) continue;
     seenIds.add(jc.teachingClassId);
-    merged.push(jc);
-    if (jc.classType === 'XGXK') {
-      jwxtAddedGeneralCount++;
-    } else {
-      jwxtAddedCrossCount++;
+
+    const cno = normalizeCourseNumber(jc.courseNumber);
+
+    // 1) 体育课平行班归回 TYKC
+    if (cno && xkfwPeCourseNos.has(cno)) {
+      merged.push({
+        ...jc,
+        classType: 'TYKC',
+        courseNature: 'public_required',
+        courseNatureSource: 'xkfw',
+        courseTypeName: '公共体育（教务平行班）',
+        remark: [
+          jc.classGroup ? `面向班级：${jc.classGroup}` : '',
+          '来源：教务全校课表（本方案体育课其他教学班）',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+      });
+      jwxtAddedInPlanCount++;
+      continue;
     }
+
+    // 2) 基础通识课归入 XGXK
+    const xkfwGen = cno ? xkfwGeneralByCourseNo.get(cno) : undefined;
+    if (jc.classType === 'XGXK' || xkfwGen) {
+      const jcNature = resolveCourseNature(jc);
+      const genNature =
+        jcNature === 'general_core' || jcNature === 'general_elective'
+          ? jcNature
+          : xkfwGen
+            ? resolveCourseNature(xkfwGen)
+            : jcNature;
+      merged.push({
+        ...jc,
+        classType: 'XGXK',
+        courseNature: genNature === 'cross_elective' ? 'unknown' : genNature,
+      });
+      jwxtAddedGeneralCount++;
+      continue;
+    }
+
+    // 3) 课程号已在本专业 TJKC / FANKC 培养方案中 -> 自动识别为「方案内跨选 (FANKC)」
+    const inPlanRef = cno ? xkfwInPlanByCourseNo.get(cno) : undefined;
+    if (inPlanRef) {
+      const refNature = resolveCourseNature(inPlanRef);
+      const resolvedNature = refNature !== 'cross_elective' ? refNature : 'unknown';
+      const refLabel =
+        inPlanRef.courseTypeName && !GENERIC_XKFW_TYPE_NAMES.has(inPlanRef.courseTypeName)
+          ? `${inPlanRef.courseTypeName} · 方案内平行班`
+          : '方案内跨选（同课平行班）';
+
+      merged.push({
+        ...jc,
+        classType: 'FANKC',
+        courseNature: resolvedNature,
+        courseNatureSource: inPlanRef.courseNatureSource ?? 'xkfw',
+        courseTypeName: refLabel,
+        remark: [
+          jc.classGroup ? `面向班级：${jc.classGroup}` : '',
+          '本专业培养方案内同课程其他教学班（来自教务全校课表，可用于提前规划方案内跨选）',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+      });
+      jwxtAddedInPlanCount++;
+      continue;
+    }
+
+    // 4) 面向行政班精准命中学生本人行政班 -> 识别为「方案内跨选 (FANKC)」
+    if (studentAdminClasses.size > 0 && jc.classGroup) {
+      const tokens = splitClassGroupTokens(jc.classGroup);
+      if (tokens.some((tk) => studentAdminClasses.has(tk))) {
+        const jcNature = resolveCourseNature(jc);
+        merged.push({
+          ...jc,
+          classType: 'FANKC',
+          courseNature: jcNature === 'cross_elective' ? 'major_elective' : jcNature,
+          courseNatureSource: jcNature === 'cross_elective' ? 'inferred' : jc.courseNatureSource,
+          courseTypeName: '方案内跨选（面向本班）',
+          remark: [
+            `面向班级：${jc.classGroup}`,
+            '来源：教务全校课表（面向本行政班，已自动归入方案内跨选，可在课程详情调整）',
+          ].join(' · '),
+        });
+        jwxtAddedInPlanCount++;
+        continue;
+      }
+    }
+
+    // 5) 其余为真正的「跨专业跨选 (FAWKC)」
+    merged.push(jc);
+    jwxtAddedCrossCount++;
   }
 
   return {
     courses: merged,
     stats: {
       xkfwCount: xkfwCourses.length,
-      jwxtAddedCount: jwxtAddedCrossCount + jwxtAddedGeneralCount,
+      jwxtAddedCount: jwxtAddedInPlanCount + jwxtAddedCrossCount + jwxtAddedGeneralCount,
+      jwxtAddedInPlanCount,
       jwxtAddedCrossCount,
       jwxtAddedGeneralCount,
       enrichedCount,

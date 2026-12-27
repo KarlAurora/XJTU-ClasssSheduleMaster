@@ -1014,7 +1014,7 @@ export function ConnectXkfwModal({
                         同步时自动合并本科教务全校课表 (jwxt)
                       </strong>
                       <span className="block text-[11px] text-amber-800 mt-0.5">
-                        自动补齐第一轮选课系统未开放的方案外跨选课（FAWKC），并补全通识核心 / 通识选修分类，统一放进左侧选课目录
+                        自动补齐第一轮未开放的跨选课：与本专业培养方案同课号/面向本班的平行班自动归为「方案内跨选 (FANKC)」，其余专业课归为「跨专业跨选 (FAWKC)」，并补全通识核心/选修分类
                       </span>
                     </span>
                   </label>

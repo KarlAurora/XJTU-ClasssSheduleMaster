@@ -371,6 +371,25 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
             </div>
           </div>
         </div>
+
+        {/* 跨选归属拆解：清晰区分 主修推荐 vs 方案内跨选 vs 跨专业跨选 */}
+        <div className="flex items-center justify-between gap-1.5 text-[10.5px] pt-1.5 border-t border-white/10 text-blue-100/90 flex-wrap">
+          <span className="tabular-nums">
+            主修推荐 <strong className="text-white">{creditSummary.byPool.TJKC}</strong>
+          </span>
+          <span className="text-white/30">|</span>
+          <span className="tabular-nums text-emerald-300">
+            方案内跨选 <strong>{creditSummary.byPool.FANKC}</strong>
+          </span>
+          <span className="text-white/30">|</span>
+          <span className="tabular-nums text-amber-300">
+            跨专业跨选 <strong>{creditSummary.byPool.FAWKC}</strong>
+          </span>
+          <span className="text-white/30">|</span>
+          <span className="tabular-nums text-violet-200">
+            通识 <strong>{creditSummary.byPool.XGXK}</strong>
+          </span>
+        </div>
       </div>
 
       {/* 一键根据必排清单智能排课 */}
@@ -415,7 +434,7 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
             >
               <option value="TJKC">主修推荐</option>
               <option value="FANKC">方案内跨选</option>
-              <option value="FAWKC">方案外跨选</option>
+              <option value="FAWKC">跨专业跨选（方案外）</option>
               <option value="XGXK">基础通识</option>
               <option value="TYKC">体育专项</option>
             </select>
@@ -473,13 +492,13 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
       <div className="space-y-1.5 pt-1">
         <div className="flex items-center justify-between px-1">
           <span className="text-xs font-bold text-slate-700">
-            方案内选修 & 跨选意向 ({optionalEntries.length})
+            方案内选修 & 跨专业跨选意向 ({optionalEntries.length})
           </span>
           <span className="text-[11px] text-slate-400">可点击书签随时增减</span>
         </div>
         {optionalEntries.length === 0 ? (
           <p className="text-xs text-slate-400 px-1 py-2">
-            在「选课目录」点击课程右侧书签图标，即可把心仪的方案内/方案外跨选课加入此清单
+            在「选课目录」点击课程右侧书签图标，即可把心仪的方案内跨选/跨专业跨选课加入此清单
           </p>
         ) : (
           optionalEntries.map(renderEntryCard)

@@ -136,8 +136,8 @@ export const COURSE_POOL_META: Record<CoursePoolType, PoolMeta> = {
   FANKC: {
     code: 'FANKC',
     label: '方案内跨选',
-    shortLabel: '方案内',
-    description: '培养方案内其他教学班 / 模块选修 / 跨年级方案内课程',
+    shortLabel: '方案内跨选',
+    description: '本专业培养方案内的其他教学班、跨年级课程或方案内模块选修',
     isInPlan: true,
     isCrossSelect: true,
     color: '#059669',
@@ -147,9 +147,9 @@ export const COURSE_POOL_META: Record<CoursePoolType, PoolMeta> = {
   },
   FAWKC: {
     code: 'FAWKC',
-    label: '方案外跨选',
-    shortLabel: '方案外',
-    description: '跨专业 / 培养方案外自由跨选课程',
+    label: '跨专业跨选',
+    shortLabel: '跨专业跨选',
+    description: '非本专业培养方案的跨专业 / 跨学院 / 方案外自由选修课程',
     isInPlan: false,
     isCrossSelect: true,
     color: '#D97706',
@@ -262,8 +262,9 @@ export interface CourseClass {
   campus: string;              // 校区代码，如 "1"
   campusName: string;          // 校区名，如 "兴庆校区"
   sportName?: string;          // 体育专项名
-  teachingPlace: string;       // 原始地点/时间地点字符串
+  teachingPlace: string;       // 归一化后的教室/地点摘要
   classTime: string;           // 人类可读上课时间
+  rawSchedule?: string;        // 上游原始时间地点字符串（便于核对排课解析）
   sessions: TeachingSession[]; // 结构化节次与周次
   capacity?: number;           // 课容量
   selectedCount?: number;      // 已选人数

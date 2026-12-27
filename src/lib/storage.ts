@@ -29,6 +29,8 @@ export interface PersistedWorkspace {
   manualCourses: CourseClass[];
   /** 用户对课程细分性质的手动标注覆盖（courseKey -> CourseNature） */
   natureOverrides: Record<string, CourseNature>;
+  /** 用户对教学班选课归属的手动标注覆盖（teachingClassId -> CoursePoolType，用于区分方案内跨选/跨专业跨选） */
+  poolOverrides: Record<string, CoursePoolType>;
   plans: SchedulePlan[];
   activePlanId: string;
   trainingPlan: TrainingPlanEntry[];
@@ -64,6 +66,18 @@ export function sanitizeNatureOverrides(raw: unknown): Record<string, CourseNatu
     if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
     if (typeof v === 'string' && VALID_NATURES.has(v as CourseNature)) {
       result[k.slice(0, 120)] = v as CourseNature;
+    }
+  }
+  return result;
+}
+
+export function sanitizePoolOverrides(raw: unknown): Record<string, CoursePoolType> {
+  const result: Record<string, CoursePoolType> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (typeof v === 'string' && VALID_POOLS.has(v as CoursePoolType)) {
+      result[k.slice(0, 120)] = v as CoursePoolType;
     }
   }
   return result;
@@ -234,6 +248,7 @@ export function sanitizeWorkspaceData(raw: unknown): PersistedWorkspace {
     crossSelectCourses,
     manualCourses,
     natureOverrides: sanitizeNatureOverrides(obj.natureOverrides),
+    poolOverrides: sanitizePoolOverrides(obj.poolOverrides),
     plans,
     activePlanId,
     trainingPlan,
@@ -294,6 +309,7 @@ export function createDefaultWorkspace(catalogInput?: CatalogSnapshot): Persiste
     crossSelectCourses: [],
     manualCourses: [],
     natureOverrides: {},
+    poolOverrides: {},
     plans: [planA, planB],
     activePlanId: planA.id,
     trainingPlan: deriveTrainingPlanFromCatalog(catalog.courses),
@@ -366,6 +382,7 @@ export function saveWorkspaceSplit(
       version: ws.version,
       manualCourses: ws.manualCourses,
       natureOverrides: ws.natureOverrides,
+      poolOverrides: ws.poolOverrides,
       plans: ws.plans,
       activePlanId: ws.activePlanId,
       trainingPlan: ws.trainingPlan,

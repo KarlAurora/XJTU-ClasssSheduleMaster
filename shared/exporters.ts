@@ -298,6 +298,7 @@ export function sanitizeCourseClass(raw: unknown): CourseClass | null {
 
   const campus = asSafeStr(obj.campus, 16) || '1';
   const campusName = asSafeStr(obj.campusName, 40) || campus;
+  const rawSchedule = asSafeStr(obj.rawSchedule, 400) || undefined;
   const teachingPlace = asSafeStr(obj.teachingPlace, 200) || formatLocationsSummary(sessions);
   const classTime = asSafeStr(obj.classTime, 240) || formatSessionsSummary(sessions);
 
@@ -324,6 +325,7 @@ export function sanitizeCourseClass(raw: unknown): CourseClass | null {
     sportName: asSafeStr(obj.sportName, 40) || undefined,
     teachingPlace,
     classTime,
+    rawSchedule,
     sessions,
     capacity: asSafeOptNumber(obj.capacity, 0, 10000),
     selectedCount: asSafeOptNumber(obj.selectedCount, 0, 10000),

@@ -7,10 +7,7 @@ import type {
 } from '../../shared/types.js';
 import { classifyCourseNature } from '../../shared/courseClassification.js';
 import {
-  formatLocationsSummary,
-  formatSessionsSummary,
-  parseTeachingPlaceString,
-  parseTeachingTimeList,
+  extractCourseSchedule,
   type RawTeachingTimeItem,
 } from '../../shared/scheduleParser.js';
 import { XKFW_BASE_URL, XjtuCasSession } from '../auth/casClient.js';
@@ -37,6 +34,21 @@ const ALL_POOLS: Array<Exclude<CoursePoolType, 'MANUAL'>> = [
   'XGXK',
   'TYKC',
 ];
+
+const POOL_MERGE_PRIORITY: Record<Exclude<CoursePoolType, 'MANUAL'>, number> = {
+  TJKC: 0,
+  FANKC: 1,
+  TYKC: 2,
+  XGXK: 3,
+  FAWKC: 4,
+};
+
+export interface StudentProfileHints {
+  majorName?: string;
+  className?: string;
+  departmentName?: string;
+  grade?: string;
+}
 
 const UPSTREAM_CONCURRENCY = 3; // 温和受控并发上限，兼顾提速与对学校选课系统友好
 
@@ -263,11 +275,26 @@ export function normalizeXkfwRecords(
       ).join(' · ');
 
       const rawTimeList = raw.teachingTimeList as RawTeachingTimeItem[] | undefined;
-      let sessions = parseTeachingTimeList(rawTimeList);
       const rawPlace = asString(raw.teachingPlace);
-      if (sessions.length === 0 && rawPlace) {
-        sessions = parseTeachingPlaceString(rawPlace);
-      }
+      const rawTimeText = firstNonEmpty(
+        raw.classTime,
+        raw.teachingTime,
+        raw.sksj,
+        raw.ypsjdd,
+        raw.timePlace,
+      );
+      const rawLocationText = firstNonEmpty(
+        raw.classroomName,
+        raw.classroom,
+        raw.jasmc,
+        raw.skdd,
+      );
+      const schedule = extractCourseSchedule({
+        teachingTimeList: rawTimeList,
+        teachingPlace: rawPlace,
+        timeText: rawTimeText,
+        locationText: rawLocationText,
+      });
 
       results.push({
         teachingClassId,
@@ -284,12 +311,15 @@ export function normalizeXkfwRecords(
         courseNatureSource: classified.source,
         rawNatureLabel: rawNatureLabel || undefined,
         dataSource: 'xkfw',
+        sectionNumber: firstNonEmpty(raw.sectionNumber, raw.kxh, raw.KXH) || undefined,
+        classGroup: firstNonEmpty(raw.classGroup, raw.skbj, raw.SKBJ) || undefined,
         departmentName: asString(raw.departmentName ?? raw.collegeName ?? raw.kkdw) || undefined,
         campus,
         campusName,
-        teachingPlace: formatLocationsSummary(sessions, rawPlace),
-        classTime: formatSessionsSummary(sessions),
-        sessions,
+        teachingPlace: schedule.teachingPlace,
+        classTime: schedule.classTime,
+        rawSchedule: schedule.rawSchedule,
+        sessions: schedule.sessions,
         capacity: asNumber(raw.classCapacity ?? raw.capacity),
         selectedCount: asNumber(raw.numberOfSelected ?? raw.selectedCount),
         firstVolunteerCount: asNumber(raw.numberOfFirstVolunteer),
@@ -328,8 +358,24 @@ export function normalizeXkfwRecords(
       const campus = asString(tc.campus ?? parent.campus) || defaultCampus;
       const campusName =
         asString(tc.campusName ?? parent.campusName) || campusMap.get(campus) || campus;
-      const rawPlace = asString(tc.teachingPlace);
-      const rawTimeList = tc.teachingTimeList as RawTeachingTimeItem[] | undefined;
+      const rawPlace = firstNonEmpty(tc.teachingPlace, parent.teachingPlace);
+      const rawTimeText = firstNonEmpty(
+        tc.classTime,
+        tc.teachingTime,
+        tc.sksj,
+        tc.ypsjdd,
+        tc.timePlace,
+        parent.classTime,
+      );
+      const rawLocationText = firstNonEmpty(
+        tc.classroomName,
+        tc.classroom,
+        tc.jasmc,
+        tc.skdd,
+      );
+      const rawTimeList = (tc.teachingTimeList ?? parent.teachingTimeList) as
+        | RawTeachingTimeItem[]
+        | undefined;
 
       const hints = extractNatureHints(tc, parent, dictMaps);
       const classified = classifyCourseNature({
@@ -361,10 +407,12 @@ export function normalizeXkfwRecords(
         new Set([hints.courseNatureName, hints.publicCourseTypeName, hints.typeName].filter(Boolean)),
       ).join(' · ');
 
-      let sessions = parseTeachingTimeList(rawTimeList);
-      if (sessions.length === 0 && rawPlace) {
-        sessions = parseTeachingPlaceString(rawPlace);
-      }
+      const schedule = extractCourseSchedule({
+        teachingTimeList: rawTimeList,
+        teachingPlace: rawPlace,
+        timeText: rawTimeText,
+        locationText: rawLocationText,
+      });
 
       results.push({
         teachingClassId,
@@ -381,13 +429,16 @@ export function normalizeXkfwRecords(
         courseNatureSource: classified.source,
         rawNatureLabel: rawNatureLabel || undefined,
         dataSource: 'xkfw',
+        sectionNumber: firstNonEmpty(tc.sectionNumber, tc.kxh, tc.KXH) || undefined,
+        classGroup: firstNonEmpty(tc.classGroup, tc.skbj, tc.SKBJ, parent.skbj) || undefined,
         departmentName: asString(tc.departmentName) || parentDept || undefined,
         campus,
         campusName,
         sportName: sportName || undefined,
-        teachingPlace: formatLocationsSummary(sessions, rawPlace),
-        classTime: formatSessionsSummary(sessions),
-        sessions,
+        teachingPlace: schedule.teachingPlace,
+        classTime: schedule.classTime,
+        rawSchedule: schedule.rawSchedule,
+        sessions: schedule.sessions,
         capacity: asNumber(tc.classCapacity ?? tc.capacity),
         selectedCount: asNumber(tc.numberOfSelected ?? tc.selectedCount),
         firstVolunteerCount: asNumber(tc.numberOfFirstVolunteer),
@@ -417,12 +468,22 @@ export function normalizeSelectedRecords(
     const campus = asString(raw.campus) || '1';
     const campusName = asString(raw.campusName) || campusMap.get(campus) || campus;
     const rawPlace = asString(raw.teachingPlace);
+    const rawTimeText = firstNonEmpty(
+      raw.classTime,
+      raw.teachingTime,
+      raw.sksj,
+      raw.ypsjdd,
+      raw.timePlace,
+    );
+    const rawLocationText = firstNonEmpty(raw.classroomName, raw.classroom, raw.jasmc, raw.skdd);
     const rawTimeList = raw.teachingTimeList as RawTeachingTimeItem[] | undefined;
 
-    let sessions = parseTeachingTimeList(rawTimeList);
-    if (sessions.length === 0 && rawPlace) {
-      sessions = parseTeachingPlaceString(rawPlace);
-    }
+    const schedule = extractCourseSchedule({
+      teachingTimeList: rawTimeList,
+      teachingPlace: rawPlace,
+      timeText: rawTimeText,
+      locationText: rawLocationText,
+    });
 
     const rawType = asString(raw.teachingClassType || raw.courseType).toUpperCase();
     const classType: CoursePoolType = (
@@ -463,9 +524,10 @@ export function normalizeSelectedRecords(
       departmentName: asString(raw.departmentName) || undefined,
       campus,
       campusName,
-      teachingPlace: formatLocationsSummary(sessions, rawPlace),
-      classTime: formatSessionsSummary(sessions),
-      sessions,
+      teachingPlace: schedule.teachingPlace,
+      classTime: schedule.classTime,
+      rawSchedule: schedule.rawSchedule,
+      sessions: schedule.sessions,
       isPreselected: true,
     });
   }
@@ -484,6 +546,7 @@ export class XkfwReadOnlyClient {
   private batchTypeMap = new Map<string, string>();
   private batchNameMap = new Map<string, string>();
   private poolCache = new Map<string, CourseClass[]>();
+  private studentProfile: StudentProfileHints = {};
   private syncInFlight = false;
 
   constructor(private readonly cas: XjtuCasSession) {}
@@ -492,9 +555,14 @@ export class XkfwReadOnlyClient {
     return this.syncInFlight;
   }
 
+  public getStudentProfile(): StudentProfileHints {
+    return { ...this.studentProfile };
+  }
+
   public clearCache(): void {
     this.poolCache.clear();
     this.dictionaryMaps.clear();
+    this.studentProfile = {};
   }
 
   public getCampuses(): CampusInfo[] {
@@ -570,7 +638,8 @@ export class XkfwReadOnlyClient {
       this.cas.studentCode,
     )}.do?timestamp=${Date.now()}`;
     const j = await this.requestJson<{
-      data?: {
+      data?: Record<string, unknown> & {
+        student?: Record<string, unknown>;
         electiveBatchList?: Array<{
           code?: string;
           name?: string;
@@ -579,6 +648,37 @@ export class XkfwReadOnlyClient {
         }>;
       };
     }>(url, { method: 'GET' }, opEpoch);
+
+    // 顺带记录选课系统返回的学生专业/行政班元信息，供合并教务课表时区分方案内跨选与跨专业跨选
+    if (j.data && this.cas.currentEpoch === opEpoch) {
+      const stu = (j.data.student && typeof j.data.student === 'object'
+        ? j.data.student
+        : j.data) as Record<string, unknown>;
+      const majorName = firstNonEmpty(stu.majorName, stu.zymc, j.data.majorName, j.data.zymc);
+      const className = firstNonEmpty(
+        stu.className,
+        stu.adminClass,
+        stu.bjmc,
+        j.data.className,
+        j.data.bjmc,
+      );
+      const departmentName = firstNonEmpty(
+        stu.departmentName,
+        stu.collegeName,
+        stu.yxmc,
+        j.data.departmentName,
+        j.data.yxmc,
+      );
+      const grade = firstNonEmpty(stu.grade, stu.nj, j.data.grade, j.data.nj);
+      if (majorName || className || departmentName || grade) {
+        this.studentProfile = {
+          ...(majorName ? { majorName } : {}),
+          ...(className ? { className } : {}),
+          ...(departmentName ? { departmentName } : {}),
+          ...(grade ? { grade } : {}),
+        };
+      }
+    }
 
     const list = j.data?.electiveBatchList ?? [];
     return list.map((b) => {
@@ -848,9 +948,13 @@ export class XkfwReadOnlyClient {
           ? campusCodes
           : [this.cas.campus || this.campusList[0]?.code || '1'];
 
+      // 按选课池优先级（TJKC > FANKC > TYKC > XGXK > FAWKC）排列任务，确保跨校区合并时方案内优先于方案外
+      const orderedPools = [...pools].sort(
+        (a, b) => POOL_MERGE_PRIORITY[a] - POOL_MERGE_PRIORITY[b],
+      );
       const tasks: Array<{ campus: string; pool: Exclude<CoursePoolType, 'MANUAL'> }> = [];
-      for (const campus of targetCampuses) {
-        for (const pool of pools) {
+      for (const pool of orderedPools) {
+        for (const campus of targetCampuses) {
           tasks.push({ campus, pool });
         }
       }

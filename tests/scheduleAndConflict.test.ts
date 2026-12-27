@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  extractCourseSchedule,
   formatWeeks,
   parseTeachingPlaceString,
   parseTeachingTimeList,
@@ -100,6 +101,128 @@ describe('scheduleParser', () => {
       weekText: '2-8周(双)',
       location: '中2-1200',
     });
+  });
+
+  it('parses complex XJTU time/location edge cases without truncating weeks or corrupting rooms', () => {
+    // 1) 多段重复 "周" 的周次串（原正则会截断并把 ",7-9周,11周" 塞进教室）
+    const multiWeek = parseTeachingPlaceString('1-5周,7-9周,11周星期二1-2节A-214');
+    expect(multiWeek).toHaveLength(1);
+    expect(multiWeek[0]).toMatchObject({
+      dayOfWeek: 2,
+      startPeriod: 1,
+      endPeriod: 2,
+      weeks: [1, 2, 3, 4, 5, 7, 8, 9, 11],
+      location: 'A-214',
+    });
+
+    // 2) 单双周多种写法 + 尾部单双周继承 + 分段混合单双周
+    expect(parseWeekString('1-7,9-15周(单)')).toEqual([1, 3, 5, 7, 9, 11, 13, 15]);
+    expect(parseWeekString('1-8周,9-15周(单)')).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15]);
+    expect(parseWeekString('1-8周 10-16周')).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16]);
+    expect(parseWeekString('单周')).toEqual([1, 3, 5, 7, 9, 11, 13, 15]);
+
+    const parityVariants = parseTeachingPlaceString(
+      '1-15周(单周) 星期一 第1～2节 中2-1200(多媒体); 2-16周双 星期三 第3,4节 兴庆校区 主楼A-101; 1-15(单)周 星期五 5-6节 双创楼-201',
+    );
+    expect(parityVariants).toHaveLength(3);
+    expect(parityVariants[0]).toMatchObject({
+      dayOfWeek: 1,
+      startPeriod: 1,
+      endPeriod: 2,
+      weekText: '1-15周(单)',
+      location: '中2-1200(多媒体)', // 保留教室自带的平衡括号，不削掉右括号
+    });
+    expect(parityVariants[1]).toMatchObject({
+      dayOfWeek: 3,
+      startPeriod: 3,
+      endPeriod: 4,
+      weekText: '2-16周(双)',
+      location: '兴庆校区 主楼A-101',
+    });
+    expect(parityVariants[2]).toMatchObject({
+      dayOfWeek: 5,
+      startPeriod: 5,
+      endPeriod: 6,
+      weekText: '1-15周(单)',
+      location: '双创楼-201', // 不误吞教室名的 "双" 字
+    });
+
+    // 3) 空格或 <br> 分隔的多时间段（无逗号）
+    const spaceSep = parseTeachingPlaceString(
+      '1-16周 星期一 第1节-第2节 兴庆校区 中2-1200 1-16周 星期三 第1节-第2节 兴庆校区 中2-1200',
+    );
+    expect(spaceSep).toHaveLength(2);
+    expect(spaceSep[0]).toMatchObject({ dayOfWeek: 1, startPeriod: 1, endPeriod: 2, location: '兴庆校区 中2-1200' });
+    expect(spaceSep[1]).toMatchObject({ dayOfWeek: 3, startPeriod: 1, endPeriod: 2, location: '兴庆校区 中2-1200' });
+
+    const brSep = parseTeachingPlaceString(
+      '1-8周 星期二 3-4节 涵英楼5-2001<br/>9-16周 星期四 5-6节 涵英楼5-2001',
+    );
+    expect(brSep).toHaveLength(2);
+    expect(brSep[0]).toMatchObject({ dayOfWeek: 2, startPeriod: 3, endPeriod: 4, weekText: '1-8周', location: '涵英楼5-2001' });
+    expect(brSep[1]).toMatchObject({ dayOfWeek: 4, startPeriod: 5, endPeriod: 6, weekText: '9-16周', location: '涵英楼5-2001' });
+
+    // 4) 任意语序：星期+周次+节次+地点 / 星期+节次+周次+地点 / 星期+节次+地点(周次) / 地点前置空格分隔
+    const dayWeekPeriod = parseTeachingPlaceString('星期一 1-12周 3-4节 主楼B-103');
+    expect(dayWeekPeriod).toHaveLength(1);
+    expect(dayWeekPeriod[0]).toMatchObject({ dayOfWeek: 1, startPeriod: 3, endPeriod: 4, weekText: '1-12周', location: '主楼B-103' });
+
+    const dayPeriodWeek = parseTeachingPlaceString(
+      '星期一 第1-2节(1-8周,中2-1200), 星期三 第3-4节 主楼D-206(9-16周)',
+    );
+    expect(dayPeriodWeek).toHaveLength(2);
+    expect(dayPeriodWeek[0]).toMatchObject({ dayOfWeek: 1, startPeriod: 1, endPeriod: 2, weekText: '1-8周', location: '中2-1200' });
+    expect(dayPeriodWeek[1]).toMatchObject({ dayOfWeek: 3, startPeriod: 3, endPeriod: 4, weekText: '9-16周', location: '主楼D-206' });
+
+    const spaceTrailingWeek = parseTeachingPlaceString(
+      '星期一 1-2节 中2-1200(1-8周) 星期三 3-4节 主楼D-206(9-16周)',
+    );
+    expect(spaceTrailingWeek).toHaveLength(2);
+    expect(spaceTrailingWeek[0]).toMatchObject({ dayOfWeek: 1, startPeriod: 1, endPeriod: 2, weekText: '1-8周', location: '中2-1200' });
+    expect(spaceTrailingWeek[1]).toMatchObject({ dayOfWeek: 3, startPeriod: 3, endPeriod: 4, weekText: '9-16周', location: '主楼D-206' });
+
+    const prefixLocSpace = parseTeachingPlaceString(
+      '兴庆校区 中2-1200 1-16周 星期一 1-2节 兴庆校区 主楼B-103 1-16周 星期三 3-4节',
+    );
+    expect(prefixLocSpace).toHaveLength(2);
+    expect(prefixLocSpace[0]).toMatchObject({ dayOfWeek: 1, startPeriod: 1, endPeriod: 2, location: '兴庆校区 中2-1200' });
+    expect(prefixLocSpace[1]).toMatchObject({ dayOfWeek: 3, startPeriod: 3, endPeriod: 4, location: '兴庆校区 主楼B-103' });
+
+    // 5) 多天简写 + 后续缺省周次继承 + 同时间同教室多段周次自动合并（如多教师接力授课）
+    const multiDay = parseTeachingPlaceString('1-8周 星期一、星期三 1-2节 东1东-312');
+    expect(multiDay).toHaveLength(2);
+    expect(multiDay[0]).toMatchObject({ dayOfWeek: 1, weekText: '1-8周', location: '东1东-312' });
+    expect(multiDay[1]).toMatchObject({ dayOfWeek: 3, weekText: '1-8周', location: '东1东-312' });
+
+    const relayTeachers = parseTeachingPlaceString(
+      '1-8周 星期二 5-6节 教二-100, 9-16周 星期二 5-6节 教二-100',
+    );
+    expect(relayTeachers).toHaveLength(1);
+    expect(relayTeachers[0]).toMatchObject({
+      dayOfWeek: 2,
+      startPeriod: 5,
+      endPeriod: 6,
+      weekText: '1-16周',
+      location: '教二-100',
+    });
+
+    // 6) 无教室的时间串不应泄漏进 teachingPlace；结构化列表缺教室应自动从 teachingPlace 回填
+    const noRoom = extractCourseSchedule({ teachingPlace: '1-16周 星期五 7-8节' });
+    expect(noRoom.sessions).toHaveLength(1);
+    expect(noRoom.sessions[0].location).toBe('');
+    expect(noRoom.teachingPlace).toBe('');
+
+    const backfilled = extractCourseSchedule({
+      teachingTimeList: [
+        { weekName: '1-16周', dayOfWeek: '1', beginSection: '1', endSection: '2', teachingPlace: '' },
+        { weekName: '1-16周', dayOfWeek: '3', beginSection: '3', endSection: '4', teachingPlace: '' },
+      ],
+      teachingPlace: '1-16周 星期一 1-2节 中2-1200, 1-16周 星期三 3-4节 主楼B-103',
+    });
+    expect(backfilled.sessions).toHaveLength(2);
+    expect(backfilled.sessions[0].location).toBe('中2-1200');
+    expect(backfilled.sessions[1].location).toBe('主楼B-103');
+    expect(backfilled.teachingPlace).toBe('中2-1200, 主楼B-103');
   });
 });
 

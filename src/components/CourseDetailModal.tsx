@@ -23,6 +23,7 @@ import {
   COURSE_POOL_META,
   type CourseClass,
   type CourseNature,
+  type CoursePoolType,
   type PlanSelection,
 } from '@shared/types';
 import { resolveCourseNature } from '@shared/courseClassification';
@@ -37,16 +38,24 @@ interface CourseDetailModalProps {
   inTrainingPlan: boolean;
   isLiveConnected: boolean;
   manualNatureOverride?: CourseNature;
+  manualPoolOverride?: CoursePoolType;
   onClose: () => void;
   onToggleClass: (cls: CourseClass) => void;
   onToggleLock: (teachingClassId: string) => void;
   onSetVolunteerRank: (teachingClassId: string, rank: string) => void;
   onToggleTrainingPlan: (cls: CourseClass) => void;
   onSetCourseNature: (courseKey: string, nature: CourseNature | null) => void;
+  onSetCoursePool: (
+    teachingClassIds: string[],
+    courseKey: string,
+    pool: CoursePoolType | null,
+  ) => void;
   onDeleteManualCourse?: (teachingClassId: string) => void;
   onDeleteCrossCourse?: (teachingClassId: string) => void;
   onRefreshCapacity: (teachingClassId: string) => Promise<void>;
 }
+
+const EDITABLE_POOLS: CoursePoolType[] = ['TJKC', 'FANKC', 'FAWKC', 'XGXK', 'TYKC'];
 
 const EDITABLE_NATURES: CourseNature[] = [
   'major_required',
@@ -65,12 +74,14 @@ export function CourseDetailModal({
   inTrainingPlan,
   isLiveConnected,
   manualNatureOverride,
+  manualPoolOverride,
   onClose,
   onToggleClass,
   onToggleLock,
   onSetVolunteerRank,
   onToggleTrainingPlan,
   onSetCourseNature,
+  onSetCoursePool,
   onDeleteManualCourse,
   onDeleteCrossCourse,
   onRefreshCapacity,
@@ -84,6 +95,15 @@ export function CourseDetailModal({
   const natureMeta = COURSE_NATURE_META[resolvedNature];
   const isSelected = Boolean(selectionMeta);
   const siblings = allCourses.filter((c) => c.courseKey === course.courseKey);
+
+  // 同门课中与当前班处于同一归属池的兄弟教学班（便于一键整门归为方案内跨选/跨专业跨选，同时不误改主修推荐班）
+  const samePoolSiblingIds = siblings
+    .filter((s) => s.classType === course.classType)
+    .map((s) => s.teachingClassId);
+  const poolEditTargets =
+    course.classType === 'FANKC' || course.classType === 'FAWKC'
+      ? samePoolSiblingIds
+      : [course.teachingClassId];
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -128,8 +148,8 @@ export function CourseDetailModal({
                 {meta.label}
               </span>
               {course.dataSource === 'jwxt' && (
-                <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
-                  教务全校课表 · 提前跨选
+                <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                  教务全校课表
                 </span>
               )}
               <span className="text-xs font-semibold text-slate-600 tabular-nums">
@@ -219,6 +239,56 @@ export function CourseDetailModal({
             )}
           </div>
 
+          {/* 选课归属池核对与手动切换（清晰区分 方案内跨选 vs 跨专业跨选） */}
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                <ArrowRightLeft className="w-3.5 h-3.5 text-slate-500" />
+                <span>
+                  选课归属（区分方案内跨选 / 跨专业跨选
+                  {poolEditTargets.length > 1 ? ` · 同组 ${poolEditTargets.length} 个班同步` : ''}）
+                </span>
+              </span>
+              {manualPoolOverride && (
+                <span className="text-[10.5px] text-slate-500">已手动校正归属</span>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {EDITABLE_POOLS.map((pl) => {
+                const pm = COURSE_POOL_META[pl];
+                const active = course.classType === pl;
+                return (
+                  <button
+                    key={pl}
+                    type="button"
+                    onClick={() => onSetCoursePool(poolEditTargets, course.courseKey, pl)}
+                    style={
+                      active
+                        ? { backgroundColor: pm.color, color: '#FFFFFF', borderColor: pm.color }
+                        : {
+                            backgroundColor: pm.bgLight,
+                            color: pm.textDark,
+                            borderColor: pm.borderLight,
+                          }
+                    }
+                    className="px-2 py-1 rounded-lg text-[11px] font-semibold border transition cursor-pointer hover:brightness-95"
+                  >
+                    {pm.label}
+                  </button>
+                );
+              })}
+              {manualPoolOverride && (
+                <button
+                  type="button"
+                  onClick={() => onSetCoursePool(poolEditTargets, course.courseKey, null)}
+                  className="px-2 py-1 rounded-lg text-[11px] font-medium text-slate-500 bg-white border border-slate-200 hover:bg-slate-100 cursor-pointer"
+                >
+                  恢复默认
+                </button>
+              )}
+            </div>
+          </div>
+
           {/* 课程细分性质核对与手动标注（解决接口未提供细分性质或需按本专业培养方案校正的问题） */}
           <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2">
             <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -294,6 +364,11 @@ export function CourseDetailModal({
                 ))}
               </div>
             )}
+            {course.rawSchedule && course.rawSchedule !== course.classTime && (
+              <p className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200/80 rounded-lg px-3 py-1.5 break-all">
+                原始排课文本：{course.rawSchedule}
+              </p>
+            )}
             {course.remark && (
               <p className="text-xs text-slate-500 bg-amber-50/70 border border-amber-200/70 rounded-lg px-3 py-2">
                 备注：{course.remark}
@@ -355,6 +430,7 @@ export function CourseDetailModal({
               </div>
               <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
                 {siblings.map((sib) => {
+                  const sibPoolMeta = COURSE_POOL_META[sib.classType];
                   const evalRes = evaluateCandidateAgainstPlan(sib, selectedClasses, true);
                   const currentPicked = evalRes.isSelected;
                   const hasConflict = !currentPicked && evalRes.conflictsWith.length > 0;
@@ -374,6 +450,16 @@ export function CourseDetailModal({
                           <span className="font-semibold text-slate-900">
                             {sib.teacherName || '待定'}
                           </span>
+                          <span
+                            className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded border"
+                            style={{
+                              backgroundColor: sibPoolMeta.bgLight,
+                              color: sibPoolMeta.textDark,
+                              borderColor: sibPoolMeta.borderLight,
+                            }}
+                          >
+                            {sibPoolMeta.shortLabel}
+                          </span>
                           {sib.sportName && (
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-700">
                               {sib.sportName}
@@ -390,7 +476,13 @@ export function CourseDetailModal({
                         </div>
                         <div className="text-[11px] text-slate-600 mt-0.5 truncate">
                           {sib.classTime}
+                          {sib.teachingPlace ? ` · ${sib.teachingPlace}` : ''}
                         </div>
+                        {sib.classGroup && (
+                          <div className="text-[10.5px] text-slate-400 mt-0.5 truncate">
+                            面向：{sib.classGroup}
+                          </div>
+                        )}
                         {hasConflict && (
                           <div className="text-[10.5px] text-rose-600 mt-0.5 inline-flex items-center gap-1">
                             <AlertTriangle className="w-3 h-3" />

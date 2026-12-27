@@ -391,6 +391,194 @@ describe('JWXT full-school cross-selection parser & normalizer', () => {
     ).toBe('2025-2026-2');
   });
 
+  it('distinguishes 方案内跨选 (FANKC) from 跨专业跨选 (FAWKC) and backfills missing rooms during xkfw+jwxt merge', () => {
+    const campusMap = new Map([['1', '兴庆校区']]);
+    // 选课系统第一轮仅给出 TJKC 本班推荐班（且其中一门缺教室）和 TYKC 体育班，FANKC/FAWKC 暂未开放
+    const xkfwTjkc = normalizeXkfwRecords(
+      [
+        {
+          courseNumber: 'COMP3012',
+          courseName: '操作系统原理',
+          credit: 3.5,
+          courseNatureName: '专业必修',
+          tcList: [
+            {
+              teachingClassID: '202520262COMP301201',
+              teacherName: '张老师',
+              campus: '1',
+              teachingTimeList: [
+                { weekName: '1-16周', dayOfWeek: '1', beginSection: '3', endSection: '4', teachingPlace: '' },
+              ],
+            },
+          ],
+        },
+        {
+          courseNumber: 'COMP3021',
+          courseName: '计算机网络',
+          credit: 3,
+          courseNatureName: '专业必修',
+          tcList: [
+            {
+              teachingClassID: '202520262COMP302101',
+              teacherName: '王老师',
+              campus: '1',
+              teachingPlace: '1-16周 星期一 5-6节 中3-1300',
+            },
+          ],
+        },
+      ],
+      'TJKC',
+      campusMap,
+      '1',
+    );
+    const xkfwPe = normalizeXkfwRecords(
+      [
+        {
+          courseNumber: 'PE1004',
+          courseName: '大学体育IV',
+          credit: 1,
+          tcList: [
+            {
+              teachingClassID: '202520262PE100401',
+              teacherName: '高老师',
+              sportName: '羽毛球',
+              campus: '1',
+              teachingPlace: '1-16周 星期二 7-8节 兴庆体育馆',
+            },
+          ],
+        },
+      ],
+      'TYKC',
+      campusMap,
+      '1',
+    );
+
+    const jwxtCourses = normalizeJwxtSchoolCourseRows(
+      [
+        // 1) 与 TJKC 同班：补全缺失教室 + 提供 SKBJ 行政班线索 "计试2301"
+        {
+          JXBID: '202520262COMP301201',
+          KCH: 'COMP3012',
+          KCM: '操作系统原理',
+          KXH: '01',
+          SKJS: '张老师',
+          KKDWDM_DISPLAY: '计算机学院',
+          XF: '3.5',
+          XXXQDM: '1',
+          SKBJ: '计试2301,计试2302',
+          YPSJDD: '1-16周 星期一 3-4节 中2-1200',
+          SFXGXK: '0',
+        },
+        {
+          JXBID: '202520262COMP302101',
+          KCH: 'COMP3021',
+          KCM: '计算机网络',
+          KXH: '01',
+          SKJS: '王老师',
+          KKDWDM_DISPLAY: '计算机学院',
+          XF: '3',
+          XXXQDM: '1',
+          SKBJ: '计试2301',
+          YPSJDD: '1-16周 星期一 5-6节 中3-1300',
+          SFXGXK: '0',
+        },
+        // 2) TJKC 同课程号的其他平行教学班 -> 应自动归为 方案内跨选 (FANKC) 并继承专业必修性质！
+        {
+          JXBID: '202520262COMP301202',
+          KCH: 'COMP3012',
+          KCM: '操作系统原理',
+          KXH: '02',
+          SKJS: '刘老师',
+          KKDWDM_DISPLAY: '计算机学院',
+          XF: '3.5',
+          XXXQDM: '1',
+          SKBJ: '计算机2303',
+          YPSJDD: '1-16周 星期二 1-2节 主楼B-103',
+          SFXGXK: '0',
+        },
+        // 3) 面向学生本人行政班 (计试2301) 的方案内其他课程 -> 应自动归为 方案内跨选 (FANKC)！
+        {
+          JXBID: '202520262COMP410201',
+          KCH: 'COMP4102',
+          KCM: '编译原理',
+          KXH: '01',
+          SKJS: '吴老师',
+          KKDWDM_DISPLAY: '计算机学院',
+          XF: '3',
+          XXXQDM: '1',
+          SKBJ: '计试2301',
+          YPSJDD: '1-16周 星期四 3-4节 西一-302',
+          SFXGXK: '0',
+        },
+        // 4) 体育课平行班 -> 应归回 TYKC，而非污染跨专业跨选池！
+        {
+          JXBID: '202520262PE100402',
+          KCH: 'PE1004',
+          KCM: '大学体育IV',
+          KXH: '02',
+          SKJS: '宋老师',
+          KKDWDM_DISPLAY: '体育中心',
+          XF: '1',
+          XXXQDM: '1',
+          SKBJ: '全校体育班',
+          YPSJDD: '1-16周 星期三 1-2节 兴庆游泳馆',
+          SFXGXK: '0',
+        },
+        // 5) 外院外专业课程 -> 保持 跨专业跨选 (FAWKC) + cross_elective！
+        {
+          JXBID: '202520262ECON210401',
+          KCH: 'ECON2104',
+          KCM: '量化金融导论',
+          KXH: '01',
+          SKJS: '沈老师',
+          KKDWDM_DISPLAY: '经金学院',
+          XF: '2',
+          XXXQDM: '1',
+          SKBJ: '金融2301',
+          YPSJDD: '1-16周 星期五 9-10节 主楼A-204',
+          SFXGXK: '0',
+        },
+      ],
+      '2025-2026-2',
+    );
+
+    const { courses, stats } = mergeXkfwAndJwxtCourses([...xkfwTjkc, ...xkfwPe], jwxtCourses);
+    const byId = new Map(courses.map((c) => [c.teachingClassId, c]));
+
+    // 1) 原 TJKC 缺失教室被教务课表自动回填
+    expect(byId.get('202520262COMP301201')!.sessions[0].location).toBe('中2-1200');
+    expect(byId.get('202520262COMP301201')!.teachingPlace).toBe('中2-1200');
+
+    // 2) 同课程号平行班归入 FANKC（方案内跨选）且继承 major_required
+    expect(byId.get('202520262COMP301202')).toMatchObject({
+      classType: 'FANKC',
+      courseNature: 'major_required',
+      dataSource: 'jwxt',
+    });
+
+    // 3) 面向本行政班 (计试2301) 的课程归入 FANKC（方案内跨选）
+    expect(byId.get('202520262COMP410201')).toMatchObject({
+      classType: 'FANKC',
+      courseNature: 'major_elective',
+      dataSource: 'jwxt',
+    });
+
+    // 4) 体育平行班归回 TYKC
+    expect(byId.get('202520262PE100402')).toMatchObject({
+      classType: 'TYKC',
+      courseNature: 'public_required',
+    });
+
+    // 5) 真正的外专业课程保留在 FAWKC（跨专业跨选）
+    expect(byId.get('202520262ECON210401')).toMatchObject({
+      classType: 'FAWKC',
+      courseNature: 'cross_elective',
+    });
+
+    expect(stats.jwxtAddedInPlanCount).toBe(3);
+    expect(stats.jwxtAddedCrossCount).toBe(1);
+  });
+
   it('recognizes CAS Safety Verify page (with fm1 + execution + secState) instead of misclassifying as captcha', async () => {
     const cas = new XjtuCasSession();
     const safetyHtml = `
@@ -585,6 +773,7 @@ describe('Security hardening checks', () => {
         },
       ],
       natureOverrides: { __proto__: 'major_required', 'COMP3012::NO': 'major_elective' },
+      poolOverrides: { __proto__: 'FANKC', '202520262MATH310801': 'FANKC', 'BAD-ID': 'HACKED' },
     });
 
     expect(cleaned.catalog.source).toBe('xkfw');
@@ -594,6 +783,9 @@ describe('Security hardening checks', () => {
     expect(cleaned.trainingPlan[0].courseNature).toBe('major_required');
     expect(cleaned.natureOverrides['COMP3012::NO']).toBe('major_elective');
     expect(Object.prototype.hasOwnProperty.call(cleaned.natureOverrides, '__proto__')).toBe(false);
+    expect(cleaned.poolOverrides['202520262MATH310801']).toBe('FANKC');
+    expect(cleaned.poolOverrides['BAD-ID']).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(cleaned.poolOverrides, '__proto__')).toBe(false);
   });
 
   it('sanitizes untrusted JSON snapshots, ICS CRLF injection, filenames, and privacy exports', () => {

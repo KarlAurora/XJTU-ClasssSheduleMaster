@@ -305,6 +305,7 @@ export function createApp(options: CreateAppOptions = {}) {
       let mergeStats = {
         xkfwCount: snapshot.courses.length,
         jwxtAddedCount: 0,
+        jwxtAddedInPlanCount: 0,
         jwxtAddedCrossCount: 0,
         jwxtAddedGeneralCount: 0,
         enrichedCount: 0,
@@ -338,7 +339,9 @@ export function createApp(options: CreateAppOptions = {}) {
                 departmentCodes: jwxtDepartments,
               });
 
-              const merged = mergeXkfwAndJwxtCourses(snapshot.courses, jwxtCourses);
+              const merged = mergeXkfwAndJwxtCourses(snapshot.courses, jwxtCourses, {
+                studentProfile: xkfw.getStudentProfile(),
+              });
               snapshot.courses = merged.courses;
               mergeStats = merged.stats;
               jwxtIncluded = true;

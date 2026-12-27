@@ -37,10 +37,15 @@ interface SchoolCourseSearchModalProps {
   open: boolean;
   selectedClasses: CourseClass[];
   existingCourseIds: Set<string>;
+  inPlanCourseNumbers: Set<string>;
   slotFilter: SlotFilter | null;
   onClose: () => void;
   onOpenConnectJwxt: () => void;
-  onImportCrossCourse: (cls: CourseClass, addToPlan: boolean) => void;
+  onImportCrossCourse: (
+    cls: CourseClass,
+    addToPlan: boolean,
+    targetPool?: 'FANKC' | 'FAWKC' | 'XGXK',
+  ) => void;
 }
 
 type CategoryFilter = 'all' | 'non_public' | '07' | '06' | '08';
@@ -60,6 +65,7 @@ export function SchoolCourseSearchModal({
   open,
   selectedClasses,
   existingCourseIds,
+  inPlanCourseNumbers,
   slotFilter,
   onClose,
   onOpenConnectJwxt,
@@ -69,6 +75,7 @@ export function SchoolCourseSearchModal({
   const [needsSafetyVerify, setNeedsSafetyVerify] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [poolChoiceById, setPoolChoiceById] = useState<Record<string, 'FANKC' | 'FAWKC'>>({});
 
   // 元数据
   const [terms, setTerms] = useState<TermOption[]>(DEMO_TERMS);
@@ -294,7 +301,7 @@ export function SchoolCourseSearchModal({
                 )}
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                直查本科教务系统全校开课表，突破选课系统第一轮不开放方案外跨选（FAWKC）限制，提前检验冲突并排入课表
+                直查本科教务系统全校开课表，支持自由选择按「方案内跨选」或「跨专业跨选」导入目录并提前检验时间冲突
               </p>
             </div>
           </div>
@@ -528,6 +535,16 @@ export function SchoolCourseSearchModal({
             </div>
           ) : (
             displayedResults.map((cls) => {
+              const isGeneral = cls.classType === 'XGXK';
+              const isAutoInPlan =
+                !isGeneral &&
+                Boolean(
+                  cls.courseNumber &&
+                    inPlanCourseNumbers.has(cls.courseNumber.trim().toUpperCase()),
+                );
+              const selectedTargetPool: 'FANKC' | 'FAWKC' | 'XGXK' = isGeneral
+                ? 'XGXK'
+                : poolChoiceById[cls.teachingClassId] ?? (isAutoInPlan ? 'FANKC' : 'FAWKC');
               const nature = resolveCourseNature(cls);
               const natureMeta = COURSE_NATURE_META[nature];
               const ev = evaluateCandidateAgainstPlan(cls, selectedClasses, true);
@@ -549,18 +566,28 @@ export function SchoolCourseSearchModal({
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <span
-                          className="text-[10px] font-semibold px-1.5 py-0.5 rounded"
-                          style={{
-                            backgroundColor: natureMeta.bgLight,
-                            color: natureMeta.textDark,
-                            border: `1px solid ${natureMeta.borderLight}`,
-                          }}
-                        >
-                          {natureMeta.label}
-                        </span>
-                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
-                          教务全校课表
+                        {isGeneral ? (
+                          <span
+                            className="text-[10px] font-semibold px-1.5 py-0.5 rounded"
+                            style={{
+                              backgroundColor: natureMeta.bgLight,
+                              color: natureMeta.textDark,
+                              border: `1px solid ${natureMeta.borderLight}`,
+                            }}
+                          >
+                            {natureMeta.label}
+                          </span>
+                        ) : selectedTargetPool === 'FANKC' ? (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            {isAutoInPlan ? '方案内跨选（命中培养方案）' : '方案内跨选'}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                            跨专业跨选（方案外）
+                          </span>
+                        )}
+                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                          教务课表
                         </span>
                         <span className="text-sm font-bold text-slate-900">
                           {cls.courseName}
@@ -636,56 +663,95 @@ export function SchoolCourseSearchModal({
                       )}
                     </div>
 
-                    {/* 右侧操作 */}
-                    <div className="flex flex-col sm:flex-row items-end sm:items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        disabled={inCatalog}
-                        onClick={() => onImportCrossCourse(cls, false)}
-                        className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition ${
-                          inCatalog
-                            ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-default'
-                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 cursor-pointer'
-                        }`}
-                        title="加入左侧「选课目录」的方案外跨选/通识池，方便后续对比与智能排课"
-                      >
-                        {inCatalog ? (
-                          <>
-                            <Check className="w-3.5 h-3.5" />
-                            <span>已在目录</span>
-                          </>
-                        ) : (
-                          <>
-                            <Plus className="w-3.5 h-3.5" />
-                            <span>加入跨选池</span>
-                          </>
-                        )}
-                      </button>
+                    {/* 右侧操作：支持按「方案内跨选」或「跨专业跨选」分类导入 */}
+                    <div className="flex flex-col items-end gap-1.5 shrink-0">
+                      {!isGeneral && (
+                        <div className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 text-[10.5px]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPoolChoiceById((prev) => ({
+                                ...prev,
+                                [cls.teachingClassId]: 'FANKC',
+                              }))
+                            }
+                            className={`px-2 py-0.5 rounded-md font-semibold transition cursor-pointer ${
+                              selectedTargetPool === 'FANKC'
+                                ? 'bg-emerald-600 text-white shadow-2xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            方案内跨选
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPoolChoiceById((prev) => ({
+                                ...prev,
+                                [cls.teachingClassId]: 'FAWKC',
+                              }))
+                            }
+                            className={`px-2 py-0.5 rounded-md font-semibold transition cursor-pointer ${
+                              selectedTargetPool === 'FAWKC'
+                                ? 'bg-amber-600 text-white shadow-2xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            跨专业跨选
+                          </button>
+                        </div>
+                      )}
 
-                      <button
-                        type="button"
-                        disabled={ev.isSelected}
-                        onClick={() => onImportCrossCourse(cls, true)}
-                        className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition ${
-                          ev.isSelected
-                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-default'
-                            : hasConflict
-                              ? 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 cursor-pointer'
-                              : 'bg-blue-600 text-white hover:bg-blue-700 shadow-2xs cursor-pointer'
-                        }`}
-                      >
-                        {ev.isSelected ? (
-                          <>
-                            <Check className="w-3.5 h-3.5" />
-                            <span>已排入课表</span>
-                          </>
-                        ) : (
-                          <>
-                            <CalendarPlus className="w-3.5 h-3.5" />
-                            <span>{hasConflict ? '试排入课表' : '直接排入课表'}</span>
-                          </>
-                        )}
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={inCatalog}
+                          onClick={() => onImportCrossCourse(cls, false, selectedTargetPool)}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                            inCatalog
+                              ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-default'
+                              : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 cursor-pointer'
+                          }`}
+                          title="加入左侧「选课目录」对应分类池，方便后续对比与智能排课"
+                        >
+                          {inCatalog ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" />
+                              <span>已在目录</span>
+                            </>
+                          ) : (
+                            <>
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>加入目录</span>
+                            </>
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={ev.isSelected}
+                          onClick={() => onImportCrossCourse(cls, true, selectedTargetPool)}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                            ev.isSelected
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-default'
+                              : hasConflict
+                                ? 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 cursor-pointer'
+                                : 'bg-blue-600 text-white hover:bg-blue-700 shadow-2xs cursor-pointer'
+                          }`}
+                        >
+                          {ev.isSelected ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" />
+                              <span>已排入课表</span>
+                            </>
+                          ) : (
+                            <>
+                              <CalendarPlus className="w-3.5 h-3.5" />
+                              <span>{hasConflict ? '试排入课表' : '直接排入课表'}</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>

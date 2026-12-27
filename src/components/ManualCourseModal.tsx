@@ -168,7 +168,7 @@ export function ManualCourseModal({
                 <option value="MANUAL">自定义课程</option>
                 <option value="TJKC">主修推荐</option>
                 <option value="FANKC">方案内跨选</option>
-                <option value="FAWKC">方案外跨选</option>
+                <option value="FAWKC">跨专业跨选（方案外）</option>
                 <option value="XGXK">基础通识</option>
                 <option value="TYKC">体育专项</option>
               </select>
