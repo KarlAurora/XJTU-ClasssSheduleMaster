@@ -37,6 +37,7 @@ export function inferTermCodeFromBatch(
       return c;
     }
   }
+  if (candidates.length) return ''; // 已知轮次学期未列出，不能误用当前学期
   if (currentTerm) return currentTerm;
   return terms[0]?.code || candidates[0] || '';
 }

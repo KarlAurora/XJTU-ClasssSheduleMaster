@@ -342,7 +342,9 @@ export function createApp(options: CreateAppOptions = {}) {
                 meta.currentTerm,
               );
 
-            if (jwxtTermCode) {
+            if (!jwxtTermCode) {
+              jwxtWarning = '选课轮次对应的教务学期尚不可用，已保留选课系统数据';
+            } else {
               const campusNameByCode = new Map(snapshot.campuses.map((c) => [c.code, c.name]));
               const jwxtCampuses = (
                 campuses && campuses.length > 0 ? campuses : [snapshot.defaultCampus || '1']
