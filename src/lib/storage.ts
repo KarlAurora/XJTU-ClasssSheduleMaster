@@ -33,6 +33,8 @@ interface StoredUserHotPayload {
   version: number;
   savedAt?: number;
   catalogKey?: string;
+  /** Identifies the exact committed catalog and cross-selection snapshot. */
+  coldRevision?: string;
   catalogStoredInIdb?: boolean;
   crossStoredInIdb?: boolean;
   manualCourses: CourseClass[];
@@ -53,12 +55,13 @@ function buildCatalogKey(catalog: CatalogSnapshot): string {
 
 function buildUserHotPayload(
   ws: PersistedWorkspace,
-  opts: { savedAt: number; catalogStoredInIdb: boolean; crossStoredInIdb: boolean },
+  opts: { savedAt: number; catalogStoredInIdb: boolean; crossStoredInIdb: boolean; coldRevision?: string },
 ): StoredUserHotPayload {
   return {
     version: ws.version,
     savedAt: opts.savedAt,
     catalogKey: buildCatalogKey(ws.catalog),
+    coldRevision: opts.coldRevision,
     catalogStoredInIdb: opts.catalogStoredInIdb,
     crossStoredInIdb: opts.crossStoredInIdb,
     manualCourses: ws.manualCourses,
@@ -529,7 +532,7 @@ export function loadWorkspace(): PersistedWorkspace {
  * 异步优先从 IndexedDB 恢复完整工作区（支持 10,000+ 门双源课程无配额压力），
  * 并自动融合 pagehide 期间同步落盘到 localStorage 的最新热数据 user_v2，兼容无缝迁移旧版 localStorage 数据。
  */
-export async function loadWorkspaceAsync(): Promise<PersistedWorkspace> {
+export async function loadWorkspaceAsync(refs?: WorkspaceSaveRefs): Promise<PersistedWorkspace> {
   let lsUser: Partial<StoredUserHotPayload> | null = null;
   try {
     const rawUser = localStorage.getItem(STORAGE_KEY_USER);
@@ -550,19 +553,25 @@ export async function loadWorkspaceAsync(): Promise<PersistedWorkspace> {
 
       if (idbCatalog && idbUser) {
         // 若浏览器关闭瞬间 pagehide 往 localStorage 写入了更新且同目录版本的 user_v2，优先采纳较新热状态
-        const idbCatalogKey = idbUser.catalogKey || '';
         const useLsHot =
           Boolean(lsUser) &&
           typeof lsUser?.savedAt === 'number' &&
           lsUser.savedAt > (idbUser.savedAt ?? 0) &&
-          (!idbCatalogKey || !lsUser.catalogKey || lsUser.catalogKey === idbCatalogKey);
+          Boolean(idbUser.coldRevision) &&
+          lsUser.coldRevision === idbUser.coldRevision;
 
         const activeHot = useLsHot ? lsUser! : idbUser;
-        return sanitizeWorkspaceData({
+        const restored = sanitizeWorkspaceData({
           ...activeHot,
           catalog: idbCatalog,
           crossSelectCourses: idbCross,
         });
+        if (refs && idbUser.coldRevision) {
+          refs.catalog = restored.catalog;
+          refs.crossSelectCourses = restored.crossSelectCourses;
+          refs.coldRevision = idbUser.coldRevision;
+        }
+        return restored;
       }
     }
   } catch {
@@ -572,7 +581,7 @@ export async function loadWorkspaceAsync(): Promise<PersistedWorkspace> {
   // IndexedDB 尚无记录：从 localStorage（v2 或 v1）加载，并后台静默迁移进 IndexedDB
   const fallback = loadWorkspace();
   if (lsUser || localStorage.getItem(STORAGE_KEY_CATALOG)) {
-    void saveWorkspaceAsync(fallback).catch(() => undefined);
+    await saveWorkspaceAsync(fallback, refs).catch(() => undefined);
   }
   return fallback;
 }
@@ -580,6 +589,8 @@ export async function loadWorkspaceAsync(): Promise<PersistedWorkspace> {
 export interface WorkspaceSaveRefs {
   catalog?: CatalogSnapshot;
   crossSelectCourses?: CourseClass[];
+  coldRevision?: string;
+  localFallbackRefs?: WorkspaceSaveRefs;
   /** 记录已尝试但触发配额上限的冷数据引用，避免后续每次 250ms 点击重复 JSON.stringify 大对象 */
   failedCatalog?: CatalogSnapshot;
   failedCross?: CourseClass[];
@@ -599,6 +610,15 @@ export function flushHotUserToLocalStorage(
   ws: PersistedWorkspace,
   prevRefs?: WorkspaceSaveRefs,
 ): void {
+  // 只有热状态变更时才能同步镜像。冷数据写入尚未提交时，
+  // 等 IndexedDB 原子事务完成，不能拿旧课程池拼接新选择。
+  if (!hasIndexedDbSupport()) {
+    saveWorkspaceSplit(ws, prevRefs ? (prevRefs.localFallbackRefs ??= {}) : undefined);
+    return;
+  }
+  if (!prevRefs?.coldRevision ||
+      prevRefs.catalog !== ws.catalog ||
+      prevRefs.crossSelectCourses !== ws.crossSelectCourses) return;
   try {
     const catalogNeedsIdb = ws.catalog.courses.length > LOCAL_STORAGE_CATALOG_COURSE_LIMIT;
     const crossNeedsIdb = ws.crossSelectCourses.length > LOCAL_STORAGE_CROSS_COURSE_LIMIT;
@@ -606,18 +626,10 @@ export function flushHotUserToLocalStorage(
       savedAt: Date.now(),
       catalogStoredInIdb: catalogNeedsIdb,
       crossStoredInIdb: crossNeedsIdb,
+      coldRevision: prevRefs.coldRevision,
     });
     localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(hotPayload));
 
-    // 小目录顺手做同步落盘兜底；大目录跳过同步 JSON.stringify 避免主线程阻塞与 QuotaExceeded
-    if (!catalogNeedsIdb && (!prevRefs || prevRefs.catalog !== ws.catalog)) {
-      localStorage.setItem(STORAGE_KEY_CATALOG, JSON.stringify(ws.catalog));
-      if (prevRefs) prevRefs.catalog = ws.catalog;
-    }
-    if (!crossNeedsIdb && (!prevRefs || prevRefs.crossSelectCourses !== ws.crossSelectCourses)) {
-      localStorage.setItem(STORAGE_KEY_CROSS, JSON.stringify(ws.crossSelectCourses));
-      if (prevRefs) prevRefs.crossSelectCourses = ws.crossSelectCourses;
-    }
   } catch {
     // 卸载期尽力刷盘，不抛未捕获异常
   }
@@ -692,28 +704,42 @@ export function saveWorkspaceSplit(
 /**
  * 推荐的异步混合持久化架构：
  * - 大容量冷数据（catalog / crossSelectCourses）经单一原子事务写入 IndexedDB，彻底解除 5MB 限制且不卡主线程；
- * - 热数据 user_v2 同步镜像至 localStorage（~10KB），配合 pagehide 钩子实现零数据丢失；
+ * - 热数据 user_v2 同步镜像至 localStorage，pagehide 仅覆盖已提交的同一冷数据版本；
  * - 若运行环境禁用 IndexedDB，自动优雅降级至 saveWorkspaceSplit。
  */
-export async function saveWorkspaceAsync(
+// 同一页面的写入按调用顺序执行；脏引用仅代表已经提交的事务。
+let saveQueue: Promise<void> = Promise.resolve();
+
+export function saveWorkspaceAsync(
+  ws: PersistedWorkspace,
+  prevRefs?: WorkspaceSaveRefs,
+): Promise<SaveWorkspaceResult> {
+  const next = saveQueue.then(() => persistWorkspace(ws, prevRefs));
+  saveQueue = next.then(() => undefined, () => undefined);
+  return next;
+}
+
+async function persistWorkspace(
   ws: PersistedWorkspace,
   prevRefs?: WorkspaceSaveRefs,
 ): Promise<SaveWorkspaceResult> {
   const db = await openWorkspaceDb();
   if (!db) {
-    return saveWorkspaceSplit(ws, prevRefs);
+    return saveWorkspaceSplit(ws, prevRefs ? (prevRefs.localFallbackRefs ??= {}) : undefined);
   }
 
-  const catalogDirty = !prevRefs || prevRefs.catalog !== ws.catalog;
-  const crossDirty = !prevRefs || prevRefs.crossSelectCourses !== ws.crossSelectCourses;
+  const catalogDirty = !prevRefs?.coldRevision || prevRefs.catalog !== ws.catalog;
+  const crossDirty = !prevRefs?.coldRevision || prevRefs.crossSelectCourses !== ws.crossSelectCourses;
   const catalogNeedsIdb = ws.catalog.courses.length > LOCAL_STORAGE_CATALOG_COURSE_LIMIT;
   const crossNeedsIdb = ws.crossSelectCourses.length > LOCAL_STORAGE_CROSS_COURSE_LIMIT;
   const savedAt = Date.now();
+  const coldRevision = catalogDirty || crossDirty ? crypto.randomUUID() : prevRefs!.coldRevision;
 
   const hotPayload = buildUserHotPayload(ws, {
     savedAt,
     catalogStoredInIdb: catalogNeedsIdb,
     crossStoredInIdb: crossNeedsIdb,
+    coldRevision,
   });
 
   const entries: Array<[string, unknown]> = [[IDB_KEY_USER, hotPayload]];
@@ -730,10 +756,12 @@ export async function saveWorkspaceAsync(
       }
       return { ok: false, quotaExceeded: true, storedInIndexedDb: false };
     }
-    return saveWorkspaceSplit(ws, prevRefs);
+    // 已有 IndexedDB 记录时不另写一份互相冲突的成功存档。
+    return { ok: false, quotaExceeded: false, storedInIndexedDb: false };
   }
 
   if (prevRefs) {
+    prevRefs.coldRevision = coldRevision;
     if (catalogDirty) {
       prevRefs.catalog = ws.catalog;
       prevRefs.failedCatalog = undefined;
