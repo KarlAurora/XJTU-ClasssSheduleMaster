@@ -9,7 +9,15 @@ import type {
   SchoolCourseSearchResult,
   TermOption,
 } from '../../shared/types.js';
-import { classifyCourseNature, resolveCourseNature } from '../../shared/courseClassification.js';
+import {
+  buildNormalizedCourseKey,
+  classifyCourseNature,
+  cleanSportNameCandidate,
+  extractSportNameFromText,
+  formatPeCourseName,
+  isPhysicalEducationCourse,
+  resolveCourseNature,
+} from '../../shared/courseClassification.js';
 import {
   backfillSessionLocations,
   extractCourseSchedule,
@@ -57,6 +65,31 @@ function asNumber(v: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+function extractJwxtSportName(
+  raw: Record<string, unknown>,
+  courseName: string,
+  remarkRaw: string,
+  allowTextExtraction: boolean,
+): string {
+  const fields = [
+    'TYXMDM_DISPLAY',
+    'TYXMMC',
+    'TYXMMC_DISPLAY',
+    'TYXM',
+    'sportName',
+    'XMMC',
+    'FXMC',
+  ];
+  for (const f of fields) {
+    const cleaned = cleanSportNameCandidate(asString(raw[f]));
+    if (cleaned) return cleaned;
+  }
+  if (allowTextExtraction) {
+    return extractSportNameFromText(courseName, asString(raw.JXBMC), remarkRaw);
+  }
+  return '';
+}
+
 /**
  * 将本科教务系统 (jwxt.xjtu.edu.cn) qxfbkccx.do 返回的全校开课行归一化为标准 CourseClass。
  * 供前端提前规划跨选课程（绕开选课系统第一轮不开放 FAWKC 跨选的限制），导出供单元测试验证。
@@ -70,28 +103,51 @@ export function normalizeJwxtSchoolCourseRows(
 
   for (const raw of rows as Array<Record<string, unknown>>) {
     const courseNumber = asString(raw.KCH);
-    const courseName = asString(raw.KCM);
-    if (!courseName) continue;
+    const rawCourseName = asString(raw.KCM);
+    if (!rawCourseName) continue;
 
     const sectionNumber = asString(raw.KXH);
     const termCode = asString(raw.XNXQDM) || fallbackTermCode;
     const teachingClassId =
       asString(raw.JXBID) ||
-      `JWXT-${termCode || 'TERM'}-${courseNumber || courseName}-${sectionNumber || results.length + 1}`;
+      `JWXT-${termCode || 'TERM'}-${courseNumber || rawCourseName}-${sectionNumber || results.length + 1}`;
 
     const isPublicElective = asString(raw.SFXGXK) === '1';
     const electiveCode = asString(raw.XGXKLBDM);
     const electiveDisplay = asString(raw.XGXKLBDM_DISPLAY);
     const natureDisplay = asString(raw.KCXZDM_DISPLAY ?? raw.KCLBDM_DISPLAY);
     const natureCode = asString(raw.KCXZDM ?? raw.KCLBDM);
+    const departmentName = asString(raw.KKDWDM_DISPLAY) || undefined;
+    const remarkRaw = asString(raw.BZ ?? raw.KCBZ ?? raw.JXBBZ ?? raw.SKSM);
 
     const isGeneral = isPublicElective || Boolean(electiveCode) || Boolean(electiveDisplay);
-    const classType: CoursePoolType = isGeneral ? 'XGXK' : 'FAWKC';
+    const explicitSportName = extractJwxtSportName(raw, rawCourseName, remarkRaw, false);
+    const isPe = isPhysicalEducationCourse({
+      courseNumber,
+      courseName: rawCourseName,
+      departmentName,
+      sportName: explicitSportName,
+      courseNatureName: natureDisplay,
+      publicCourseTypeCode: electiveCode,
+      publicCourseTypeName: electiveDisplay,
+      isPublicElective: isGeneral,
+    });
+
+    const classType: CoursePoolType = isPe ? 'TYKC' : isGeneral ? 'XGXK' : 'FAWKC';
+    const sportName =
+      explicitSportName ||
+      (classType === 'TYKC' ? extractJwxtSportName(raw, rawCourseName, remarkRaw, true) : '');
+    const courseName =
+      classType === 'TYKC' && sportName
+        ? formatPeCourseName(rawCourseName, sportName)
+        : rawCourseName;
 
     const classified = classifyCourseNature({
       classType,
       courseTypeName:
-        electiveDisplay || natureDisplay || (isGeneral ? '基础通识' : '跨专业跨选（全校课表）'),
+        classType === 'TYKC'
+          ? natureDisplay || '公共体育'
+          : electiveDisplay || natureDisplay || (isGeneral ? '基础通识' : '跨专业跨选（全校课表）'),
       courseTypeCode: electiveCode || natureCode,
       courseNatureName: natureDisplay,
       courseNatureCode: natureCode,
@@ -99,7 +155,9 @@ export function normalizeJwxtSchoolCourseRows(
       publicCourseTypeCode: electiveCode,
       courseNumber,
       courseName,
-      isPublicElective: isGeneral,
+      departmentName,
+      sportName: sportName || undefined,
+      isPublicElective: classType === 'XGXK',
       fromJwxt: true,
     });
 
@@ -136,13 +194,23 @@ export function normalizeJwxtSchoolCourseRows(
     const classGroup = asString(raw.SKBJ);
     const remarkParts: string[] = [];
     if (classGroup) remarkParts.push(`面向班级：${classGroup}`);
+    if (remarkRaw) remarkParts.push(remarkRaw);
     if (termCode) remarkParts.push(`学期：${termCode}`);
-    remarkParts.push('来源：教务全校课表（可用于第一轮提前跨选规划）');
+    remarkParts.push(
+      classType === 'TYKC'
+        ? '来源：教务全校课表（体育课程）'
+        : '来源：教务全校课表（可用于第一轮提前跨选规划）',
+    );
 
     results.push({
       teachingClassId,
       courseNumber,
-      courseKey: courseNumber ? `${courseNumber}::NO` : `${courseName}::${classType}`,
+      courseKey: buildNormalizedCourseKey(
+        courseNumber,
+        courseName,
+        classType,
+        sportName || undefined,
+      ),
       courseName,
       teacherName: asString(raw.SKJS),
       credit: asNumber(raw.XF) ?? 0,
@@ -152,7 +220,7 @@ export function normalizeJwxtSchoolCourseRows(
         classified.displayLabel ||
         electiveDisplay ||
         natureDisplay ||
-        (isGeneral ? '基础通识' : '跨专业跨选（全校课表）'),
+        (classType === 'TYKC' ? '公共体育' : isGeneral ? '基础通识' : '跨专业跨选（全校课表）'),
       courseTypeCode: electiveCode || natureCode || undefined,
       courseNature: classified.nature,
       courseNatureSource: classified.source,
@@ -160,9 +228,10 @@ export function normalizeJwxtSchoolCourseRows(
       dataSource: 'jwxt',
       sectionNumber: sectionNumber || undefined,
       classGroup: classGroup || undefined,
-      departmentName: asString(raw.KKDWDM_DISPLAY) || undefined,
+      departmentName,
       campus: campusCode,
       campusName,
+      sportName: sportName || undefined,
       teachingPlace: schedule.teachingPlace,
       classTime: schedule.classTime,
       rawSchedule: schedule.rawSchedule,
@@ -243,6 +312,7 @@ export interface UnifiedMergeStats {
   xkfwCount: number;
   jwxtAddedCount: number;
   jwxtAddedInPlanCount: number;
+  jwxtAddedPeCount: number;
   jwxtAddedCrossCount: number;
   jwxtAddedGeneralCount: number;
   enrichedCount: number;
@@ -429,6 +499,31 @@ export function mergeXkfwAndJwxtCourses(
         updated.departmentName = courseMatch.departmentName;
         didEnrich = true;
       }
+      // 体育课跨源校正：若教务明确识别为体育课（如开课单位体育中心/PHED），且选课系统此前误落入主修推荐或缺专项名，自动归正并补全 sportName
+      if (
+        updated.classType !== 'XGXK' &&
+        (updated.classType === 'TYKC' || courseMatch.classType === 'TYKC')
+      ) {
+        if (updated.classType !== 'TYKC') {
+          updated.classType = 'TYKC';
+          updated.courseKey = buildNormalizedCourseKey(
+            updated.courseNumber,
+            updated.courseName,
+            'TYKC',
+            updated.sportName || exactMatch?.sportName,
+          );
+          if (!updated.courseNature || updated.courseNature === 'unknown') {
+            updated.courseNature = resolveCourseNature(courseMatch);
+            updated.courseNatureSource = 'jwxt';
+          }
+          didEnrich = true;
+        }
+        if (!updated.sportName && exactMatch?.sportName) {
+          updated.sportName = exactMatch.sportName;
+          updated.courseName = formatPeCourseName(updated.courseName, exactMatch.sportName);
+          didEnrich = true;
+        }
+      }
       if (!updated.hours && courseMatch.hours) {
         updated.hours = courseMatch.hours;
         didEnrich = true;
@@ -513,6 +608,7 @@ export function mergeXkfwAndJwxtCourses(
   }
 
   let jwxtAddedInPlanCount = 0;
+  let jwxtAddedPeCount = 0;
   let jwxtAddedCrossCount = 0;
   let jwxtAddedGeneralCount = 0;
 
@@ -522,22 +618,33 @@ export function mergeXkfwAndJwxtCourses(
 
     const cno = normalizeCourseNumber(jc.courseNumber);
 
-    // 1) 体育课平行班归回 TYKC
-    if (cno && xkfwPeCourseNos.has(cno)) {
+    // 1) 体育课（含本方案体育平行班 & 教务全校其他体育课）统一归入 TYKC，绝不污染跨专业跨选池
+    const isInPlanPe = Boolean(cno && xkfwPeCourseNos.has(cno));
+    if (isInPlanPe || jc.classType === 'TYKC') {
+      const peKey = buildNormalizedCourseKey(jc.courseNumber, jc.courseName, 'TYKC', jc.sportName);
+      const rawPeNature = resolveCourseNature(jc);
+      const peNature =
+        rawPeNature === 'general_elective' ? 'general_elective' : 'public_required';
       merged.push({
         ...jc,
         classType: 'TYKC',
-        courseNature: 'public_required',
-        courseNatureSource: 'xkfw',
-        courseTypeName: '公共体育（教务平行班）',
+        courseKey: peKey,
+        courseNature: peNature,
+        courseNatureSource: isInPlanPe ? 'xkfw' : jc.courseNatureSource ?? 'jwxt',
+        courseTypeName: isInPlanPe
+          ? '公共体育（教务平行班）'
+          : jc.courseTypeName || (peNature === 'general_elective' ? '体育选修' : '公共体育'),
         remark: [
           jc.classGroup ? `面向班级：${jc.classGroup}` : '',
-          '来源：教务全校课表（本方案体育课其他教学班）',
+          isInPlanPe
+            ? '来源：教务全校课表（本方案体育课其他教学班）'
+            : '来源：教务全校课表（全校体育课程，跨年级/补修/重修可选）',
         ]
           .filter(Boolean)
           .join(' · '),
       });
       jwxtAddedInPlanCount++;
+      jwxtAddedPeCount++;
       continue;
     }
 
@@ -619,6 +726,7 @@ export function mergeXkfwAndJwxtCourses(
       xkfwCount: xkfwCourses.length,
       jwxtAddedCount: jwxtAddedInPlanCount + jwxtAddedCrossCount + jwxtAddedGeneralCount,
       jwxtAddedInPlanCount,
+      jwxtAddedPeCount,
       jwxtAddedCrossCount,
       jwxtAddedGeneralCount,
       enrichedCount,
@@ -841,6 +949,7 @@ export class JwxtSchoolCourseClient {
 
   /**
    * 批量拉取指定学期、校区与学院范围内的全校开课（分页并发限速），用于与选课系统合并为单一课程来源。
+   * 当全校开课量超过翻页上限导致截断时，自动针对「体育中心 / 体育学院」做轻量补拉，避免排在后面的体育课被截断漏抓。
    */
   public async fetchCatalogCourses(opts: {
     termCode: string;
@@ -849,70 +958,99 @@ export class JwxtSchoolCourseClient {
     maxCourses?: number;
   }): Promise<CourseClass[]> {
     const opEpoch = await this.ensureReady();
-    const maxCourses = Math.max(100, Math.min(8000, opts.maxCourses ?? 6000));
+    const maxCourses = Math.max(100, Math.min(15000, opts.maxCourses ?? 10000));
     const campuses =
       opts.campusCodes && opts.campusCodes.length > 0
         ? Array.from(new Set(opts.campusCodes.filter(Boolean)))
         : [''];
-    const depts =
-      opts.departmentCodes && opts.departmentCodes.length > 0
-        ? Array.from(new Set(opts.departmentCodes.filter(Boolean)))
-        : [''];
+    const hasExplicitDepartments = Boolean(opts.departmentCodes && opts.departmentCodes.length > 0);
+    const depts = hasExplicitDepartments
+      ? Array.from(new Set((opts.departmentCodes ?? []).filter(Boolean)))
+      : [''];
 
     const merged = new Map<string, CourseClass>();
     const pageSize = 100;
+    let wasTruncated = false;
+
+    const fetchScopePages = async (
+      campusCode: string,
+      departmentCode: string,
+      capLimit: number,
+    ): Promise<void> => {
+      if (merged.size >= capLimit || this.cas.currentEpoch !== opEpoch) return;
+
+      const first = await this.searchCourses({
+        termCode: opts.termCode,
+        campusCode: campusCode || undefined,
+        departmentCode: departmentCode || undefined,
+        page: 1,
+        pageSize,
+      });
+
+      for (const c of first.courses) {
+        if (!merged.has(c.teachingClassId)) {
+          merged.set(c.teachingClassId, c);
+        }
+      }
+
+      const remainingAllowed = Math.max(0, capLimit - merged.size);
+      const naturalTotalPages = Math.ceil(first.totalSize / pageSize);
+      const totalPages = Math.min(
+        120,
+        naturalTotalPages,
+        1 + Math.ceil(remainingAllowed / pageSize),
+      );
+      if (naturalTotalPages > totalPages || first.totalSize > capLimit) {
+        wasTruncated = true;
+      }
+
+      // 每次 3 路轻量并发拉取分页，兼顾速度与对教务系统友好
+      for (let p = 2; p <= totalPages && merged.size < capLimit; p += 3) {
+        if (this.cas.currentEpoch !== opEpoch) {
+          throw new Error('会话已重置，操作已取消');
+        }
+        const batchPages: number[] = [];
+        for (let k = p; k < p + 3 && k <= totalPages; k++) batchPages.push(k);
+        const settled = await Promise.allSettled(
+          batchPages.map((pg) =>
+            this.searchCourses({
+              termCode: opts.termCode,
+              campusCode: campusCode || undefined,
+              departmentCode: departmentCode || undefined,
+              page: pg,
+              pageSize,
+            }),
+          ),
+        );
+        for (const s of settled) {
+          if (s.status !== 'fulfilled') continue;
+          for (const c of s.value.courses) {
+            if (!merged.has(c.teachingClassId)) {
+              merged.set(c.teachingClassId, c);
+            }
+          }
+        }
+      }
+    };
 
     for (const campusCode of campuses) {
       for (const departmentCode of depts) {
-        if (merged.size >= maxCourses || this.cas.currentEpoch !== opEpoch) break;
-
-        const first = await this.searchCourses({
-          termCode: opts.termCode,
-          campusCode: campusCode || undefined,
-          departmentCode: departmentCode || undefined,
-          page: 1,
-          pageSize,
-        });
-
-        for (const c of first.courses) {
-          if (!merged.has(c.teachingClassId)) {
-            merged.set(c.teachingClassId, c);
-          }
+        if (merged.size >= maxCourses || this.cas.currentEpoch !== opEpoch) {
+          if (merged.size >= maxCourses) wasTruncated = true;
+          break;
         }
+        await fetchScopePages(campusCode, departmentCode, maxCourses);
+      }
+    }
 
-        const remainingAllowed = Math.max(0, maxCourses - merged.size);
-        const totalPages = Math.min(
-          60,
-          Math.ceil(first.totalSize / pageSize),
-          1 + Math.ceil(remainingAllowed / pageSize),
-        );
-
-        // 每次 3 路轻量并发拉取分页，兼顾速度与对教务系统友好
-        for (let p = 2; p <= totalPages && merged.size < maxCourses; p += 3) {
-          if (this.cas.currentEpoch !== opEpoch) {
-            throw new Error('会话已重置，操作已取消');
-          }
-          const batchPages: number[] = [];
-          for (let k = p; k < p + 3 && k <= totalPages; k++) batchPages.push(k);
-          const settled = await Promise.allSettled(
-            batchPages.map((pg) =>
-              this.searchCourses({
-                termCode: opts.termCode,
-                campusCode: campusCode || undefined,
-                departmentCode: departmentCode || undefined,
-                page: pg,
-                pageSize,
-              }),
-            ),
-          );
-          for (const s of settled) {
-            if (s.status !== 'fulfilled') continue;
-            for (const c of s.value.courses) {
-              if (!merged.has(c.teachingClassId)) {
-                merged.set(c.teachingClassId, c);
-              }
-            }
-          }
+    // 若未指定开课学院且全量翻页发生截断，额外补拉「体育中心 / 体育学院」防止因 KKDWDM 排序靠后漏抓体育课
+    if (!hasExplicitDepartments && wasTruncated && this.cas.currentEpoch === opEpoch) {
+      const peDepartments = (this.cachedDepartments ?? []).filter((d) => /体育/.test(d.name));
+      const peSupplementalCap = merged.size + 600;
+      for (const peDept of peDepartments) {
+        for (const campusCode of campuses) {
+          if (this.cas.currentEpoch !== opEpoch || merged.size >= peSupplementalCap) break;
+          await fetchScopePages(campusCode, peDept.code, peSupplementalCap);
         }
       }
     }

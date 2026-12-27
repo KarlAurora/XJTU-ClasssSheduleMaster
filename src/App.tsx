@@ -10,7 +10,11 @@ import type {
   TrainingPlanEntry,
 } from '@shared/types';
 import { COURSE_NATURE_META, COURSE_POOL_META } from '@shared/types';
-import { resolveCourseNature } from '@shared/courseClassification';
+import {
+  buildNormalizedCourseKey,
+  resolveCourseNature,
+  stripSportSuffix,
+} from '@shared/courseClassification';
 import { analyzePlan } from '@shared/conflictEngine';
 import { deriveTrainingPlanFromCatalog } from '@shared/demoData';
 import {
@@ -465,7 +469,7 @@ export default function App() {
         courseNumber: cls.courseNumber,
         courseName:
           cls.classType === 'TYKC'
-            ? cls.courseName.split('-')[0] || cls.courseName
+            ? stripSportSuffix(cls.courseName, cls.sportName) || cls.courseName
             : cls.courseName,
         credit: cls.credit,
         category: cls.classType,
@@ -554,31 +558,44 @@ export default function App() {
   );
 
   const handleImportCrossCourse = useCallback(
-    (cls: CourseClass, addToPlan: boolean, targetPool?: 'FANKC' | 'FAWKC' | 'XGXK') => {
+    (cls: CourseClass, addToPlan: boolean, targetPool?: 'FANKC' | 'FAWKC' | 'XGXK' | 'TYKC') => {
       const resolvedPool: CoursePoolType =
         targetPool ??
-        (cls.classType === 'XGXK'
-          ? 'XGXK'
-          : cls.courseNumber && inPlanCourseNumbers.has(cls.courseNumber.trim().toUpperCase())
-            ? 'FANKC'
-            : 'FAWKC');
+        (cls.classType === 'TYKC'
+          ? 'TYKC'
+          : cls.classType === 'XGXK'
+            ? 'XGXK'
+            : cls.courseNumber && inPlanCourseNumbers.has(cls.courseNumber.trim().toUpperCase())
+              ? 'FANKC'
+              : 'FAWKC');
+      const resolvedNature = resolveCourseNature(cls);
       const normalizedCls: CourseClass = {
         ...cls,
         classType: resolvedPool,
+        courseKey:
+          resolvedPool === 'TYKC'
+            ? buildNormalizedCourseKey(cls.courseNumber, cls.courseName, 'TYKC', cls.sportName)
+            : cls.courseKey,
         courseNature:
-          resolvedPool === 'XGXK'
-            ? resolveCourseNature(cls)
-            : resolvedPool === 'FANKC'
-              ? cls.courseNature === 'cross_elective' || !cls.courseNature
-                ? 'major_elective'
-                : cls.courseNature
-              : 'cross_elective',
+          resolvedPool === 'TYKC'
+            ? resolvedNature === 'general_elective'
+              ? 'general_elective'
+              : 'public_required'
+            : resolvedPool === 'XGXK'
+              ? resolvedNature
+              : resolvedPool === 'FANKC'
+                ? cls.courseNature === 'cross_elective' || !cls.courseNature
+                  ? 'major_elective'
+                  : cls.courseNature
+                : 'cross_elective',
         courseTypeName:
-          resolvedPool === 'FANKC'
-            ? '方案内跨选（教务全校课表）'
-            : resolvedPool === 'FAWKC'
-              ? '跨专业跨选（教务全校课表）'
-              : cls.courseTypeName,
+          resolvedPool === 'TYKC'
+            ? cls.courseTypeName || '公共体育（教务全校课表）'
+            : resolvedPool === 'FANKC'
+              ? '方案内跨选（教务全校课表）'
+              : resolvedPool === 'FAWKC'
+                ? '跨专业跨选（教务全校课表）'
+                : cls.courseTypeName,
       };
       setWorkspace((prev) => {
         const alreadyInCross = prev.crossSelectCourses.some(
@@ -668,22 +685,38 @@ export default function App() {
         for (const c of snapshot.courses) {
           if (existing.has(c.teachingClassId)) continue;
           existing.add(c.teachingClassId);
+          const isPe = c.classType === 'TYKC';
           const isGeneral = c.classType === 'XGXK';
           const isInPlan =
+            !isPe &&
             !isGeneral &&
             Boolean(c.courseNumber && inPlanCourseNumbers.has(c.courseNumber.trim().toUpperCase()));
-          if (isInPlan) addedInPlan++;
+          if (isPe || isInPlan) addedInPlan++;
           else addedCross++;
+          const nextPool: CoursePoolType = isPe
+            ? 'TYKC'
+            : isGeneral
+              ? 'XGXK'
+              : isInPlan
+                ? 'FANKC'
+                : 'FAWKC';
           incoming.push({
             ...c,
-            classType: isGeneral ? 'XGXK' : isInPlan ? 'FANKC' : 'FAWKC',
-            courseNature: isGeneral
-              ? resolveCourseNature(c)
-              : isInPlan
-                ? c.courseNature && c.courseNature !== 'cross_elective'
-                  ? c.courseNature
-                  : 'major_elective'
-                : 'cross_elective',
+            classType: nextPool,
+            courseKey: isPe
+              ? buildNormalizedCourseKey(c.courseNumber, c.courseName, 'TYKC', c.sportName)
+              : c.courseKey,
+            courseNature: isPe
+              ? resolveCourseNature(c) === 'general_elective'
+                ? 'general_elective'
+                : 'public_required'
+              : isGeneral
+                ? resolveCourseNature(c)
+                : isInPlan
+                  ? c.courseNature && c.courseNature !== 'cross_elective'
+                    ? c.courseNature
+                    : 'major_elective'
+                  : 'cross_elective',
             dataSource: c.dataSource ?? 'jwxt',
             isPreselected: false,
           });

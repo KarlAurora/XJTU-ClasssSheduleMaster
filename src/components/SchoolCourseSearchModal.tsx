@@ -44,11 +44,11 @@ interface SchoolCourseSearchModalProps {
   onImportCrossCourse: (
     cls: CourseClass,
     addToPlan: boolean,
-    targetPool?: 'FANKC' | 'FAWKC' | 'XGXK',
+    targetPool?: 'FANKC' | 'FAWKC' | 'XGXK' | 'TYKC',
   ) => void;
 }
 
-type CategoryFilter = 'all' | 'non_public' | '07' | '06' | '08';
+type CategoryFilter = 'all' | 'non_public' | 'pe' | '07' | '06' | '08';
 
 const DEMO_TERMS: TermOption[] = [
   { code: '2025-2026-2', name: '2025-2026学年 第二学期（演示全校课表）' },
@@ -193,7 +193,10 @@ export function SchoolCourseSearchModal({
       if (kwClass && !(c.classGroup || '').toLowerCase().includes(kwClass)) return false;
       if (departmentCode && c.departmentName !== departmentCode) return false;
       if (campusCode && c.campus !== campusCode) return false;
-      if (categoryFilter === 'non_public' && c.classType === 'XGXK') return false;
+      if (categoryFilter === 'non_public' && (c.classType === 'XGXK' || c.classType === 'TYKC')) {
+        return false;
+      }
+      if (categoryFilter === 'pe' && c.classType !== 'TYKC') return false;
       if (categoryFilter === '07' && resolveCourseNature(c) !== 'general_core') return false;
       if (categoryFilter === '06' && resolveCourseNature(c) !== 'general_elective') return false;
       if (weekday > 0) {
@@ -221,20 +224,26 @@ export function SchoolCourseSearchModal({
       const isPublicElective =
         categoryFilter === 'non_public'
           ? false
-          : categoryFilter === 'all'
+          : categoryFilter === 'all' || categoryFilter === 'pe'
             ? null
             : true;
       const electiveCategoryCode =
         categoryFilter === '06' || categoryFilter === '07' || categoryFilter === '08'
           ? categoryFilter
           : undefined;
+      const matchedPeDept =
+        categoryFilter === 'pe' && !departmentCode
+          ? departments.find((d) => /体育/.test(d.name))?.code
+          : undefined;
 
       const res = await xkfwApi.jwxtSearchCourses({
         termCode,
-        courseName: courseName.trim() || undefined,
+        courseName:
+          courseName.trim() ||
+          (categoryFilter === 'pe' && !departmentCode && !matchedPeDept ? '体育' : undefined),
         courseCode: courseCode.trim() || undefined,
         teacher: teacher.trim() || undefined,
-        departmentCode: departmentCode || undefined,
+        departmentCode: departmentCode || matchedPeDept || undefined,
         className: className.trim() || undefined,
         campusCode: campusCode || undefined,
         isPublicElective,
@@ -425,6 +434,7 @@ export function SchoolCourseSearchModal({
             >
               <option value="all">全部课程类别</option>
               <option value="non_public">专业课（跨专业首选）</option>
+              <option value="pe">体育专项（体育中心/学院）</option>
               {electiveCategories.map((ec) => (
                 <option key={ec.code} value={ec.code}>
                   {ec.name}
@@ -535,16 +545,20 @@ export function SchoolCourseSearchModal({
             </div>
           ) : (
             displayedResults.map((cls) => {
+              const isPe = cls.classType === 'TYKC';
               const isGeneral = cls.classType === 'XGXK';
               const isAutoInPlan =
+                !isPe &&
                 !isGeneral &&
                 Boolean(
                   cls.courseNumber &&
                     inPlanCourseNumbers.has(cls.courseNumber.trim().toUpperCase()),
                 );
-              const selectedTargetPool: 'FANKC' | 'FAWKC' | 'XGXK' = isGeneral
-                ? 'XGXK'
-                : poolChoiceById[cls.teachingClassId] ?? (isAutoInPlan ? 'FANKC' : 'FAWKC');
+              const selectedTargetPool: 'FANKC' | 'FAWKC' | 'XGXK' | 'TYKC' = isPe
+                ? 'TYKC'
+                : isGeneral
+                  ? 'XGXK'
+                  : poolChoiceById[cls.teachingClassId] ?? (isAutoInPlan ? 'FANKC' : 'FAWKC');
               const nature = resolveCourseNature(cls);
               const natureMeta = COURSE_NATURE_META[nature];
               const ev = evaluateCandidateAgainstPlan(cls, selectedClasses, true);
@@ -566,7 +580,11 @@ export function SchoolCourseSearchModal({
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        {isGeneral ? (
+                        {isPe ? (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-700 border border-cyan-200">
+                            体育专项
+                          </span>
+                        ) : isGeneral ? (
                           <span
                             className="text-[10px] font-semibold px-1.5 py-0.5 rounded"
                             style={{
@@ -584,6 +602,11 @@ export function SchoolCourseSearchModal({
                         ) : (
                           <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
                             跨专业跨选（方案外）
+                          </span>
+                        )}
+                        {cls.sportName && (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-cyan-100/70 text-cyan-800">
+                            {cls.sportName}
                           </span>
                         )}
                         <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
@@ -663,9 +686,9 @@ export function SchoolCourseSearchModal({
                       )}
                     </div>
 
-                    {/* 右侧操作：支持按「方案内跨选」或「跨专业跨选」分类导入 */}
+                    {/* 右侧操作：支持按「方案内跨选」或「跨专业跨选」分类导入（体育与通识自动保持专属池） */}
                     <div className="flex flex-col items-end gap-1.5 shrink-0">
-                      {!isGeneral && (
+                      {!isGeneral && !isPe && (
                         <div className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 text-[10.5px]">
                           <button
                             type="button"

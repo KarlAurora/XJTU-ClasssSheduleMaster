@@ -11,9 +11,12 @@ import {
   isSafetyVerifyPage,
 } from '../server/auth/casClient';
 import {
+  extractXkfwPagePayload,
   normalizeSelectedRecords,
   normalizeXkfwRecords,
+  XkfwReadOnlyClient,
 } from '../server/course/xkfwClient';
+import { XjtuCasSession } from '../server/auth/casClient';
 
 describe('CookieJar', () => {
   it('scopes cookies across subdomains, respects paths, and handles deletion', () => {
@@ -203,5 +206,261 @@ describe('xkfw response normalizers', () => {
     expect(list[0].isPreselected).toBe(true);
     expect(list[0].credit).toBe(3);
     expect(list[0].sessions[0].location).toBe('东1东-312');
+  });
+
+  it('handles TYKC flat records (empty tcList), parent sportName, and auto-promotes PE courses from TJKC/courseResult', () => {
+    const flatRaw = [
+      {
+        teachingClassID: '202520262PHED100401',
+        courseNumber: 'PHED1004',
+        courseName: '大学体育IV',
+        sportName: '网球',
+        credit: '1',
+        teacherName: '程老师',
+        campus: '1',
+        tcList: [], // 空 tcList 不应吞掉扁平教学班记录
+        teachingTimeList: [
+          { weekName: '1-16周', dayOfWeek: '5', beginSection: '7', endSection: '8', teachingPlace: '兴庆室外网球场' },
+        ],
+      },
+      {
+        courseNumber: 'PHED1004',
+        courseName: '大学体育IV',
+        sportName: '乒乓球', // sportName 位于父节点时也应正确继承
+        credit: '1',
+        tcList: [
+          {
+            teachingClassID: '202520262PHED100402',
+            teacherName: '赵老师',
+            campus: '1',
+            teachingPlace: '1-16周 星期四 3-4节 文体中心乒乓球馆',
+          },
+        ],
+      },
+    ];
+
+    const tyList = normalizeXkfwRecords(flatRaw, 'TYKC', campusMap, '1');
+    expect(tyList).toHaveLength(2);
+    expect(tyList[0]).toMatchObject({
+      teachingClassId: '202520262PHED100401',
+      classType: 'TYKC',
+      courseKey: 'PHED1004::TYKC',
+      sportName: '网球',
+      courseName: '大学体育IV-网球',
+      courseNature: 'public_required',
+    });
+    expect(tyList[1]).toMatchObject({
+      teachingClassId: '202520262PHED100402',
+      classType: 'TYKC',
+      courseKey: 'PHED1004::TYKC',
+      sportName: '乒乓球',
+      courseName: '大学体育IV-乒乓球',
+    });
+
+    // 混在 TJKC 或 courseResult（缺少 teachingClassType）中的体育课应自动归入 TYKC 并统一 courseKey
+    const peInTjkc = normalizeXkfwRecords(
+      [
+        {
+          courseNumber: 'PHED1004',
+          courseName: '大学体育IV(游泳)',
+          departmentName: '体育中心',
+          credit: '1',
+          tcList: [
+            {
+              teachingClassID: '202520262PHED100403',
+              teacherName: '宋老师',
+              campus: '1',
+              teachingPlace: '1-16周 星期三 1-2节 兴庆游泳馆',
+            },
+          ],
+        },
+      ],
+      'TJKC',
+      campusMap,
+      '1',
+    );
+    expect(peInTjkc[0]).toMatchObject({
+      classType: 'TYKC',
+      courseKey: 'PHED1004::TYKC',
+      sportName: '游泳',
+      courseNature: 'public_required',
+    });
+
+    const selectedPe = normalizeSelectedRecords(
+      [
+        {
+          teachingClassID: '202520262PHED100401',
+          courseNumber: 'PHED1004',
+          courseName: '大学体育IV',
+          tyxmmc: '羽毛球',
+          departmentName: '体育学院',
+          teacherName: '高老师',
+          teachingPlace: '1-16周 星期二 7-8节 兴庆体育馆',
+          campus: '1',
+          credit: '1',
+        },
+      ],
+      campusMap,
+    );
+    expect(selectedPe[0]).toMatchObject({
+      classType: 'TYKC',
+      courseKey: 'PHED1004::TYKC',
+      sportName: '羽毛球',
+      courseName: '大学体育IV-羽毛球',
+      courseNature: 'public_required',
+      isPreselected: true,
+    });
+
+    // 嵌套 data.dataList 与 data.totalCount 提取
+    const extracted = extractXkfwPagePayload({
+      code: '1',
+      data: { totalCount: '35', dataList: [{ teachingClassID: 'X1' }] },
+    });
+    expect(extracted.totalCount).toBe(35);
+    expect(extracted.rawList).toHaveLength(1);
+  });
+
+  it('falls back across TYKC endpoints and adapts when upstream clamps pageSize below 50', async () => {
+    const cas = new XjtuCasSession();
+    cas.token = 'tok-pe-test';
+    cas.studentCode = '2233710001';
+    cas.batchCode = '20252026201';
+    cas.campus = '1';
+    cas.isSessionAlive = async () => true;
+
+    const hitUrls: string[] = [];
+    cas.http.request = async (url, opts) => {
+      hitUrls.push(url);
+      const qsRaw = opts?.form?.querySetting || '{}';
+      const qs = JSON.parse(qsRaw) as { pageNumber?: string; data?: { teachingClassType?: string } };
+      const page = Number(qs.pageNumber ?? 0);
+
+      // 模拟 programCourse.do 对 TYKC 返回空列表，而 publicCourse.do 返回每页仅 2 条（服务端限制 pageSize）共 5 条体育班
+      if (url.includes('programCourse.do')) {
+        const body = JSON.stringify({ code: '1', totalCount: 0, dataList: [] });
+        return {
+          status: 200,
+          finalUrl: url,
+          redirectChain: [],
+          headers: new Headers(),
+          bodyBuffer: Buffer.from(body),
+          bodyText: body,
+        };
+      }
+
+      if (url.includes('publicCourse.do')) {
+        const allItems = [
+          { teachingClassID: 'PE-1', courseNumber: 'PHED1004', courseName: '大学体育IV', sportName: '羽毛球', teacherName: '师1', campus: '1', teachingPlace: '1-16周 星期一 1-2节 体育馆' },
+          { teachingClassID: 'PE-2', courseNumber: 'PHED1004', courseName: '大学体育IV', sportName: '游泳', teacherName: '师2', campus: '1', teachingPlace: '1-16周 星期一 3-4节 游泳馆' },
+          { teachingClassID: 'PE-3', courseNumber: 'PHED1004', courseName: '大学体育IV', sportName: '网球', teacherName: '师3', campus: '1', teachingPlace: '1-16周 星期二 1-2节 网球场' },
+          { teachingClassID: 'PE-4', courseNumber: 'PHED1004', courseName: '大学体育IV', sportName: '篮球', teacherName: '师4', campus: '1', teachingPlace: '1-16周 星期三 5-6节 篮球场' },
+          { teachingClassID: 'PE-5', courseNumber: 'PHED1004', courseName: '大学体育IV', sportName: '太极拳', teacherName: '师5', campus: '1', teachingPlace: '1-16周 星期四 7-8节 东南田径场' },
+        ];
+        const slice = allItems.slice(page * 2, page * 2 + 2);
+        const body = JSON.stringify({ code: '1', totalCount: allItems.length, dataList: slice });
+        return {
+          status: 200,
+          finalUrl: url,
+          redirectChain: [],
+          headers: new Headers(),
+          bodyBuffer: Buffer.from(body),
+          bodyText: body,
+        };
+      }
+
+      const empty = JSON.stringify({ code: '1', totalCount: 0, dataList: [] });
+      return {
+        status: 200,
+        finalUrl: url,
+        redirectChain: [],
+        headers: new Headers(),
+        bodyBuffer: Buffer.from(empty),
+        bodyText: empty,
+      };
+    };
+
+    const client = new XkfwReadOnlyClient(cas);
+    const list = await client.queryPool('TYKC', '1', '', true);
+    expect(list).toHaveLength(5);
+    expect(list.map((c) => c.sportName)).toEqual(['羽毛球', '游泳', '网球', '篮球', '太极拳']);
+    expect(list.every((c) => c.classType === 'TYKC' && c.courseKey === 'PHED1004::TYKC')).toBe(true);
+    expect(hitUrls.some((u) => u.includes('programCourse.do'))).toBe(true);
+    expect(hitUrls.some((u) => u.includes('publicCourse.do'))).toBe(true);
+  });
+
+  it('preserves TYKC classification and sportName when syncCatalog sees the same PE class in TJKC and TYKC', async () => {
+    const cas = new XjtuCasSession();
+    cas.token = 'tok-sync-pe';
+    cas.studentCode = '2233710001';
+    cas.batchCode = '20252026201';
+    cas.campus = '1';
+    cas.isSessionAlive = async () => true;
+
+    cas.http.request = async (url, opts) => {
+      if (url.includes('courseResult.do')) {
+        const body = JSON.stringify({ dataList: [] });
+        return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(body), bodyText: body };
+      }
+      const qs = JSON.parse(opts?.form?.querySetting || '{}') as { data?: { teachingClassType?: string } };
+      const t = qs.data?.teachingClassType;
+      if (t === 'TJKC') {
+        const body = JSON.stringify({
+          totalCount: 1,
+          dataList: [
+            {
+              courseNumber: 'PHED1004',
+              courseName: '大学体育IV',
+              credit: '1',
+              tcList: [
+                {
+                  teachingClassID: '202520262PHED100401',
+                  teacherName: '高鹏飞',
+                  campus: '1',
+                  teachingPlace: '1-16周 星期二 7-8节 兴庆体育馆',
+                },
+              ],
+            },
+          ],
+        });
+        return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(body), bodyText: body };
+      }
+      if (t === 'TYKC') {
+        const body = JSON.stringify({
+          totalCount: 1,
+          dataList: [
+            {
+              courseNumber: 'PHED1004',
+              courseName: '大学体育IV',
+              credit: '1',
+              departmentName: '体育学院',
+              tcList: [
+                {
+                  teachingClassID: '202520262PHED100401',
+                  teacherName: '高鹏飞',
+                  sportName: '羽毛球',
+                  campus: '1',
+                  teachingPlace: '1-16周 星期二 7-8节 兴庆体育馆',
+                },
+              ],
+            },
+          ],
+        });
+        return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(body), bodyText: body };
+      }
+      const empty = JSON.stringify({ totalCount: 0, dataList: [] });
+      return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(empty), bodyText: empty };
+    };
+
+    const client = new XkfwReadOnlyClient(cas);
+    const snap = await client.syncCatalog(['1'], ['TJKC', 'TYKC']);
+    expect(snap.courses).toHaveLength(1);
+    expect(snap.courses[0]).toMatchObject({
+      teachingClassId: '202520262PHED100401',
+      classType: 'TYKC',
+      courseKey: 'PHED1004::TYKC',
+      sportName: '羽毛球',
+      courseName: '大学体育IV-羽毛球',
+      courseNature: 'public_required',
+    });
   });
 });

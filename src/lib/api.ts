@@ -45,6 +45,7 @@ export interface UnifiedSyncResponse {
     xkfwCount: number;
     jwxtAddedCount: number;
     jwxtAddedInPlanCount?: number;
+    jwxtAddedPeCount?: number;
     jwxtAddedCrossCount: number;
     jwxtAddedGeneralCount: number;
     enrichedCount: number;

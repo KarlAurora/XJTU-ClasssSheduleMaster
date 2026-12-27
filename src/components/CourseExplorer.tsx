@@ -29,7 +29,7 @@ import {
   type CourseNature,
   type CoursePoolType,
 } from '@shared/types';
-import { resolveCourseNature } from '@shared/courseClassification';
+import { resolveCourseNature, stripSportSuffix } from '@shared/courseClassification';
 import { evaluateCandidateAgainstPlan } from '@shared/conflictEngine';
 import { dayLabel } from '@shared/scheduleParser';
 
@@ -111,6 +111,7 @@ export const CourseExplorer = memo(function CourseExplorer({
 }: CourseExplorerProps) {
   const [poolFilter, setPoolFilter] = useState<PoolFilter>('ALL');
   const [natureFilter, setNatureFilter] = useState<NatureFilter>('ALL');
+  const [sportFilter, setSportFilter] = useState<string>('ALL');
   const [campusFilter, setCampusFilter] = useState<string>('ALL');
   const [onlyConflictFree, setOnlyConflictFree] = useState(false);
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
@@ -127,6 +128,7 @@ export const CourseExplorer = memo(function CourseExplorer({
         const nature = resolveCourseNature(c);
         const searchText = [
           c.courseName,
+          c.sportName || '',
           c.courseNumber,
           c.teacherName,
           c.teachingClassId,
@@ -192,6 +194,23 @@ export const CourseExplorer = memo(function CourseExplorer({
     return counts;
   }, [indexedCourses, poolFilter]);
 
+  // 体育专项快速筛选选项（仅在切换到「体育」池且存在多个专项时显示）
+  const sportCounts = useMemo(() => {
+    if (poolFilter !== 'TYKC') return [] as Array<{ name: string; count: number }>;
+    const map = new Map<string, number>();
+    for (const item of indexedCourses) {
+      const c = item.course;
+      if (c.classType !== 'TYKC') continue;
+      if (campusFilter !== 'ALL' && c.campus !== campusFilter) continue;
+      const sp = c.sportName?.trim();
+      if (!sp) continue;
+      map.set(sp, (map.get(sp) ?? 0) + 1);
+    }
+    return Array.from(map.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'));
+  }, [indexedCourses, poolFilter, campusFilter]);
+
   // 过滤并按课程归组
   const groups = useMemo(() => {
     const kw = deferredKeyword.trim().toLowerCase();
@@ -206,6 +225,10 @@ export const CourseExplorer = memo(function CourseExplorer({
       }
 
       if (natureFilter !== 'ALL' && item.nature !== natureFilter) {
+        continue;
+      }
+
+      if (poolFilter === 'TYKC' && sportFilter !== 'ALL' && (c.sportName || '') !== sportFilter) {
         continue;
       }
 
@@ -249,7 +272,10 @@ export const CourseExplorer = memo(function CourseExplorer({
         map.set(c.courseKey, {
           courseKey: c.courseKey,
           courseNumber: c.courseNumber,
-          courseName: c.classType === 'TYKC' ? c.courseName.split('-')[0] || c.courseName : c.courseName,
+          courseName:
+            c.classType === 'TYKC'
+              ? stripSportSuffix(c.courseName, c.sportName) || c.courseName
+              : c.courseName,
           credit: c.credit,
           classType: c.classType,
           courseTypeName: c.courseTypeName,
@@ -260,11 +286,14 @@ export const CourseExplorer = memo(function CourseExplorer({
       }
     }
 
-    // 组内教学班按归属优先级排序：主修推荐 -> 方案内跨选 -> 跨专业跨选
+    // 组内教学班按归属优先级排序：体育组优先按专项名聚合，普通组按 主修推荐 -> 方案内跨选 -> 跨专业跨选
     for (const g of map.values()) {
       if (g.classes.length > 1) {
         g.classes.sort(
           (a, b) =>
+            (g.classType === 'TYKC'
+              ? (a.sportName || 'zzz').localeCompare(b.sportName || 'zzz', 'zh-CN')
+              : 0) ||
             POOL_PRIORITY[a.classType] - POOL_PRIORITY[b.classType] ||
             (a.sectionNumber || a.teachingClassId).localeCompare(
               b.sectionNumber || b.teachingClassId,
@@ -305,6 +334,7 @@ export const CourseExplorer = memo(function CourseExplorer({
     indexedCourses,
     poolFilter,
     natureFilter,
+    sportFilter,
     campusFilter,
     slotFilter,
     deferredKeyword,
@@ -315,7 +345,16 @@ export const CourseExplorer = memo(function CourseExplorer({
   // 筛选条件变化时重置渐进渲染窗口，避免一次性挂载上千课程组 DOM
   useEffect(() => {
     setVisibleCount(WINDOW_STEP);
-  }, [poolFilter, natureFilter, campusFilter, slotFilter, deferredKeyword, onlyConflictFree, allCourses]);
+  }, [
+    poolFilter,
+    natureFilter,
+    sportFilter,
+    campusFilter,
+    slotFilter,
+    deferredKeyword,
+    onlyConflictFree,
+    allCourses,
+  ]);
 
   useEffect(() => {
     const el = loadMoreRef.current;
@@ -380,13 +419,14 @@ export const CourseExplorer = memo(function CourseExplorer({
           )}
         </div>
 
-        {/* 选课池分类标签（始终保留「方案内跨选」与「跨专业跨选」以便清晰区分与切换） */}
+        {/* 选课池分类标签（始终保留「方案内跨选」「跨专业跨选」「体育」以便清晰区分与核查） */}
         <div className="flex flex-wrap gap-1">
           {POOL_TABS.filter(
             (t) =>
               t.key === 'ALL' ||
               t.key === 'FANKC' ||
               t.key === 'FAWKC' ||
+              t.key === 'TYKC' ||
               poolCounts[t.key] > 0,
           ).map((tab) => {
             const active = poolFilter === tab.key;
@@ -395,13 +435,16 @@ export const CourseExplorer = memo(function CourseExplorer({
                 ? 'bg-emerald-600 text-white shadow-2xs'
                 : tab.key === 'FAWKC'
                   ? 'bg-amber-600 text-white shadow-2xs'
-                  : 'bg-blue-600 text-white shadow-2xs';
+                  : tab.key === 'TYKC'
+                    ? 'bg-cyan-600 text-white shadow-2xs'
+                    : 'bg-blue-600 text-white shadow-2xs';
             return (
               <button
                 key={tab.key}
                 onClick={() => {
                   setPoolFilter(tab.key);
                   setNatureFilter('ALL');
+                  setSportFilter('ALL');
                 }}
                 className={`px-2 py-1 rounded-md text-[11px] font-medium transition cursor-pointer flex items-center gap-1 ${
                   active
@@ -421,6 +464,39 @@ export const CourseExplorer = memo(function CourseExplorer({
             );
           })}
         </div>
+
+        {/* 体育专项快捷筛选条 */}
+        {poolFilter === 'TYKC' && sportCounts.length > 1 && (
+          <div className="flex flex-wrap gap-1 pt-0.5">
+            <button
+              onClick={() => setSportFilter('ALL')}
+              className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold border transition cursor-pointer ${
+                sportFilter === 'ALL'
+                  ? 'bg-cyan-700 text-white border-cyan-700'
+                  : 'bg-white text-cyan-800 border-cyan-200 hover:bg-cyan-50'
+              }`}
+            >
+              全部专项
+            </button>
+            {sportCounts.map((sp) => {
+              const active = sportFilter === sp.name;
+              return (
+                <button
+                  key={sp.name}
+                  onClick={() => setSportFilter(active ? 'ALL' : sp.name)}
+                  className={`px-2 py-0.5 rounded-full text-[10.5px] font-medium border transition cursor-pointer flex items-center gap-1 ${
+                    active
+                      ? 'bg-cyan-600 text-white border-cyan-600'
+                      : 'bg-cyan-50/70 text-cyan-800 border-cyan-200/80 hover:bg-cyan-100/70'
+                  }`}
+                >
+                  <span>{sp.name}</span>
+                  <span className="text-[9.5px] opacity-75 tabular-nums">{sp.count}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* 课程性质细分标签：精准区分 专业必修 / 专业选修、通识核心 / 通识选修 */}
         <div className="flex flex-wrap gap-1 pt-0.5">
@@ -508,6 +584,27 @@ export const CourseExplorer = memo(function CourseExplorer({
 
       {/* 归组课程列表 */}
       <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
+        {/* 体育专项空态引导条 */}
+        {poolFilter === 'TYKC' && poolCounts.TYKC === 0 && (
+          <div className="p-2.5 rounded-xl border bg-cyan-50/90 border-cyan-200 text-cyan-950 text-[11.5px] space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold flex items-center gap-1.5">
+                <Globe className="w-3.5 h-3.5 shrink-0 text-cyan-600" />
+                当前目录暂无体育课程
+              </span>
+              <button
+                onClick={onOpenSchoolCourseSearch}
+                className="px-2.5 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-700 text-white text-[11px] font-semibold cursor-pointer shrink-0 transition"
+              >
+                查全校体育课
+              </button>
+            </div>
+            <p className="text-[11px] opacity-90 leading-relaxed">
+              若当前选课轮次尚未开放体育专项选课或高年级无需必修体育，可在「同步」时勾选合并教务全校课表，或点击右侧直接检索体育中心/体育学院全校开课。
+            </p>
+          </div>
+        )}
+
         {/* 方案内跨选 / 跨专业跨选提示条 */}
         {(poolFilter === 'FANKC' || poolFilter === 'FAWKC' || poolCounts.FAWKC === 0) && (
           <div

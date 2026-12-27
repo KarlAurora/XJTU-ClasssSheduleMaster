@@ -11,7 +11,7 @@ import type {
   TeachingSession,
 } from './types.js';
 import { XJTU_BELL_SCHEDULE } from './types.js';
-import { classifyCourseNature } from './courseClassification.js';
+import { buildNormalizedCourseKey, classifyCourseNature } from './courseClassification.js';
 import { hasTimeConflict } from './conflictEngine.js';
 import { formatLocationsSummary, formatSessionsSummary, formatWeeks } from './scheduleParser.js';
 
@@ -259,9 +259,11 @@ export function sanitizeCourseClass(raw: unknown): CourseClass | null {
   const classType: CoursePoolType = VALID_POOL_TYPES.has(rawPool) ? rawPool : 'FAWKC';
 
   const courseNumber = asSafeStr(obj.courseNumber, 40);
+  const departmentName = asSafeStr(obj.departmentName, 80) || undefined;
+  const sportName = asSafeStr(obj.sportName, 40) || undefined;
   const courseKey =
     asSafeStr(obj.courseKey, 120) ||
-    (courseNumber ? `${courseNumber}::NO` : `${courseName}::${classType}`);
+    buildNormalizedCourseKey(courseNumber, courseName, classType, sportName);
 
   const rawSessions = Array.isArray(obj.sessions) ? obj.sessions.slice(0, MAX_SESSIONS_PER_COURSE) : [];
   const sessions = rawSessions
@@ -290,6 +292,8 @@ export function sanitizeCourseClass(raw: unknown): CourseClass | null {
       courseNatureName: rawNatureLabel,
       courseNumber,
       courseName,
+      departmentName,
+      sportName,
       fromJwxt: dataSource === 'jwxt',
     });
     courseNature = classified.nature;
@@ -319,10 +323,10 @@ export function sanitizeCourseClass(raw: unknown): CourseClass | null {
     dataSource,
     sectionNumber: asSafeStr(obj.sectionNumber, 24) || undefined,
     classGroup: asSafeStr(obj.classGroup, 160) || undefined,
-    departmentName: asSafeStr(obj.departmentName, 80) || undefined,
+    departmentName,
     campus,
     campusName,
-    sportName: asSafeStr(obj.sportName, 40) || undefined,
+    sportName,
     teachingPlace,
     classTime,
     rawSchedule,

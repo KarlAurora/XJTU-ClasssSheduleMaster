@@ -15,6 +15,8 @@ export interface NatureClassificationInput {
   publicCourseTypeCode?: string;
   courseNumber?: string;
   courseName?: string;
+  departmentName?: string;
+  sportName?: string;
   isCompulsory?: boolean;
   isPublicElective?: boolean;
   fromJwxt?: boolean;
@@ -59,12 +61,240 @@ const GENERIC_POOL_LABELS = new Set([
   '自定义规划课程',
 ]);
 
+const PE_COURSE_NUMBER_REGEX = /^(?:PHED|PE|TY|SPOR)\d/i;
+const PE_DEPARTMENT_REGEX = /体育(?:中心|学院|部|系|教学)/;
+const PE_REQUIRED_NAME_REGEX =
+  /^(?:大学|公共)?体育\s*(?:IV|VI|I{1,3}|V|[ⅠⅡⅢⅣⅤⅥ1-6]+|[（(][一二三四五六ⅠⅡⅢⅣI1-6]+[）)])?(?:[\s\-—–_（(]|$)/i;
+const PE_STRONG_NAME_REGEX =
+  /(?:大学体育|公共体育|体育专项|体育选项|体育分项|体育俱乐部|体育拓展|体育提高|保健体育|体育保健|体质健康|体适能|体育\s*(?:[ⅠⅡⅢⅣⅤⅥ]|[1-6](?!\d)|[（(][一二三四五六1-6ⅠⅡⅢⅣ]+[）)]|(?:IV|VI|I{1,3}|V)(?![A-Za-z])))/i;
+const PE_GENERAL_THEORY_NAME_REGEX =
+  /(?:体育文化|体育欣赏|体育赏析|奥林匹克|运动营养|运动心理学|体育史|体育法|体育产业|体育经济|体育管理|体育新闻)/;
+const PE_SPORT_KEYWORD_REGEX =
+  /(?:篮球|足球|排球|羽毛球|乒乓球|网球|游泳|健美操|武术|太极拳?|瑜伽|跆拳道|击剑|射箭|赛艇|跑酷|定向越野|健美|啦啦操|体育舞蹈|交谊舞|拉丁舞|街舞|健身气功|壁球|棒垒球|棒球|垒球|橄榄球|攀岩|滑冰|轮滑|散打|搏击|拳击|舞龙舞狮|龙舟|匹克球|飞盘|普拉提|形体|体能|田径|中长跑|越野跑|轮滑|滑板|射艺|柔道|空手道|木兰拳|八段锦|跳绳|花样跳绳|毽球|板球|曲棍球|冰壶|旱地冰球|高尔夫|台球|斯诺克|气排球|手球|水球|冬泳|防身术|女子防身|男子健美|女子塑形|保健)/;
+
+const NON_SPORT_TOKEN_REGEX =
+  /^(?:[A-Za-z]{0,6}\d+[A-Za-z0-9]*|第?\d+班?|[一二三四五六七八九十]+|[ⅠⅡⅢⅣⅤⅥ]+|I{1,3}|IV|V|VI|全校|通识|必修|选修|公选|重修|辅修|理论|实验|实践|上|下|中|春|秋|兴庆|雁塔|曲江|苏州|创新港)$/i;
+
 function normalizeText(s?: string): string {
   return (s || '').trim();
 }
 
 function isMeaningfulLabel(s: string): boolean {
   return Boolean(s) && !GENERIC_POOL_LABELS.has(s);
+}
+
+/**
+ * 清洗候选体育专项名称，过滤课序号/班号/纯数字/学期罗马数字等噪声。
+ */
+export function cleanSportNameCandidate(raw?: string): string {
+  const trimmed = normalizeText(raw)
+    .replace(/^(?:体育项目|专项名称|项目名称|专项|项目)\s*[:：]\s*/, '')
+    .replace(/^\s*[-—–_·:：/]+\s*/, '')
+    .replace(/\s*[-—–_·:：/]+\s*$/, '')
+    .replace(/(?:教学班|班级|班)?\s*[-—–_]?\s*\d{1,3}\s*班?$/, '')
+    .trim();
+
+  if (!trimmed || trimmed.length > 24) return '';
+  if (NON_SPORT_TOKEN_REGEX.test(trimmed)) return '';
+  if (/^(?:大学|公共)?体育(?:[ⅠⅡⅢⅣI1-6（）()一二三四]+)?$/i.test(trimmed)) return '';
+  return trimmed;
+}
+
+/**
+ * 从课程名 / 教学班名 / 备注中尝试提取体育专项名称（如 "大学体育IV(羽毛球)" / "大学体育IV-游泳01" / "项目：网球"）。
+ */
+export function extractSportNameFromText(
+  courseName?: string,
+  teachingClassName?: string,
+  remark?: string,
+): string {
+  const candidates = [courseName, teachingClassName].map(normalizeText).filter(Boolean);
+
+  for (const text of candidates) {
+    // 1) "大学体育IV-羽毛球" / "体育(四)_游泳01" / 课程名前缀+分隔符+专项
+    const sepMatch = text.match(
+      /^(?:(?:大学|公共)?体育\s*(?:IV|VI|I{1,3}|V|[ⅠⅡⅢⅣⅤⅥ1-6]+|[（(][一二三四五六ⅠⅡⅢⅣ1-6]+|[（(](?:IV|VI|I{1,3}|V)[）)])?[）)]?)\s*[-—–_·:：/]\s*(.+)$/i,
+    );
+    if (sepMatch?.[1]) {
+      const cleaned = cleanSportNameCandidate(sepMatch[1]);
+      if (cleaned) return cleaned;
+    }
+
+    // 1b) 若教学班名以课程名+分隔符开头（如 courseName="体育拓展", JXBMC="体育拓展-攀岩01"）
+    const baseCourse = normalizeText(courseName);
+    if (baseCourse && text !== baseCourse && text.startsWith(baseCourse)) {
+      const remainder = text.slice(baseCourse.length).replace(/^\s*[-—–_·:：/]\s*/, '');
+      const cleaned = cleanSportNameCandidate(remainder);
+      if (cleaned) return cleaned;
+    }
+
+    // 2) "大学体育IV(羽毛球)" / "体育（四）（网球）" / "体育[太极拳]"
+    const bracketMatches = Array.from(text.matchAll(/[（(\[【]([^()（）\[\]【】]+)[)）\]】]/g));
+    for (let i = bracketMatches.length - 1; i >= 0; i--) {
+      const cleaned = cleanSportNameCandidate(bracketMatches[i][1]);
+      if (cleaned && (PE_SPORT_KEYWORD_REGEX.test(cleaned) || !/^[男女]$/.test(cleaned))) {
+        return cleaned;
+      }
+    }
+
+    // 3) 若教学班名本身直接是体育项目（如 "羽毛球(男)01" / "游泳"），不含 "体育" 课程名前缀
+    if (
+      text === normalizeText(teachingClassName) &&
+      !/^(?:大学|公共)?体育/.test(text) &&
+      PE_SPORT_KEYWORD_REGEX.test(text)
+    ) {
+      const cleaned = cleanSportNameCandidate(text);
+      if (cleaned) return cleaned;
+    }
+  }
+
+  // 4) 备注中的显式标注，如 "体育项目：羽毛球" / "专项:网球"
+  const remarkText = normalizeText(remark);
+  if (remarkText) {
+    const m = remarkText.match(/(?:体育项目|运动项目|专项名称|体育专项|专项)\s*[:：]\s*([^,，;；。\s/|]+)/);
+    if (m?.[1]) {
+      const cleaned = cleanSportNameCandidate(m[1]);
+      if (cleaned) return cleaned;
+    }
+  }
+
+  return '';
+}
+
+/**
+ * 去除体育课程名末尾的专项后缀，返回干净的课程组名（例如 "大学体育IV-羽毛球" -> "大学体育IV"）。
+ */
+export function stripSportSuffix(courseName: string, sportName?: string): string {
+  const name = normalizeText(courseName);
+  const sport = normalizeText(sportName);
+  if (!name) return '';
+
+  if (sport) {
+    const escaped = sport.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const stripped = name
+      .replace(new RegExp(`\\s*[-—–_·:：/]\\s*${escaped}\\s*$`), '')
+      .replace(new RegExp(`\\s*[（(\\[【]\\s*${escaped}\\s*[)）\\]】]\\s*$`), '')
+      .trim();
+    if (stripped) return stripped;
+  }
+
+  const hyphenIdx = name.indexOf('-');
+  if (hyphenIdx > 0) {
+    const prefix = name.slice(0, hyphenIdx).trim();
+    if (prefix) return prefix;
+  }
+  return name;
+}
+
+/**
+ * 规范化体育课程展示名：确保包含具体体育专项（如 "大学体育IV-羽毛球"）且不重复拼接。
+ */
+export function formatPeCourseName(baseCourseName: string, sportName?: string): string {
+  const base = normalizeText(baseCourseName);
+  const sport = normalizeText(sportName);
+  if (!sport) return base;
+  if (!base) return sport;
+  if (base.includes(sport)) return base;
+  return `${base}-${sport}`;
+}
+
+/**
+ * 统一全栈（xkfw / jwxt / courseResult / snapshot / demo）的课程归组键，
+ * 保证同一门体育课在不同数据源下共享完全一致的 courseKey。
+ */
+export function buildNormalizedCourseKey(
+  courseNumber: string,
+  courseName: string,
+  classType: CoursePoolType,
+  sportName?: string,
+): string {
+  const cno = normalizeText(courseNumber).toUpperCase();
+  if (classType === 'TYKC') {
+    const baseName = stripSportSuffix(courseName, sportName) || normalizeText(courseName);
+    return `${cno || baseName}::TYKC`;
+  }
+  if (cno) {
+    return `${cno}::NO`;
+  }
+  return `${normalizeText(courseName)}::${classType}`;
+}
+
+export interface PeDetectionInput {
+  classType?: CoursePoolType;
+  courseNumber?: string;
+  courseName?: string;
+  departmentName?: string;
+  sportName?: string;
+  courseTypeName?: string;
+  courseNatureName?: string;
+  publicCourseTypeCode?: string;
+  publicCourseTypeName?: string;
+  isPublicElective?: boolean;
+}
+
+/**
+ * 精准判断某门课是否属于体育专项/公共体育课 (TYKC)。
+ * 严防两类误判：
+ * 1) 不误伤体育学院开设的「校公选通识核心/选修理论课」（带有明确 XGXKLBDM 06/07/08 且非大学体育必修/无 sportName）；
+ * 2) 不误伤经管/法学/新媒体等非体育院系开设的「体育经济/体育法/体育新闻」等专业课。
+ */
+export function isPhysicalEducationCourse(input: PeDetectionInput): boolean {
+  if (input.classType === 'TYKC') return true;
+
+  const sport = normalizeText(input.sportName);
+  if (sport) return true;
+
+  const cno = normalizeText(input.courseNumber).toUpperCase();
+  const name = normalizeText(input.courseName);
+  const dept = normalizeText(input.departmentName);
+  const pubCode = normalizeText(input.publicCourseTypeCode);
+  const pubName = normalizeText(input.publicCourseTypeName);
+  const typeText = [input.courseTypeName, input.courseNatureName, pubName]
+    .map(normalizeText)
+    .filter(Boolean)
+    .join(' ');
+
+  const isExplicitGeneralCategory =
+    Boolean(pubCode && XJTU_ELECTIVE_CATEGORY_MAP[pubCode]) ||
+    /基础通识|通识核心|通识选修|钱学森/.test(pubName);
+
+  const isPeCourseNumber = PE_COURSE_NUMBER_REGEX.test(cno);
+  const isPeDept = PE_DEPARTMENT_REGEX.test(dept);
+  const isStrongPeName = PE_STRONG_NAME_REGEX.test(name);
+  const isGeneralTheoryPeName = PE_GENERAL_THEORY_NAME_REGEX.test(name);
+
+  // 若明确标注为校公选通识核心/选修理论课（06/07/08），除非本身是大学体育Ⅰ-Ⅳ或带体育专项，否则保留在 XGXK
+  if (
+    (isExplicitGeneralCategory || input.classType === 'XGXK' || input.isPublicElective) &&
+    !isStrongPeName
+  ) {
+    return false;
+  }
+
+  if (isPeCourseNumber && !isGeneralTheoryPeName) {
+    return true;
+  }
+
+  if (isStrongPeName) {
+    return true;
+  }
+
+  if (isPeDept) {
+    if (isGeneralTheoryPeName) return false;
+    if (PE_SPORT_KEYWORD_REGEX.test(name) || /体育/.test(name) || /公共体育|体育必修|体育专项/.test(typeText)) {
+      return true;
+    }
+    // 体育中心/体育学院开设的非校公选课程，默认归入体育课
+    if (!input.isPublicElective && !isExplicitGeneralCategory) {
+      return true;
+    }
+  }
+
+  if (/公共体育|体育必修|体育专项|体育选项/.test(typeText)) {
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -86,6 +316,7 @@ export function classifyCourseNature(input: NatureClassificationInput): NatureCl
   const typeName = normalizeText(input.courseTypeName);
   const typeCode = normalizeText(input.courseTypeCode);
   const courseNumber = normalizeText(input.courseNumber).toUpperCase();
+  const courseName = normalizeText(input.courseName);
 
   const combined = [pubName, natName, typeName].filter(Boolean).join(' ');
 
@@ -101,7 +332,53 @@ export function classifyCourseNature(input: NatureClassificationInput): NatureCl
     }
   }
 
-  // 2. 通识类显式文本识别（覆盖 XGXK 以及来自 jwxt 的公选课）
+  // 2. 体育专项 / 公共体育 (TYKC 或识别出的体育课)
+  //    注意：体育课绝不应归为「专业选修 (major_elective)」或「跨专业选修 (cross_elective)」。
+  const isPe = isPhysicalEducationCourse({
+    classType: input.classType,
+    courseNumber,
+    courseName,
+    departmentName: input.departmentName,
+    sportName: input.sportName,
+    courseTypeName: typeName,
+    courseNatureName: natName,
+    publicCourseTypeCode: pubCode,
+    publicCourseTypeName: pubName,
+    isPublicElective: input.isPublicElective,
+  });
+
+  if (isPe) {
+    const isStandardRequiredPe =
+      PE_REQUIRED_NAME_REGEX.test(courseName) || /^PHED1\d{3}/i.test(courseNumber);
+    const explicitlyElective =
+      (/选修|任选|公选|拓展/.test(combined) || /体育拓展|体育俱乐部|体育提高/.test(courseName)) &&
+      !/必修/.test(combined) &&
+      !isStandardRequiredPe;
+
+    if (explicitlyElective) {
+      return {
+        nature: 'general_elective',
+        source: isMeaningfulLabel(combined) ? officialSource : 'inferred',
+        displayLabel: isMeaningfulLabel(natName)
+          ? natName
+          : isMeaningfulLabel(typeName)
+            ? typeName
+            : '体育选修',
+      };
+    }
+
+    return {
+      nature: 'public_required',
+      source: isMeaningfulLabel(combined) ? officialSource : 'inferred',
+      displayLabel: isMeaningfulLabel(natName)
+        ? natName
+        : isMeaningfulLabel(typeName)
+          ? typeName
+          : '公共体育必修',
+    };
+  }
+
+  // 3. 通识类显式文本识别（覆盖 XGXK 以及来自 jwxt 的公选课）
   if (
     input.classType === 'XGXK' ||
     input.isPublicElective ||
@@ -143,18 +420,6 @@ export function classifyCourseNature(input: NatureClassificationInput): NatureCl
         displayLabel: typeName || '基础通识（待区分核心/选修）',
       };
     }
-  }
-
-  // 3. 体育专项 (TYKC)
-  if (input.classType === 'TYKC') {
-    if (/选修/.test(combined) && !/必修/.test(combined)) {
-      return { nature: 'major_elective', source: officialSource, displayLabel: typeName };
-    }
-    return {
-      nature: 'public_required',
-      source: isMeaningfulLabel(combined) ? officialSource : 'inferred',
-      displayLabel: isMeaningfulLabel(typeName) ? typeName : '公共体育必修',
-    };
   }
 
   // 4. 明确的公共必修 / 专业必修 / 专业选修文本
@@ -233,6 +498,8 @@ export function resolveCourseNature(
     courseNatureName: cls.rawNatureLabel,
     courseNumber: cls.courseNumber,
     courseName: cls.courseName,
+    departmentName: cls.departmentName,
+    sportName: cls.sportName,
     fromJwxt: cls.dataSource === 'jwxt',
   }).nature;
 }

@@ -6,7 +6,13 @@ import type {
   CoursePoolType,
   TrainingPlanEntry,
 } from './types.js';
-import { classifyCourseNature, resolveCourseNature } from './courseClassification.js';
+import {
+  buildNormalizedCourseKey,
+  classifyCourseNature,
+  formatPeCourseName,
+  resolveCourseNature,
+  stripSportSuffix,
+} from './courseClassification.js';
 import {
   formatLocationsSummary,
   formatSessionsSummary,
@@ -42,15 +48,22 @@ function buildDemoClass(seed: DemoSeed): CourseClass {
   const sessions = parseTeachingPlaceString(seed.scheduleRaw);
   const fullName =
     seed.classType === 'TYKC' && seed.sportName
-      ? `${seed.courseName}-${seed.sportName}`
+      ? formatPeCourseName(seed.courseName, seed.sportName)
       : seed.courseName;
-  const courseKey = `${seed.courseNumber || fullName}::${seed.classType === 'TYKC' ? 'TYKC' : seed.courseNumber ? 'NO' : seed.classType}`;
+  const courseKey = buildNormalizedCourseKey(
+    seed.courseNumber,
+    fullName,
+    seed.classType,
+    seed.sportName,
+  );
 
   const classified = classifyCourseNature({
     classType: seed.classType,
     courseTypeName: seed.courseTypeName,
     courseNumber: seed.courseNumber,
     courseName: fullName,
+    departmentName: seed.departmentName,
+    sportName: seed.sportName,
     fromJwxt: seed.dataSource === 'jwxt',
   });
 
@@ -774,12 +787,23 @@ export function createDemoSchoolCourses(): CourseClass[] {
 
 /**
  * 根据课程目录自动推导默认的培养计划清单（主修推荐 + 方案内 + 体育）
- * 优先根据 courseNature 精准判断必修/选修，而非一刀切按池区分。
+ * 优先根据 courseNature 精准判断必修/选修，而非一刀切按池区分；
+ * 对于仅来自教务全校课表的跨年级体育课（未出现在学生个人选课池中），不自动塞入必排计划。
  */
 export function deriveTrainingPlanFromCatalog(courses: CourseClass[]): TrainingPlanEntry[] {
+  const nonJwxtPeKeys = new Set<string>();
+  for (const c of courses) {
+    if (c.classType === 'TYKC' && (c.dataSource !== 'jwxt' || c.isPreselected)) {
+      nonJwxtPeKeys.add(c.courseKey);
+    }
+  }
+
   const seen = new Map<string, TrainingPlanEntry>();
   for (const c of courses) {
     if (c.classType !== 'TJKC' && c.classType !== 'FANKC' && c.classType !== 'TYKC') {
+      continue;
+    }
+    if (c.classType === 'TYKC' && !nonJwxtPeKeys.has(c.courseKey)) {
       continue;
     }
     if (seen.has(c.courseKey)) continue;
@@ -792,7 +816,10 @@ export function deriveTrainingPlanFromCatalog(courses: CourseClass[]): TrainingP
     seen.set(c.courseKey, {
       courseKey: c.courseKey,
       courseNumber: c.courseNumber,
-      courseName: c.classType === 'TYKC' ? c.courseName.split('-')[0] || c.courseName : c.courseName,
+      courseName:
+        c.classType === 'TYKC'
+          ? stripSportSuffix(c.courseName, c.sportName) || c.courseName
+          : c.courseName,
       credit: c.credit,
       category: c.classType,
       courseNature: nature,

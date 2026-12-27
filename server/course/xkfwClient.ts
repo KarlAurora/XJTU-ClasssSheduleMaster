@@ -5,7 +5,14 @@ import type {
   CourseClass,
   CoursePoolType,
 } from '../../shared/types.js';
-import { classifyCourseNature } from '../../shared/courseClassification.js';
+import {
+  buildNormalizedCourseKey,
+  classifyCourseNature,
+  cleanSportNameCandidate,
+  extractSportNameFromText,
+  formatPeCourseName,
+  isPhysicalEducationCourse,
+} from '../../shared/courseClassification.js';
 import {
   extractCourseSchedule,
   type RawTeachingTimeItem,
@@ -19,6 +26,12 @@ interface PoolQueryConfig {
   isPublicCourse: boolean;
 }
 
+interface PoolEndpointAttempt {
+  endpoint: string;
+  isPublicCourse: boolean;
+  isMajor: string;
+}
+
 const POOL_QUERY_CONFIGS: Record<Exclude<CoursePoolType, 'MANUAL'>, PoolQueryConfig> = {
   TJKC: { endpoint: 'recommendedCourse.do', hasTcList: true, isPublicCourse: false },
   FANKC: { endpoint: 'programCourse.do', hasTcList: true, isPublicCourse: false },
@@ -26,6 +39,16 @@ const POOL_QUERY_CONFIGS: Record<Exclude<CoursePoolType, 'MANUAL'>, PoolQueryCon
   TYKC: { endpoint: 'programCourse.do', hasTcList: true, isPublicCourse: false },
   XGXK: { endpoint: 'publicCourse.do', hasTcList: false, isPublicCourse: true },
 };
+
+// 西交及金智 xsxkapp 不同批次/部署下，TYKC（体育选课）可能位于 programCourse.do、publicCourse.do、
+// recommendedCourse.do 或 sportCourse.do；主端点返回空时自动按序温和探测，主端点命中时零额外请求。
+const TYKC_ENDPOINT_ATTEMPTS: PoolEndpointAttempt[] = [
+  { endpoint: 'programCourse.do', isPublicCourse: false, isMajor: '1' },
+  { endpoint: 'publicCourse.do', isPublicCourse: true, isMajor: '1' },
+  { endpoint: 'recommendedCourse.do', isPublicCourse: false, isMajor: '1' },
+  { endpoint: 'sportCourse.do', isPublicCourse: false, isMajor: '1' },
+  { endpoint: 'programCourse.do', isPublicCourse: false, isMajor: '0' },
+];
 
 const ALL_POOLS: Array<Exclude<CoursePoolType, 'MANUAL'>> = [
   'TJKC',
@@ -35,13 +58,17 @@ const ALL_POOLS: Array<Exclude<CoursePoolType, 'MANUAL'>> = [
   'TYKC',
 ];
 
+// 体育专项 (TYKC) 置顶：若体育课同时出现在主修推荐/方案内与体育专项池，必须保留 TYKC 归属与 sportName
 const POOL_MERGE_PRIORITY: Record<Exclude<CoursePoolType, 'MANUAL'>, number> = {
-  TJKC: 0,
-  FANKC: 1,
-  TYKC: 2,
+  TYKC: 0,
+  TJKC: 1,
+  FANKC: 2,
   XGXK: 3,
   FAWKC: 4,
 };
+
+const REQUEST_PAGE_SIZE = 50;
+const MAX_FETCH_PAGES = 60;
 
 export interface StudentProfileHints {
   majorName?: string;
@@ -84,15 +111,96 @@ function asNumber(v: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-function buildCourseKey(courseNumber: string, courseName: string, classType: CoursePoolType): string {
-  if (classType === 'TYKC') {
-    const baseName = courseName.split('-')[0]?.trim() || courseName;
-    return `${courseNumber || baseName}::TYKC`;
+function extractSportName(
+  primary: Record<string, unknown>,
+  fallback?: Record<string, unknown>,
+  courseName?: string,
+  remark?: string,
+  allowTextExtraction = false,
+): string {
+  const sportFields = [
+    'sportName',
+    'sportItemName',
+    'sportProjectName',
+    'sportTypeName',
+    'tyxmmc',
+    'TYXMMC',
+    'TYXMDM_DISPLAY',
+    'tyxm',
+    'TYXM',
+    'sport',
+    'itemName',
+    'projectName',
+    'subCourseName',
+  ];
+
+  for (const field of sportFields) {
+    const a = cleanSportNameCandidate(asString(primary[field]));
+    if (a) return a;
+    if (fallback) {
+      const b = cleanSportNameCandidate(asString(fallback[field]));
+      if (b) return b;
+    }
   }
-  if (courseNumber) {
-    return `${courseNumber}::NO`;
+
+  if (allowTextExtraction) {
+    const teachingClassName = firstNonEmpty(
+      primary.teachingClassName,
+      primary.teachClassName,
+      primary.className,
+      primary.jxbmc,
+      primary.JXBMC,
+      fallback?.teachingClassName,
+    );
+    return extractSportNameFromText(courseName, teachingClassName, remark);
   }
-  return `${courseName}::${classType}`;
+  return '';
+}
+
+/**
+ * 兼容提取金智 xsxkapp 分页响应体中的 dataList 与 totalCount（支持顶层及 data 嵌套结构）。
+ */
+export function extractXkfwPagePayload(raw: unknown): {
+  rawList: unknown[];
+  totalCount: number;
+} {
+  if (!raw || typeof raw !== 'object') {
+    return { rawList: [], totalCount: 0 };
+  }
+  const obj = raw as Record<string, unknown>;
+  const nested =
+    obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+      ? (obj.data as Record<string, unknown>)
+      : undefined;
+
+  const listCandidates = [
+    obj.dataList,
+    nested?.dataList,
+    nested?.rows,
+    nested?.list,
+    obj.rows,
+    obj.list,
+  ];
+  const rawList = listCandidates.find((c): c is unknown[] => Array.isArray(c)) ?? [];
+
+  const countCandidates = [
+    obj.totalCount,
+    nested?.totalCount,
+    obj.total,
+    nested?.total,
+    nested?.totalSize,
+    obj.totalSize,
+  ];
+  let totalCount = 0;
+  for (const c of countCandidates) {
+    const n = asNumber(c);
+    if (n !== undefined && n >= 0) {
+      totalCount = n;
+      break;
+    }
+  }
+
+  return { rawList, totalCount };
 }
 
 function asBooleanFlag(v: unknown): boolean | undefined {
@@ -218,6 +326,7 @@ function extractNatureHints(
 
 /**
  * 将 xkfw.xjtu.edu.cn 五大选课池或已选接口的原始 JSON 归一化为结构化 CourseClass 数组。
+ * 自动兼容嵌套 tcList 与扁平教学班列表，并精准识别体育专项 (TYKC) 及 sportName。
  * 导出供单元测试直接验证真实 Wisedu xsxkapp 响应结构。
  */
 export function normalizeXkfwRecords(
@@ -232,129 +341,78 @@ export function normalizeXkfwRecords(
   const cfg = POOL_QUERY_CONFIGS[classType];
   const results: CourseClass[] = [];
 
-  if (cfg.isPublicCourse) {
-    // publicCourse.do (XGXK): 扁平教学班列表，通常带有结构化 teachingTimeList
-    for (const raw of rawDataList as Array<Record<string, unknown>>) {
-      const teachingClassId = asString(raw.teachingClassID ?? raw.teachingClassId);
-      const courseName = asString(raw.courseName);
-      if (!teachingClassId || !courseName) continue;
-
-      const courseNumber = asString(raw.courseNumber ?? raw.courseNo ?? raw.kch);
-      const teacherName = asString(raw.teacherName);
-      const campus = asString(raw.campus) || defaultCampus;
-      const campusName = asString(raw.campusName) || campusMap.get(campus) || campus;
-      const hints = extractNatureHints(raw, undefined, dictMaps);
-      const classified = classifyCourseNature({
-        classType,
-        courseTypeName: hints.typeName,
-        courseTypeCode: hints.typeCode,
-        courseNatureName: hints.courseNatureName,
-        courseNatureCode: hints.courseNatureCode,
-        publicCourseTypeName: hints.publicCourseTypeName,
-        publicCourseTypeCode: hints.publicCourseTypeCode,
-        courseNumber,
-        courseName,
-        isCompulsory: hints.isCompulsory,
-        isPublicElective: true,
-      });
-
-      const typeName =
-        firstNonEmpty(
-          hints.publicCourseTypeName,
-          hints.courseNatureName,
-          hints.typeName,
-          classified.displayLabel,
-        ) || '基础通识';
-      const typeCode = firstNonEmpty(
-        hints.publicCourseTypeCode,
-        hints.courseNatureCode,
-        hints.typeCode,
-      );
-      const rawNatureLabel = Array.from(
-        new Set([hints.publicCourseTypeName, hints.courseNatureName, hints.typeName].filter(Boolean)),
-      ).join(' · ');
-
-      const rawTimeList = raw.teachingTimeList as RawTeachingTimeItem[] | undefined;
-      const rawPlace = asString(raw.teachingPlace);
-      const rawTimeText = firstNonEmpty(
-        raw.classTime,
-        raw.teachingTime,
-        raw.sksj,
-        raw.ypsjdd,
-        raw.timePlace,
-      );
-      const rawLocationText = firstNonEmpty(
-        raw.classroomName,
-        raw.classroom,
-        raw.jasmc,
-        raw.skdd,
-      );
-      const schedule = extractCourseSchedule({
-        teachingTimeList: rawTimeList,
-        teachingPlace: rawPlace,
-        timeText: rawTimeText,
-        locationText: rawLocationText,
-      });
-
-      results.push({
-        teachingClassId,
-        courseNumber,
-        courseKey: buildCourseKey(courseNumber, courseName, classType),
-        courseName,
-        teacherName,
-        credit: asNumber(raw.credit ?? raw.xf) ?? 0,
-        hours: asNumber(raw.hours ?? raw.courseHour ?? raw.xs),
-        classType,
-        courseTypeName: typeName,
-        courseTypeCode: typeCode || undefined,
-        courseNature: classified.nature,
-        courseNatureSource: classified.source,
-        rawNatureLabel: rawNatureLabel || undefined,
-        dataSource: 'xkfw',
-        sectionNumber: firstNonEmpty(raw.sectionNumber, raw.kxh, raw.KXH) || undefined,
-        classGroup: firstNonEmpty(raw.classGroup, raw.skbj, raw.SKBJ) || undefined,
-        departmentName: asString(raw.departmentName ?? raw.collegeName ?? raw.kkdw) || undefined,
-        campus,
-        campusName,
-        teachingPlace: schedule.teachingPlace,
-        classTime: schedule.classTime,
-        rawSchedule: schedule.rawSchedule,
-        sessions: schedule.sessions,
-        capacity: asNumber(raw.classCapacity ?? raw.capacity),
-        selectedCount: asNumber(raw.numberOfSelected ?? raw.selectedCount),
-        firstVolunteerCount: asNumber(raw.numberOfFirstVolunteer),
-        conflictDesc: asString(raw.conflictDesc) || undefined,
-        remark: asString(raw.extInfo ?? raw.remark ?? raw.teachingLanguage) || undefined,
-      });
-    }
-    return results;
-  }
-
-  // recommendedCourse.do / programCourse.do: 课程层嵌套 tcList 教学班数组
   for (const parent of rawDataList as Array<Record<string, unknown>>) {
-    const baseCourseName = asString(parent.courseName);
-    const courseNumber = asString(parent.courseNumber ?? parent.courseNo ?? parent.kch);
-    const parentCredit = asNumber(parent.credit ?? parent.xf) ?? 0;
-    const parentHours = asNumber(parent.hours ?? parent.courseHour ?? parent.xs);
-    const parentDept = asString(parent.departmentName ?? parent.collegeName ?? parent.kkdw);
-
-    const tcList = Array.isArray(parent.tcList)
+    const hasNonEmptyTcList = Array.isArray(parent.tcList) && parent.tcList.length > 0;
+    const isFlatPublicStyle = cfg.isPublicCourse && !hasNonEmptyTcList;
+    const tcList = hasNonEmptyTcList
       ? (parent.tcList as Array<Record<string, unknown>>)
       : [parent];
 
+    const baseCourseName = asString(parent.courseName ?? parent.kcm ?? parent.KCM);
+    const parentCourseNumber = asString(
+      parent.courseNumber ?? parent.courseNo ?? parent.kch ?? parent.KCH,
+    );
+    const parentCredit = asNumber(parent.credit ?? parent.xf ?? parent.XF) ?? 0;
+    const parentHours = asNumber(parent.hours ?? parent.courseHour ?? parent.xs ?? parent.XS);
+    const parentDept = asString(
+      parent.departmentName ?? parent.collegeName ?? parent.kkdw ?? parent.KKDWDM_DISPLAY,
+    );
+
     for (const tc of tcList) {
-      const teachingClassId = asString(tc.teachingClassID ?? tc.teachingClassId);
+      const teachingClassId = asString(tc.teachingClassID ?? tc.teachingClassId ?? tc.jxbid ?? tc.JXBID);
       if (!teachingClassId) continue;
 
-      const sportName = asString(tc.sportName);
+      const resolvedCourseNumber =
+        parentCourseNumber || asString(tc.courseNumber ?? tc.courseNo ?? tc.kch ?? tc.KCH);
+      const rawName = baseCourseName || asString(tc.courseName ?? tc.kcm ?? tc.KCM);
+      if (!rawName) continue;
+
+      const departmentName =
+        asString(tc.departmentName ?? tc.collegeName ?? tc.kkdw ?? tc.KKDWDM_DISPLAY) ||
+        parentDept ||
+        undefined;
+      const remarkText =
+        asString(tc.extInfo ?? tc.remark ?? tc.teachingLanguage ?? parent.remark) || undefined;
+      const hints = extractNatureHints(tc, tc === parent ? undefined : parent, dictMaps);
+
+      // 先提取显式体育项目字段，再结合课程号/开课单位/课程名精准判定是否为体育课
+      const explicitSportName = extractSportName(
+        tc,
+        tc === parent ? undefined : parent,
+        rawName,
+        remarkText,
+        false,
+      );
+      const isPeCourse = isPhysicalEducationCourse({
+        classType,
+        courseNumber: resolvedCourseNumber,
+        courseName: rawName,
+        departmentName,
+        sportName: explicitSportName,
+        courseTypeName: hints.typeName,
+        courseNatureName: hints.courseNatureName,
+        publicCourseTypeCode: hints.publicCourseTypeCode,
+        publicCourseTypeName: hints.publicCourseTypeName,
+        isPublicElective: isFlatPublicStyle,
+      });
+
+      const effectiveClassType: Exclude<CoursePoolType, 'MANUAL'> = isPeCourse ? 'TYKC' : classType;
+      const sportName =
+        explicitSportName ||
+        (effectiveClassType === 'TYKC'
+          ? extractSportName(
+              tc,
+              tc === parent ? undefined : parent,
+              rawName,
+              remarkText,
+              true,
+            )
+          : '');
       const courseName =
-        classType === 'TYKC' && sportName && !baseCourseName.includes(sportName)
-          ? `${baseCourseName}-${sportName}`
-          : baseCourseName || asString(tc.courseName);
+        effectiveClassType === 'TYKC' && sportName
+          ? formatPeCourseName(rawName, sportName)
+          : rawName;
 
-      if (!courseName) continue;
-
-      const resolvedCourseNumber = courseNumber || asString(tc.courseNumber);
       const campus = asString(tc.campus ?? parent.campus) || defaultCampus;
       const campusName =
         asString(tc.campusName ?? parent.campusName) || campusMap.get(campus) || campus;
@@ -366,20 +424,21 @@ export function normalizeXkfwRecords(
         tc.ypsjdd,
         tc.timePlace,
         parent.classTime,
+        parent.teachingTime,
       );
       const rawLocationText = firstNonEmpty(
         tc.classroomName,
         tc.classroom,
         tc.jasmc,
         tc.skdd,
+        parent.classroomName,
       );
       const rawTimeList = (tc.teachingTimeList ?? parent.teachingTimeList) as
         | RawTeachingTimeItem[]
         | undefined;
 
-      const hints = extractNatureHints(tc, parent, dictMaps);
       const classified = classifyCourseNature({
-        classType,
+        classType: effectiveClassType,
         courseTypeName: hints.typeName,
         courseTypeCode: hints.typeCode,
         courseNatureName: hints.courseNatureName,
@@ -388,19 +447,29 @@ export function normalizeXkfwRecords(
         publicCourseTypeCode: hints.publicCourseTypeCode,
         courseNumber: resolvedCourseNumber,
         courseName,
+        departmentName,
+        sportName: sportName || undefined,
         isCompulsory: hints.isCompulsory,
+        isPublicElective: effectiveClassType === 'XGXK',
       });
 
       const resolvedTypeName =
-        firstNonEmpty(
-          hints.courseNatureName,
-          hints.publicCourseTypeName,
-          hints.typeName,
-          classified.displayLabel,
-        ) || classType;
+        effectiveClassType === 'XGXK'
+          ? firstNonEmpty(
+              hints.publicCourseTypeName,
+              hints.courseNatureName,
+              hints.typeName,
+              classified.displayLabel,
+            ) || '基础通识'
+          : firstNonEmpty(
+              hints.courseNatureName,
+              hints.publicCourseTypeName,
+              hints.typeName,
+              classified.displayLabel,
+            ) || effectiveClassType;
       const resolvedTypeCode = firstNonEmpty(
-        hints.courseNatureCode,
-        hints.publicCourseTypeCode,
+        effectiveClassType === 'XGXK' ? hints.publicCourseTypeCode : hints.courseNatureCode,
+        effectiveClassType === 'XGXK' ? hints.courseNatureCode : hints.publicCourseTypeCode,
         hints.typeCode,
       );
       const rawNatureLabel = Array.from(
@@ -417,12 +486,17 @@ export function normalizeXkfwRecords(
       results.push({
         teachingClassId,
         courseNumber: resolvedCourseNumber,
-        courseKey: buildCourseKey(resolvedCourseNumber, courseName, classType),
+        courseKey: buildNormalizedCourseKey(
+          resolvedCourseNumber,
+          courseName,
+          effectiveClassType,
+          sportName || undefined,
+        ),
         courseName,
-        teacherName: asString(tc.teacherName),
-        credit: asNumber(tc.credit) ?? parentCredit,
-        hours: asNumber(tc.hours) ?? parentHours,
-        classType,
+        teacherName: asString(tc.teacherName ?? parent.teacherName),
+        credit: asNumber(tc.credit ?? tc.xf) ?? parentCredit,
+        hours: asNumber(tc.hours ?? tc.courseHour ?? tc.xs) ?? parentHours,
+        classType: effectiveClassType,
         courseTypeName: resolvedTypeName,
         courseTypeCode: resolvedTypeCode || undefined,
         courseNature: classified.nature,
@@ -431,7 +505,7 @@ export function normalizeXkfwRecords(
         dataSource: 'xkfw',
         sectionNumber: firstNonEmpty(tc.sectionNumber, tc.kxh, tc.KXH) || undefined,
         classGroup: firstNonEmpty(tc.classGroup, tc.skbj, tc.SKBJ, parent.skbj) || undefined,
-        departmentName: asString(tc.departmentName) || parentDept || undefined,
+        departmentName,
         campus,
         campusName,
         sportName: sportName || undefined,
@@ -439,11 +513,11 @@ export function normalizeXkfwRecords(
         classTime: schedule.classTime,
         rawSchedule: schedule.rawSchedule,
         sessions: schedule.sessions,
-        capacity: asNumber(tc.classCapacity ?? tc.capacity),
-        selectedCount: asNumber(tc.numberOfSelected ?? tc.selectedCount),
-        firstVolunteerCount: asNumber(tc.numberOfFirstVolunteer),
-        conflictDesc: asString(tc.conflictDesc) || undefined,
-        remark: asString(tc.extInfo ?? tc.remark ?? tc.teachingLanguage) || undefined,
+        capacity: asNumber(tc.classCapacity ?? tc.capacity ?? parent.classCapacity),
+        selectedCount: asNumber(tc.numberOfSelected ?? tc.selectedCount ?? parent.numberOfSelected),
+        firstVolunteerCount: asNumber(tc.numberOfFirstVolunteer ?? parent.numberOfFirstVolunteer),
+        conflictDesc: asString(tc.conflictDesc ?? parent.conflictDesc) || undefined,
+        remark: remarkText,
       });
     }
   }
@@ -461,10 +535,12 @@ export function normalizeSelectedRecords(
 
   for (const raw of rawDataList as Array<Record<string, unknown>>) {
     const teachingClassId = asString(raw.teachingClassID ?? raw.teachingClassId);
-    const courseName = asString(raw.courseName);
-    if (!teachingClassId || !courseName) continue;
+    const rawCourseName = asString(raw.courseName);
+    if (!teachingClassId || !rawCourseName) continue;
 
     const courseNumber = asString(raw.courseNumber ?? raw.courseNo ?? raw.kch);
+    const departmentName = asString(raw.departmentName ?? raw.collegeName ?? raw.kkdw) || undefined;
+    const remarkText = asString(raw.extInfo ?? raw.remark) || undefined;
     const campus = asString(raw.campus) || '1';
     const campusName = asString(raw.campusName) || campusMap.get(campus) || campus;
     const rawPlace = asString(raw.teachingPlace);
@@ -486,11 +562,34 @@ export function normalizeSelectedRecords(
     });
 
     const rawType = asString(raw.teachingClassType || raw.courseType).toUpperCase();
-    const classType: CoursePoolType = (
+    const baseClassType: CoursePoolType = (
       ['TJKC', 'FANKC', 'FAWKC', 'XGXK', 'TYKC'].includes(rawType) ? rawType : 'TJKC'
     ) as CoursePoolType;
 
     const hints = extractNatureHints(raw, undefined, dictMaps);
+    const explicitSportName = extractSportName(raw, undefined, rawCourseName, remarkText, false);
+    const isPeCourse = isPhysicalEducationCourse({
+      classType: baseClassType,
+      courseNumber,
+      courseName: rawCourseName,
+      departmentName,
+      sportName: explicitSportName,
+      courseTypeName: hints.typeName,
+      courseNatureName: hints.courseNatureName,
+      publicCourseTypeCode: hints.publicCourseTypeCode,
+      publicCourseTypeName: hints.publicCourseTypeName,
+      isPublicElective: baseClassType === 'XGXK',
+    });
+
+    const classType: CoursePoolType = isPeCourse ? 'TYKC' : baseClassType;
+    const sportName =
+      explicitSportName ||
+      (classType === 'TYKC'
+        ? extractSportName(raw, undefined, rawCourseName, remarkText, true)
+        : '');
+    const courseName =
+      classType === 'TYKC' && sportName ? formatPeCourseName(rawCourseName, sportName) : rawCourseName;
+
     const classified = classifyCourseNature({
       classType,
       courseTypeName: hints.typeName,
@@ -501,29 +600,42 @@ export function normalizeSelectedRecords(
       publicCourseTypeCode: hints.publicCourseTypeCode,
       courseNumber,
       courseName,
+      departmentName,
+      sportName: sportName || undefined,
       isCompulsory: hints.isCompulsory,
+      isPublicElective: classType === 'XGXK',
     });
 
     results.push({
       teachingClassId,
       courseNumber,
-      courseKey: buildCourseKey(courseNumber, courseName, classType),
+      courseKey: buildNormalizedCourseKey(
+        courseNumber,
+        courseName,
+        classType,
+        sportName || undefined,
+      ),
       courseName,
       teacherName: asString(raw.teacherName),
       credit: asNumber(raw.credit) ?? 0,
       classType,
       courseTypeName:
-        firstNonEmpty(hints.courseNatureName, hints.publicCourseTypeName, hints.typeName) ||
-        '已预置/已选课程',
+        firstNonEmpty(
+          hints.courseNatureName,
+          hints.publicCourseTypeName,
+          hints.typeName,
+          classified.displayLabel,
+        ) || '已预置/已选课程',
       courseNature: classified.nature,
       courseNatureSource: classified.source,
       rawNatureLabel:
         firstNonEmpty(hints.courseNatureName, hints.publicCourseTypeName, hints.typeName) ||
         undefined,
       dataSource: 'xkfw',
-      departmentName: asString(raw.departmentName) || undefined,
+      departmentName,
       campus,
       campusName,
+      sportName: sportName || undefined,
       teachingPlace: schedule.teachingPlace,
       classTime: schedule.classTime,
       rawSchedule: schedule.rawSchedule,
@@ -818,19 +930,20 @@ export class XkfwReadOnlyClient {
     return courses.filter(
       (c) =>
         c.courseName.toLowerCase().includes(kw) ||
+        (c.sportName || '').toLowerCase().includes(kw) ||
         c.teacherName.toLowerCase().includes(kw) ||
         c.courseNumber.toLowerCase().includes(kw) ||
         c.teachingClassId.toLowerCase().includes(kw),
     );
   }
 
-  private async fetchAllPages(
+  private async fetchEndpointPages(
     classType: Exclude<CoursePoolType, 'MANUAL'>,
     campus: string,
     opEpoch: number,
+    attempt: PoolEndpointAttempt,
   ): Promise<CourseClass[]> {
-    const cfg = POOL_QUERY_CONFIGS[classType];
-    const url = `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/elective/${cfg.endpoint}`;
+    const url = `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/elective/${attempt.endpoint}`;
     const campusMap = this.getCampusMap();
 
     const makeQuerySetting = (pageNumber: number) =>
@@ -839,21 +952,18 @@ export class XkfwReadOnlyClient {
           studentCode: this.cas.studentCode,
           campus,
           electiveBatchCode: this.cas.batchCode,
-          isMajor: '1',
+          isMajor: attempt.isMajor,
           teachingClassType: classType,
           checkConflict: '2',
           checkCapacity: '2',
           queryContent: '',
         },
-        pageSize: '50',
+        pageSize: String(REQUEST_PAGE_SIZE),
         pageNumber: String(pageNumber),
         order: '',
       });
 
-    const firstJson = await this.requestJson<{
-      totalCount?: number | string;
-      dataList?: unknown;
-    }>(
+    const firstJson = await this.requestJson<unknown>(
       url,
       {
         method: 'POST',
@@ -862,21 +972,83 @@ export class XkfwReadOnlyClient {
       opEpoch,
     );
 
-    const all: CourseClass[] = [
-      ...normalizeXkfwRecords(firstJson.dataList, classType, campusMap, campus, this.dictionaryMaps),
-    ];
+    const { rawList: firstRawList, totalCount } = extractXkfwPagePayload(firstJson);
+    const firstNormalized = normalizeXkfwRecords(
+      firstRawList,
+      classType,
+      campusMap,
+      campus,
+      this.dictionaryMaps,
+    );
 
-    const totalCount = Number(firstJson.totalCount ?? 0);
-    const totalPages = Math.min(40, Math.ceil(totalCount / 50));
+    const merged = new Map<string, CourseClass>();
+    for (const c of firstNormalized) {
+      if (!merged.has(c.teachingClassId)) {
+        merged.set(c.teachingClassId, c);
+      }
+    }
 
-    if (totalPages > 1) {
-      const remainingPages = Array.from({ length: totalPages - 1 }, (_, i) => i + 1);
+    const firstRawLen = firstRawList.length;
+    if (firstRawLen === 0 || totalCount <= firstRawLen) {
+      return Array.from(merged.values());
+    }
+
+    let effectivePageSize = REQUEST_PAGE_SIZE;
+    let startPage = 1;
+
+    // 兼容部分选课接口（如体育课/公选课）在服务端强制限制 pageSize（如 10 或 20）的情况：
+    // 首页返回条数小于请求页大小但 totalCount 更大时，先探测第 2 页验证真实分页大小再并发拉齐。
+    if (firstRawLen < REQUEST_PAGE_SIZE) {
+      try {
+        const probeJson = await this.requestJson<unknown>(
+          url,
+          {
+            method: 'POST',
+            form: { querySetting: makeQuerySetting(1) },
+          },
+          opEpoch,
+        );
+        const { rawList: probeRawList } = extractXkfwPagePayload(probeJson);
+        const probeNormalized = normalizeXkfwRecords(
+          probeRawList,
+          classType,
+          campusMap,
+          campus,
+          this.dictionaryMaps,
+        );
+        let addedOnProbe = 0;
+        for (const c of probeNormalized) {
+          if (!merged.has(c.teachingClassId)) {
+            merged.set(c.teachingClassId, c);
+            addedOnProbe++;
+          }
+        }
+        if (addedOnProbe === 0) {
+          // totalCount 统计的是嵌套教学班数而非父课程数，首页已拉全，直接结束
+          return Array.from(merged.values());
+        }
+        effectivePageSize = firstRawLen;
+        startPage = 2;
+      } catch (err) {
+        if (this.cas.currentEpoch !== opEpoch) throw err;
+        return Array.from(merged.values());
+      }
+    } else {
+      effectivePageSize = firstRawLen;
+    }
+
+    const totalPages = Math.min(MAX_FETCH_PAGES, Math.ceil(totalCount / effectivePageSize));
+    if (totalPages > startPage) {
+      const remainingPages = Array.from(
+        { length: totalPages - startPage },
+        (_, i) => i + startPage,
+      );
       const pageLists = await mapWithConcurrency(
         remainingPages,
         UPSTREAM_CONCURRENCY,
         async (page) => {
           try {
-            const pj = await this.requestJson<{ dataList?: unknown }>(
+            const pj = await this.requestJson<unknown>(
               url,
               {
                 method: 'POST',
@@ -884,24 +1056,59 @@ export class XkfwReadOnlyClient {
               },
               opEpoch,
             );
+            const { rawList } = extractXkfwPagePayload(pj);
             return normalizeXkfwRecords(
-              pj.dataList,
+              rawList,
               classType,
               campusMap,
               campus,
               this.dictionaryMaps,
             );
-          } catch {
+          } catch (err) {
+            if (this.cas.currentEpoch !== opEpoch) throw err;
             return [] as CourseClass[];
           }
         },
       );
       for (const pageCourses of pageLists) {
-        all.push(...pageCourses);
+        for (const c of pageCourses) {
+          if (!merged.has(c.teachingClassId)) {
+            merged.set(c.teachingClassId, c);
+          }
+        }
       }
     }
 
-    return all;
+    return Array.from(merged.values());
+  }
+
+  private async fetchAllPages(
+    classType: Exclude<CoursePoolType, 'MANUAL'>,
+    campus: string,
+    opEpoch: number,
+  ): Promise<CourseClass[]> {
+    const cfg = POOL_QUERY_CONFIGS[classType];
+    const attempts: PoolEndpointAttempt[] =
+      classType === 'TYKC'
+        ? TYKC_ENDPOINT_ATTEMPTS
+        : [{ endpoint: cfg.endpoint, isPublicCourse: cfg.isPublicCourse, isMajor: '1' }];
+
+    let lastErr: unknown = null;
+    for (const attempt of attempts) {
+      try {
+        const list = await this.fetchEndpointPages(classType, campus, opEpoch, attempt);
+        if (list.length > 0 || attempts.length === 1) {
+          return list;
+        }
+      } catch (err) {
+        if (this.cas.currentEpoch !== opEpoch) throw err;
+        lastErr = err;
+        if (attempts.length === 1) throw err;
+      }
+    }
+
+    if (lastErr && attempts.length === 1) throw lastErr;
+    return [];
   }
 
   public async checkCapacity(teachingClassId: string): Promise<{
@@ -948,7 +1155,7 @@ export class XkfwReadOnlyClient {
           ? campusCodes
           : [this.cas.campus || this.campusList[0]?.code || '1'];
 
-      // 按选课池优先级（TJKC > FANKC > TYKC > XGXK > FAWKC）排列任务，确保跨校区合并时方案内优先于方案外
+      // 按选课池优先级（TYKC > TJKC > FANKC > XGXK > FAWKC）排列任务，确保体育与方案内优先于方案外
       const orderedPools = [...pools].sort(
         (a, b) => POOL_MERGE_PRIORITY[a] - POOL_MERGE_PRIORITY[b],
       );
@@ -979,7 +1186,7 @@ export class XkfwReadOnlyClient {
       const selectedSet = new Set(selectedIds);
       const merged = new Map<string, CourseClass>();
 
-      // 先放入五大池课程（元数据更全），再合并已选课程
+      // 先放入五大池课程（元数据更全），重复教学班互相补全 sportName / 学院 / 容量 / 节次
       for (const list of poolResults) {
         for (const item of list) {
           const existing = merged.get(item.teachingClassId);
@@ -988,6 +1195,39 @@ export class XkfwReadOnlyClient {
               ...item,
               isPreselected: selectedSet.has(item.teachingClassId),
             });
+          } else {
+            if (item.classType === 'TYKC' && existing.classType !== 'TYKC') {
+              existing.classType = 'TYKC';
+              existing.courseKey = item.courseKey;
+              if (item.courseNature && item.courseNature !== 'unknown') {
+                existing.courseNature = item.courseNature;
+                existing.courseNatureSource = item.courseNatureSource;
+              }
+            }
+            if (!existing.sportName && item.sportName) {
+              existing.sportName = item.sportName;
+              existing.courseName = formatPeCourseName(existing.courseName, item.sportName);
+            }
+            if (!existing.departmentName && item.departmentName) {
+              existing.departmentName = item.departmentName;
+            }
+            if (existing.sessions.length === 0 && item.sessions.length > 0) {
+              existing.sessions = item.sessions;
+              existing.classTime = item.classTime;
+              existing.teachingPlace = item.teachingPlace;
+            }
+            if (!existing.capacity && item.capacity) {
+              existing.capacity = item.capacity;
+              existing.selectedCount = item.selectedCount;
+            }
+            if (
+              (!existing.courseNature || existing.courseNature === 'unknown') &&
+              item.courseNature &&
+              item.courseNature !== 'unknown'
+            ) {
+              existing.courseNature = item.courseNature;
+              existing.courseNatureSource = item.courseNatureSource;
+            }
           }
         }
       }
@@ -997,6 +1237,12 @@ export class XkfwReadOnlyClient {
         if (existing) {
           existing.isPreselected = true;
           if (!existing.credit && sel.credit) existing.credit = sel.credit;
+          if (!existing.sportName && sel.sportName) {
+            existing.sportName = sel.sportName;
+            if (existing.classType === 'TYKC') {
+              existing.courseName = formatPeCourseName(existing.courseName, sel.sportName);
+            }
+          }
         } else {
           merged.set(sel.teachingClassId, sel);
         }

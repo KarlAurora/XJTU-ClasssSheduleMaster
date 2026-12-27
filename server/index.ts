@@ -306,6 +306,7 @@ export function createApp(options: CreateAppOptions = {}) {
         xkfwCount: snapshot.courses.length,
         jwxtAddedCount: 0,
         jwxtAddedInPlanCount: 0,
+        jwxtAddedPeCount: 0,
         jwxtAddedCrossCount: 0,
         jwxtAddedGeneralCount: 0,
         enrichedCount: 0,

@@ -2,7 +2,11 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { classifyCourseNature, resolveCourseNature } from '../shared/courseClassification';
+import {
+  classifyCourseNature,
+  isPhysicalEducationCourse,
+  resolveCourseNature,
+} from '../shared/courseClassification';
 import { computeCreditSummary } from '../shared/conflictEngine';
 import {
   exportToICS,
@@ -11,13 +15,14 @@ import {
   validateCatalogSnapshot,
 } from '../shared/exporters';
 import { parseTeachingPlaceString } from '../shared/scheduleParser';
-import { createDemoSnapshot } from '../shared/demoData';
+import { createDemoSnapshot, deriveTrainingPlanFromCatalog } from '../shared/demoData';
 import { sanitizeWorkspaceData } from '../src/lib/storage';
 import { encryptCasPassword } from '../server/auth/crypto';
 import { normalizeXkfwRecords } from '../server/course/xkfwClient';
 import {
   buildJwxtQuerySetting,
   inferTermCodeFromBatch,
+  JwxtSchoolCourseClient,
   mapCampusToJwxtCode,
   mergeXkfwAndJwxtCourses,
   normalizeJwxtSchoolCourseRows,
@@ -175,6 +180,51 @@ describe('Course nature classification (专业必修/选修 & 通识核心/选�
       courseNumber: 'COMP9999',
     });
     expect(res.nature).toBe('unknown');
+  });
+
+  it('classifies PE courses accurately without mislabeling them as major_elective or cross_elective', () => {
+    // 1) 大学体育I-IV 即便系统标注「体育选修/体育限选」，仍应为公共体育必修 (public_required)，绝非专业选修
+    const reqPe = classifyCourseNature({
+      classType: 'TYKC',
+      courseNumber: 'PHED1004',
+      courseName: '大学体育IV-羽毛球',
+      courseNatureName: '体育限选',
+      departmentName: '体育学院',
+      sportName: '羽毛球',
+    });
+    expect(reqPe.nature).toBe('public_required');
+
+    // 2) 高年级体育俱乐部/体育拓展显式标注选修时归为 general_elective（而非 major_elective）
+    const elecPe = classifyCourseNature({
+      classType: 'TYKC',
+      courseNumber: 'PHED2018',
+      courseName: '体育俱乐部-网球',
+      courseNatureName: '体育选修',
+      departmentName: '体育学院',
+      sportName: '网球',
+    });
+    expect(elecPe.nature).toBe('general_elective');
+
+    // 3) 体育学院开设的校公选通识课（带 XGXKLBDM 06/07）应保留在 XGXK，不误判为 TYKC
+    expect(
+      isPhysicalEducationCourse({
+        courseNumber: 'GENL3020',
+        courseName: '奥林匹克运动与文化',
+        departmentName: '体育学院',
+        publicCourseTypeCode: '06',
+        publicCourseTypeName: '基础通识类选修课',
+        isPublicElective: true,
+      }),
+    ).toBe(false);
+
+    // 4) 非体育院系含「体育」字样的专业课（如经金学院体育经济学）不误判为 TYKC
+    expect(
+      isPhysicalEducationCourse({
+        courseNumber: 'ECON2201',
+        courseName: '体育经济学',
+        departmentName: '经济与金融学院',
+      }),
+    ).toBe(false);
   });
 });
 
@@ -563,9 +613,10 @@ describe('JWXT full-school cross-selection parser & normalizer', () => {
       dataSource: 'jwxt',
     });
 
-    // 4) 体育平行班归回 TYKC
+    // 4) 体育平行班归回 TYKC，并与 xkfw 体育课共享完全一致的 courseKey (::TYKC)
     expect(byId.get('202520262PE100402')).toMatchObject({
       classType: 'TYKC',
+      courseKey: 'PE1004::TYKC',
       courseNature: 'public_required',
     });
 
@@ -576,7 +627,234 @@ describe('JWXT full-school cross-selection parser & normalizer', () => {
     });
 
     expect(stats.jwxtAddedInPlanCount).toBe(3);
+    expect(stats.jwxtAddedPeCount).toBe(1);
     expect(stats.jwxtAddedCrossCount).toBe(1);
+  });
+
+  it('classifies jwxt PE rows into TYKC with sportName, aligns courseKey on merge, and isolates other-grade PE from required plan', () => {
+    const campusMap = new Map([['1', '兴庆校区']]);
+    // 选课系统只返回本年级大学体育IV且缺失 sportName
+    const xkfwPe = normalizeXkfwRecords(
+      [
+        {
+          courseNumber: 'PHED1004',
+          courseName: '大学体育IV',
+          credit: 1,
+          tcList: [
+            {
+              teachingClassID: '202520262PHED100401',
+              teacherName: '高老师',
+              campus: '1',
+              teachingPlace: '1-16周 星期二 7-8节 兴庆体育馆',
+            },
+          ],
+        },
+      ],
+      'TYKC',
+      campusMap,
+      '1',
+    );
+
+    const jwxtRows = normalizeJwxtSchoolCourseRows(
+      [
+        // 1) 与 xkfw 同班：提供 TYXMDM_DISPLAY 补全 sportName
+        {
+          JXBID: '202520262PHED100401',
+          KCH: 'PHED1004',
+          KCM: '大学体育IV',
+          KXH: '01',
+          SKJS: '高老师',
+          KKDWDM_DISPLAY: '体育学院',
+          TYXMDM_DISPLAY: '羽毛球',
+          XF: '1',
+          XXXQDM: '1',
+          YPSJDD: '1-16周 星期二 7-8节 兴庆体育馆',
+          SFXGXK: '0',
+        },
+        // 2) 同门大学体育IV另一班，通过 JXBMC 提取专项名
+        {
+          JXBID: '202520262PHED100402',
+          KCH: 'PHED1004',
+          KCM: '大学体育IV',
+          JXBMC: '大学体育IV-网球02',
+          KXH: '02',
+          SKJS: '程老师',
+          KKDWDM_DISPLAY: '体育中心',
+          XF: '1',
+          XXXQDM: '1',
+          YPSJDD: '1-16周 星期五 7-8节 兴庆网球场',
+          SFXGXK: '0',
+        },
+        // 3) 大一体育II（未出现在本学生 xkfw 池中）也应归入 TYKC 而非 FAWKC，且不应被自动塞入必排计划
+        {
+          JXBID: '202520262PHED100201',
+          KCH: 'PHED1002',
+          KCM: '大学体育II(游泳)',
+          KXH: '01',
+          SKJS: '宋老师',
+          KKDWDM_DISPLAY: '体育学院',
+          XF: '1',
+          XXXQDM: '1',
+          YPSJDD: '1-16周 星期三 1-2节 兴庆游泳馆',
+          SFXGXK: '0',
+        },
+        // 4) 体育学院开设的基础通识选修理论课应保留在 XGXK
+        {
+          JXBID: '202520262GENL302001',
+          KCH: 'GENL3020',
+          KCM: '奥林匹克运动与文化',
+          KXH: '01',
+          SKJS: '刘老师',
+          KKDWDM_DISPLAY: '体育学院',
+          XF: '2',
+          XXXQDM: '1',
+          YPSJDD: '1-16周 星期四 9-10节 中2-1200',
+          SFXGXK: '1',
+          XGXKLBDM: '06',
+          XGXKLBDM_DISPLAY: '基础通识类选修课',
+        },
+      ],
+      '2025-2026-2',
+    );
+
+    expect(jwxtRows[0]).toMatchObject({
+      classType: 'TYKC',
+      courseKey: 'PHED1004::TYKC',
+      sportName: '羽毛球',
+      courseName: '大学体育IV-羽毛球',
+      courseNature: 'public_required',
+    });
+    expect(jwxtRows[1]).toMatchObject({
+      classType: 'TYKC',
+      courseKey: 'PHED1004::TYKC',
+      sportName: '网球',
+      courseName: '大学体育IV-网球',
+    });
+    expect(jwxtRows[2]).toMatchObject({
+      classType: 'TYKC',
+      courseKey: 'PHED1002::TYKC',
+      sportName: '游泳',
+      courseName: '大学体育II(游泳)',
+    });
+    expect(jwxtRows[3]).toMatchObject({
+      classType: 'XGXK',
+      courseNature: 'general_elective',
+    });
+
+    const { courses, stats } = mergeXkfwAndJwxtCourses(xkfwPe, jwxtRows);
+    const byId = new Map(courses.map((c) => [c.teachingClassId, c]));
+    // xkfw 原班被教务补全了 sportName
+    expect(byId.get('202520262PHED100401')).toMatchObject({
+      classType: 'TYKC',
+      courseKey: 'PHED1004::TYKC',
+      sportName: '羽毛球',
+      courseName: '大学体育IV-羽毛球',
+    });
+    // 跨年级体育II 归入 TYKC（不污染 FAWKC）
+    expect(byId.get('202520262PHED100201')?.classType).toBe('TYKC');
+    expect(stats.jwxtAddedPeCount).toBe(2);
+    expect(stats.jwxtAddedCrossCount).toBe(0);
+
+    // 默认培养计划只自动包含学生本人选课池的 PHED1004，不塞入跨年级 jwxt-only 的 PHED1002
+    const plan = deriveTrainingPlanFromCatalog(courses);
+    expect(plan.map((p) => p.courseKey)).toEqual(['PHED1004::TYKC']);
+    expect(plan[0].courseName).toBe('大学体育IV');
+    expect(plan[0].required).toBe(true);
+  });
+
+  it('supplementally fetches PE departments when jwxt full-school fetch hits maxCourses truncation', async () => {
+    const cas = new XjtuCasSession();
+    cas.ensureJwxtSso = async () => ({ ready: true, needsSafetyVerify: false });
+
+    const queriedDeptCodes: string[] = [];
+    cas.http.request = async (url, opts) => {
+      if (url.includes('index.do')) {
+        return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from('ok'), bodyText: 'ok' };
+      }
+      if (url.includes('dqxnxq.do')) {
+        const b = JSON.stringify({ datas: { dqxnxq: { rows: [{ DM: '2025-2026-2' }] } } });
+        return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(b), bodyText: b };
+      }
+      if (url.includes('xnxqcx.do')) {
+        const b = JSON.stringify({ datas: { xnxqcx: { rows: [{ DM: '2025-2026-2', MC: '2025-2026-2' }] } } });
+        return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(b), bodyText: b };
+      }
+      if (url.includes('44e02e19-e31b-4916-91b2-0a04380cbd3a.do')) {
+        const b = JSON.stringify({
+          datas: {
+            code: {
+              rows: [
+                { id: '010', name: '数学与统计学院' },
+                { id: '990', name: '体育学院' },
+              ],
+            },
+          },
+        });
+        return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(b), bodyText: b };
+      }
+      if (url.includes('qxfbkccx.do')) {
+        const qs = JSON.parse(opts?.form?.querySetting || '[]') as Array<{ name?: string; value?: string }>;
+        const deptCond = qs.find((x) => x && !Array.isArray(x) && x.name === 'KKDWDM');
+        const deptCode = deptCond?.value || '';
+        queriedDeptCodes.push(deptCode);
+
+        if (deptCode === '990') {
+          const b = JSON.stringify({
+            datas: {
+              qxfbkccx: {
+                totalSize: 1,
+                rows: [
+                  {
+                    JXBID: 'PE-SUPP-1',
+                    KCH: 'PHED1004',
+                    KCM: '大学体育IV',
+                    KKDWDM_DISPLAY: '体育学院',
+                    TYXMDM_DISPLAY: '羽毛球',
+                    XF: '1',
+                    XXXQDM: '1',
+                    YPSJDD: '1-16周 星期二 7-8节 兴庆体育馆',
+                    SFXGXK: '0',
+                  },
+                ],
+              },
+            },
+          });
+          return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(b), bodyText: b };
+        }
+
+        // 模拟全校课表总计 300 条，触发 maxCourses=100 截断（首页全是数学课，体育课排在后面未出现在首页）
+        const mathRows = Array.from({ length: 100 }, (_, i) => ({
+          JXBID: `MATH-${i + 1}`,
+          KCH: `MATH${1000 + i}`,
+          KCM: `高等数学${i + 1}`,
+          KKDWDM_DISPLAY: '数学与统计学院',
+          XF: '3',
+          XXXQDM: '1',
+          YPSJDD: '1-16周 星期一 1-2节 中2-1200',
+          SFXGXK: '0',
+        }));
+        const b = JSON.stringify({ datas: { qxfbkccx: { totalSize: 300, rows: mathRows } } });
+        return { status: 200, finalUrl: url, redirectChain: [], headers: new Headers(), bodyBuffer: Buffer.from(b), bodyText: b };
+      }
+      throw new Error(`Unexpected url: ${url}`);
+    };
+
+    const jwxt = new JwxtSchoolCourseClient(cas);
+    await jwxt.getMetadata();
+    const fetched = await jwxt.fetchCatalogCourses({
+      termCode: '2025-2026-2',
+      campusCodes: ['1'],
+      maxCourses: 100,
+    });
+
+    expect(queriedDeptCodes).toContain('990');
+    const pe = fetched.find((c) => c.teachingClassId === 'PE-SUPP-1');
+    expect(pe).toMatchObject({
+      classType: 'TYKC',
+      courseKey: 'PHED1004::TYKC',
+      sportName: '羽毛球',
+      courseName: '大学体育IV-羽毛球',
+    });
   });
 
   it('recognizes CAS Safety Verify page (with fm1 + execution + secState) instead of misclassifying as captcha', async () => {
