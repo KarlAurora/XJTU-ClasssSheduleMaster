@@ -66,7 +66,7 @@ type PoolFilter = CoursePoolFilter;
 type NatureFilter = 'ALL' | CourseNature;
 
 const POOL_TABS: Array<{ key: PoolFilter; label: string }> = [
-  { key: 'IN_PLAN', label: '培养方案内' },
+  { key: 'IN_PLAN', label: '主修与方案内' },
   { key: 'TJKC', label: '主修推荐' },
   { key: 'FANKC', label: '方案内跨选' },
   { key: 'FAWKC', label: '跨专业跨选' },
@@ -532,6 +532,7 @@ export const CourseExplorer = memo(function CourseExplorer({
         <div className="flex flex-wrap gap-1">
           {POOL_TABS.filter(
             (t) =>
+              t.key === poolFilter ||
               t.key === 'ALL' ||
               t.key === 'FANKC' ||
               t.key === 'FAWKC' ||
