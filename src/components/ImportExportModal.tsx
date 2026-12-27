@@ -1,3 +1,4 @@
+import { extractBatchTermCodes } from '@shared/termCode';
 import { useRef, useState } from 'react';
 import {
   Calendar,
@@ -157,6 +158,14 @@ export function ImportExportModal({
       const parsed = await readJsonFileSafely(file);
       const snapshot = validateCatalogSnapshot(parsed);
       if (mode === 'merge-cross') {
+        const current = workspace.catalog;
+        const currentTerms = extractBatchTermCodes(current.batchName || current.termLabel, current.batchCode || '');
+        const incomingTerms = extractBatchTermCodes(snapshot.batchName || snapshot.termLabel, snapshot.batchCode || '');
+        if (currentTerms.length && incomingTerms.length &&
+          !currentTerms.some((term) => incomingTerms.includes(term)) &&
+          !window.confirm(`当前方案为 ${currentTerms[0]}，此快照为 ${incomingTerms[0]}。仍然合并课程吗？`)) {
+          return;
+        }
         onMergeCrossSnapshot(snapshot);
         setFeedback({
           type: 'ok',

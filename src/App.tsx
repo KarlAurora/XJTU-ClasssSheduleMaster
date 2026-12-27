@@ -1252,6 +1252,8 @@ export default function App() {
         {schoolSearchOpen && (
           <SchoolCourseSearchModal
             open={schoolSearchOpen}
+            batchName={workspace.catalog.batchName || workspace.catalog.termLabel}
+            batchCode={workspace.catalog.batchCode || ''}
             selectedClasses={activeClasses}
             existingCourseIds={existingCourseIds}
             inPlanCourseNumbers={inPlanCourseNumbers}

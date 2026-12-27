@@ -113,6 +113,7 @@ export function ConnectXkfwModal({
   const [includeJwxt, setIncludeJwxt] = useState(true);
   const [jwxtTerms, setJwxtTerms] = useState<TermOption[]>([]);
   const [jwxtTermCode, setJwxtTermCode] = useState('');
+  const [jwxtStandaloneTermCode, setJwxtStandaloneTermCode] = useState('');
   const [jwxtOnlyCampuses, setJwxtOnlyCampuses] = useState<string[]>(['1']);
 
   useEffect(() => {
@@ -191,7 +192,7 @@ export function ConnectXkfwModal({
     try {
       const meta = await xkfwApi.jwxtMeta();
       setJwxtTerms(meta.terms);
-      setJwxtTermCode((cur) => cur || meta.currentTerm || meta.terms[0]?.code || '');
+      setJwxtStandaloneTermCode((cur) => cur || meta.currentTerm || meta.terms[0]?.code || '');
     } catch {
       // ignore
     }
@@ -530,7 +531,7 @@ export function ConnectXkfwModal({
     setError('');
     try {
       const { snapshot } = await xkfwApi.jwxtSyncStandalone({
-        termCode: jwxtTermCode || undefined,
+        termCode: jwxtStandaloneTermCode || undefined,
         campuses: jwxtOnlyCampuses,
       });
       if (snapshot.courses.length === 0) {
@@ -1117,8 +1118,8 @@ export function ConnectXkfwModal({
                   选择要导入的学年学期
                 </label>
                 <select
-                  value={jwxtTermCode}
-                  onChange={(e) => setJwxtTermCode(e.target.value)}
+                  value={jwxtStandaloneTermCode}
+                  onChange={(e) => setJwxtStandaloneTermCode(e.target.value)}
                   className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-xl outline-none focus:border-blue-400"
                 >
                   {jwxtTerms.map((t) => (

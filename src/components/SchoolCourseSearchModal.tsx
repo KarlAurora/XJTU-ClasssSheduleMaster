@@ -31,10 +31,13 @@ import { evaluateCandidateAgainstPlan } from '@shared/conflictEngine';
 import { createDemoSchoolCourses } from '@shared/demoData';
 import { DAY_LABELS } from '@shared/scheduleParser';
 import { xkfwApi } from '../lib/api';
+import { inferTermCodeFromBatch } from '@shared/termCode';
 import type { SlotFilter } from './CourseExplorer';
 
 interface SchoolCourseSearchModalProps {
   open: boolean;
+  batchName: string;
+  batchCode: string;
   selectedClasses: CourseClass[];
   existingCourseIds: Set<string>;
   inPlanCourseNumbers: Set<string>;
@@ -63,6 +66,8 @@ const DEMO_CAMPUSES: CampusInfo[] = [
 
 export function SchoolCourseSearchModal({
   open,
+  batchName,
+  batchCode,
   selectedClasses,
   existingCourseIds,
   inPlanCourseNumbers,
@@ -143,7 +148,7 @@ export function SchoolCourseSearchModal({
           const meta = await xkfwApi.jwxtMeta();
           if (cancelled) return;
           setTerms(meta.terms.length > 0 ? meta.terms : DEMO_TERMS);
-          setTermCode(meta.currentTerm || meta.terms[0]?.code || '2025-2026-2');
+          setTermCode(inferTermCodeFromBatch(batchName, batchCode, meta.terms, meta.currentTerm) || '2025-2026-2');
           setDepartments(meta.departments);
           setCampuses(meta.campuses.length > 0 ? meta.campuses : DEMO_CAMPUSES);
           if (meta.electiveCategories.length > 0) {
@@ -176,7 +181,7 @@ export function SchoolCourseSearchModal({
     return () => {
       cancelled = true;
     };
-  }, [open, slotFilter, demoCatalog]);
+  }, [open, slotFilter, demoCatalog, batchName, batchCode]);
 
   if (!open) return null;
 
