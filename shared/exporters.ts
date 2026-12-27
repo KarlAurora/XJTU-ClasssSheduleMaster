@@ -194,6 +194,7 @@ export function exportToCourseGeniusConfig(
   const course: string[][] = [];
   const delcourses: string[][] = [];
   const preselectedIds = new Set(preselectedClasses.map((c) => c.teachingClassId));
+  const retainedIds = new Set(selections.map((s) => s.teachingClassId));
 
   for (const sel of selections) {
     const c = courseMap.get(sel.teachingClassId);
@@ -223,6 +224,11 @@ export function exportToCourseGeniusConfig(
       )
       .map((pre) => pre.teachingClassId);
 
+    const retained = toDelete.find((id) => retainedIds.has(id));
+    if (retained) {
+      const pre = preselectedClasses.find((item) => item.teachingClassId === retained)!;
+      throw new Error(`《${c.courseName}》需要退选方案中仍保留的《${pre.courseName}》，请先调整方案`);
+    }
     delcourses.push(toDelete);
   }
 
