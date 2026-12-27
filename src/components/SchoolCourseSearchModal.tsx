@@ -331,11 +331,11 @@ export function SchoolCourseSearchModal({
               <span>
                 {needsSafetyVerify ? (
                   <>
-                    您已完成统一身份认证，但教务全校课表需要<strong>一次短信/邮箱二次验证（免重输密码）</strong>即可解锁真实全校开课检索。
+                    需完成<strong>短信或邮箱验证</strong>才能查看真实课表。
                   </>
                 ) : (
                   <>
-                    当前为<strong>演示全校课表</strong>。通过统一身份认证登录后，即可自动打通选课系统与教务全校课表，直接合并并检索下学期全校开课。
+                    当前为<strong>演示数据</strong>。登录后可检索真实课表。
                   </>
                 )}
               </span>

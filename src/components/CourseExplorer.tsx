@@ -709,13 +709,13 @@ export const CourseExplorer = memo(function CourseExplorer({
               </button>
             </div>
             <p className="text-[11px] opacity-90 leading-relaxed">
-              若当前选课轮次尚未开放体育专项选课或高年级无需必修体育，可在「同步」时勾选合并教务全校课表，或点击右侧直接检索体育中心/体育学院全校开课。
+              可在全校课表中查找尚未开放选课的体育课程。
             </p>
           </div>
         )}
 
         {/* 方案内跨选 / 跨专业跨选提示条 */}
-        {(poolFilter === 'FANKC' || poolFilter === 'FAWKC' || poolCounts.FAWKC === 0) && (
+        {(poolFilter === 'FANKC' || poolFilter === 'FAWKC') && (
           <div
             className={`p-2.5 rounded-xl border text-[11.5px] space-y-1.5 ${
               poolFilter === 'FANKC'
@@ -731,8 +731,8 @@ export const CourseExplorer = memo(function CourseExplorer({
                   }`}
                 />
                 {poolFilter === 'FANKC'
-                  ? '方案内跨选（本培养方案平行班 / 高年级方案课）'
-                  : '跨专业跨选（方案外 / 其他学院专业课）'}
+                  ? '方案内跨选'
+                  : '跨专业跨选'}
               </span>
               <button
                 onClick={onOpenSchoolCourseSearch}
@@ -747,8 +747,8 @@ export const CourseExplorer = memo(function CourseExplorer({
             </div>
             <p className="text-[11px] opacity-90 leading-relaxed">
               {poolFilter === 'FANKC'
-                ? '已自动将教务全校课表中与本专业主修同课程号或面向本行政班的教学班归入此池。若某门教务课属于本专业高年级培养方案，可在「全校开课」或课程详情中一键标为「方案内跨选」。'
-                : '这里展示非本专业培养方案的跨专业/跨学院课程。点进任意课程详情均可一键在「方案内跨选」与「跨专业跨选」之间调整归属。'}
+                ? '依据课程号和行政班推断，归类可在课程详情中调整。'
+                : '可在课程详情中调整归类。'}
             </p>
           </div>
         )}

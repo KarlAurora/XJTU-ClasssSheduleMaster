@@ -577,9 +577,6 @@ export function ConnectXkfwModal({
         <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
           <div>
             <h2 className="text-base font-bold text-slate-900">连接西交选课与教务系统</h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              一次统一身份认证 (CAS) · 自动合并选课系统与全校跨选课表
-            </p>
           </div>
           <button
             onClick={onClose}
@@ -1011,10 +1008,10 @@ export function ConnectXkfwModal({
                     />
                     <span>
                       <strong className="font-semibold">
-                        同步时自动合并本科教务全校课表 (jwxt)
+                        同时同步教务全校课表
                       </strong>
                       <span className="block text-[11px] text-amber-800 mt-0.5">
-                        自动补齐第一轮未开放的跨选课：与本专业培养方案同课号/面向本班的平行班自动归为「方案内跨选 (FANKC)」，其余专业课归为「跨专业跨选 (FAWKC)」，并补全通识核心/选修分类
+                        补充尚未开放选课的教学班，并尝试按培养方案归类。
                       </span>
                     </span>
                   </label>
@@ -1078,14 +1075,14 @@ export function ConnectXkfwModal({
                       <Loader2 className="w-4 h-4 animate-spin" />
                       <span>
                         {includeJwxt && jwxtReady
-                          ? '正在同步选课池并合并全校跨选课（约 8-20 秒）...'
-                          : '正在分页拉取选课池（约 5-12 秒）...'}
+                          ? '正在同步选课池和全校课表…'
+                          : '正在同步选课池…'}
                       </span>
                     </>
                   ) : (
                     <span>
                       {includeJwxt && jwxtReady
-                        ? '一键拉取并合并双源课表'
+                        ? '同步选课池和全校课表'
                         : '拉取选课系统课表'}
                     </span>
                   )}

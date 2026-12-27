@@ -267,9 +267,9 @@ export function AutoSchedulerModal({
               <Sparkles className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-base font-bold text-slate-900">智能无冲突排课求解器</h2>
+              <h2 className="text-base font-bold text-slate-900">自动排课</h2>
               <p className="text-xs text-slate-500">
-                勾选培养计划必修与心仪跨选课，自动搜索全部零冲突教学班组合并按作息偏好评分
+                按选定课程和作息偏好搜索课表
               </p>
             </div>
           </div>
@@ -415,12 +415,12 @@ export function AutoSchedulerModal({
               {solving ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>正在搜索最优无冲突组合...</span>
+                  <span>正在搜索课表…</span>
                 </>
               ) : (
                 <>
                   <Wand2 className="w-4 h-4" />
-                  <span>立即生成无冲突方案</span>
+                  <span>开始排课</span>
                 </>
               )}
             </button>
@@ -433,23 +433,23 @@ export function AutoSchedulerModal({
                 <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-500 flex items-center justify-center mb-3">
                   <Wand2 className="w-6 h-6" />
                 </div>
-                <h3 className="text-sm font-bold text-slate-800">准备就绪</h3>
+                <h3 className="text-sm font-bold text-slate-800">尚未搜索</h3>
                 <p className="text-xs text-slate-500 mt-1 max-w-sm leading-relaxed">
-                  在左侧勾选本学期想一起上的主修课、方案内选修课与方案外跨选课，点击「立即生成无冲突方案」，系统会在毫秒级内为你找出最优排课组合。
+                  勾选课程和偏好后开始排课。
                 </p>
               </div>
             ) : result.solutions.length === 0 ? (
               <div className="p-5 rounded-xl bg-rose-50 border border-rose-200 space-y-2.5">
                 <div className="flex items-center gap-2 text-sm font-bold text-rose-800">
                   <AlertTriangle className="w-5 h-5 text-rose-600" />
-                  <span>未找到完全无冲突的排课组合</span>
+                  <span>{result.truncated ? '已达搜索上限，尚未找到方案' : '未找到无冲突方案'}</span>
                 </div>
                 <p className="text-xs text-rose-700 leading-relaxed">
-                  {result.unsolvableReason}
+                  {result.truncated ? '本次搜索未完成，可减少课程后重试。' : result.unsolvableReason}
                 </p>
                 {result.conflictPairs && result.conflictPairs.length > 0 && (
                   <div className="pt-1 space-y-1">
-                    <div className="text-[11px] font-semibold text-rose-800">冲突根因诊断：</div>
+                    <div className="text-[11px] font-semibold text-rose-800">已确认的冲突：</div>
                     {result.conflictPairs.map((pair, idx) => (
                       <div
                         key={idx}
@@ -467,7 +467,7 @@ export function AutoSchedulerModal({
                   <span>
                     共探索到 <strong className="text-slate-800">{result.totalExplored}</strong>{' '}
                     种合法组合
-                    {result.truncated ? '（已达搜索上限）' : ''}，以下为最优 Top{' '}
+                    {result.truncated ? '（已达搜索上限）' : ''}，显示评分最高的{' '}
                     {result.solutions.length}：
                   </span>
                 </div>
