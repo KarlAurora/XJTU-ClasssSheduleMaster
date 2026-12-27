@@ -62,6 +62,11 @@ describe('workspace persistence', () => {
     expect(refs.crossSelectCourses).toBe(initial.crossSelectCourses);
     expect(JSON.parse(mirror.get('xjtu_schedule_master_user_v2')!).plans)
       .toEqual(initial.plans);
+    // Simulate closing before the asynchronous write begins.
+    const recovered = await loadWorkspaceAsync();
+    expect(recovered.crossSelectCourses).toEqual(changed.crossSelectCourses);
+    expect(recovered.plans[0].selections.some(s => s.teachingClassId === 'cross-extra')).toBe(true);
+    expect(mirror.has('xjtu_schedule_master_pending_v2')).toBe(false);
     expect((await saveWorkspaceAsync(changed, refs)).ok).toBe(true);
     expect(refs.coldRevision).not.toBe(initialRevision);
     expect(records.get('cross')).toEqual(changed.crossSelectCourses);
@@ -85,5 +90,27 @@ describe('workspace persistence', () => {
       ...user, savedAt: user.savedAt + 1000, activePlanId: initial.plans[1].id,
     }));
     expect((await loadWorkspaceAsync()).activePlanId).toBe(initial.plans[1].id);
+
+    // The user reverts a cold change while an earlier write is still pending.
+    const inFlight = saveWorkspaceAsync(initial, refs);
+    const reverted = { ...changed, activePlanId: initial.plans[1].id };
+    flushHotUserToLocalStorage(reverted, refs);
+    await inFlight;
+    const afterRevert = await loadWorkspaceAsync();
+    expect(afterRevert.crossSelectCourses).toHaveLength(1);
+    expect(afterRevert.activePlanId).toBe(initial.plans[1].id);
+
+    // Existing v1.0.2 workspaces have catalogKey but no revision.
+    const legacy = { ...(records.get('user') as typeof user) };
+    delete legacy.coldRevision;
+    records.set('user', legacy);
+    mirror.set('xjtu_schedule_master_user_v2', JSON.stringify({
+      ...legacy, savedAt: legacy.savedAt + 1000, activePlanId: initial.plans[1].id,
+    }));
+    const legacyRefs: WorkspaceSaveRefs = {};
+    const legacyWorkspace = await loadWorkspaceAsync(legacyRefs);
+    expect(legacyWorkspace.activePlanId).toBe(initial.plans[1].id);
+    flushHotUserToLocalStorage({ ...legacyWorkspace, activePlanId: initial.plans[0].id }, legacyRefs);
+    expect((await loadWorkspaceAsync()).activePlanId).toBe(initial.plans[0].id);
   });
 });
