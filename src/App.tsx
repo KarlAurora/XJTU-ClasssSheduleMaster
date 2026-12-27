@@ -979,7 +979,7 @@ export default function App() {
         season: ws.season,
         showWeekend: ws.showWeekend,
       });
-      showToast('已生成课表 PNG，开始下载');
+      showToast('已导出高清课表 PNG 图片');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'PNG 导出失败');
     }
