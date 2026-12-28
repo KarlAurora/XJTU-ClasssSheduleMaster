@@ -117,22 +117,15 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     const neededIdb = hasIndexedDbCatalogHint();
-    if (!neededIdb) {
-      saveRefsRef.current = {
-        catalog: workspaceRef.current.catalog,
-        crossSelectCourses: workspaceRef.current.crossSelectCourses,
-      };
-    }
 
     (async () => {
       try {
-        const loaded = await loadWorkspaceAsync();
+        const loadedRefs: WorkspaceSaveRefs = {};
+        const loaded = await loadWorkspaceAsync(loadedRefs);
         if (cancelled) return;
         if (neededIdb || !userMutatedBeforeHydrateRef.current) {
-          saveRefsRef.current = {
-            catalog: loaded.catalog,
-            crossSelectCourses: loaded.crossSelectCourses,
-          };
+          // 仅采用恢复函数确认属于已提交版本的引用。
+          saveRefsRef.current = loadedRefs;
           skipNextSaveRef.current = true;
           storageHydratedRef.current = true;
           setWorkspace(loaded);
@@ -164,6 +157,9 @@ export default function App() {
         if (res.quotaExceeded && !quotaWarnedRef.current) {
           quotaWarnedRef.current = true;
           showToast('浏览器本地存储空间已满，请前往「导入导出」备份存档或清理冗余跨选课程');
+        } else if (!res.ok && !quotaWarnedRef.current) {
+          quotaWarnedRef.current = true;
+          showToast('工作区保存失败，请先导出备份');
         } else if (res.ok) {
           quotaWarnedRef.current = false;
         }
