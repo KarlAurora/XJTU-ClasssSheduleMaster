@@ -19,6 +19,7 @@ import type {
 } from '@shared/types';
 import {
   exportToCourseGeniusConfig,
+  isCourseGeniusExportable,
   exportToICS,
   sanitizeFilename,
   sanitizeSnapshotForSharing,
@@ -94,9 +95,24 @@ export function ImportExportModal({
   };
 
   const handleExportCourseGenius = () => {
+    const demoCatalogIds =
+      workspace.catalog.source === 'demo'
+        ? new Set(workspace.catalog.courses.map((c) => c.teachingClassId))
+        : null;
+    const exportMap = demoCatalogIds
+      ? new Map([...courseMap].filter(([id]) => !demoCatalogIds.has(id)))
+      : courseMap;
+    const skipped = activePlan.selections.filter((sel) => {
+      const cls = exportMap.get(sel.teachingClassId);
+      return !cls || !isCourseGeniusExportable(cls);
+    }).length;
     let cfg;
     try {
-      cfg = exportToCourseGeniusConfig(activePlan.selections, courseMap, preselectedClasses);
+      cfg = exportToCourseGeniusConfig(
+        activePlan.selections,
+        exportMap,
+        preselectedClasses.filter((c) => exportMap.has(c.teachingClassId)),
+      );
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : '无法导出选课配置' });
       return;
@@ -104,7 +120,7 @@ export function ImportExportModal({
     downloadTextFile('config.json', JSON.stringify(cfg, null, 2));
     setFeedback({
       type: 'ok',
-      text: `已导出 XJTU-Course-Genius 兼容配置（${cfg.course.length} 门待选课，已自动计算需退冲突课）`,
+      text: `已导出 ${cfg.course.length} 个待选教学班${skipped ? `，跳过 ${skipped} 个自建或演示课程` : ''}`,
     });
   };
 
