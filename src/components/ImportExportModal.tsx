@@ -94,11 +94,13 @@ export function ImportExportModal({
   };
 
   const handleExportCourseGenius = () => {
-    const cfg = exportToCourseGeniusConfig(
-      activePlan.selections,
-      courseMap,
-      preselectedClasses,
-    );
+    let cfg;
+    try {
+      cfg = exportToCourseGeniusConfig(activePlan.selections, courseMap, preselectedClasses);
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : '无法导出选课配置' });
+      return;
+    }
     downloadTextFile('config.json', JSON.stringify(cfg, null, 2));
     setFeedback({
       type: 'ok',
