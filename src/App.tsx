@@ -829,7 +829,9 @@ export default function App() {
           `已合并 ${snapshot.courses.length} 个教学班（选课系统 ${xkfwCount} + 方案内跨选补齐 ${jwxtAddedInPlanCount} + 跨专业补齐 ${jwxtAddedCrossCount}，补全信息 ${enrichedCount} 门）`,
         );
       } else {
-        showToast(`已同步 ${snapshot.courses.length} 个教学班（来自 ${snapshot.termLabel}）`);
+        showToast(meta?.jwxtWarning
+          ? `已同步 ${snapshot.courses.length} 个教学班；${meta.jwxtWarning}`
+          : `已同步 ${snapshot.courses.length} 个教学班（来自 ${snapshot.termLabel}）`);
       }
     },
     [showToast],
@@ -1261,6 +1263,8 @@ export default function App() {
           <SchoolCourseSearchModal
             open={schoolSearchOpen}
             allowDemoImport={workspace.catalog.source === 'demo'}
+            batchName={workspace.catalog.batchName || workspace.catalog.termLabel}
+            batchCode={workspace.catalog.batchCode || ''}
             selectedClasses={activeClasses}
             existingCourseIds={existingCourseIds}
             inPlanCourseNumbers={inPlanCourseNumbers}
