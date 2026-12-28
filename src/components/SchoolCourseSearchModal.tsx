@@ -35,6 +35,7 @@ import type { SlotFilter } from './CourseExplorer';
 
 interface SchoolCourseSearchModalProps {
   open: boolean;
+  allowDemoImport: boolean;
   selectedClasses: CourseClass[];
   existingCourseIds: Set<string>;
   inPlanCourseNumbers: Set<string>;
@@ -63,6 +64,7 @@ const DEMO_CAMPUSES: CampusInfo[] = [
 
 export function SchoolCourseSearchModal({
   open,
+  allowDemoImport,
   selectedClasses,
   existingCourseIds,
   inPlanCourseNumbers,
@@ -72,6 +74,7 @@ export function SchoolCourseSearchModal({
   onImportCrossCourse,
 }: SchoolCourseSearchModalProps) {
   const [mode, setMode] = useState<'checking' | 'live' | 'demo'>('checking');
+  const demoPreviewOnly = mode === 'demo' && !allowDemoImport;
   const [needsSafetyVerify, setNeedsSafetyVerify] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -339,6 +342,7 @@ export function SchoolCourseSearchModal({
                   </>
                 )}
               </span>
+              {demoPreviewOnly && <span>演示课程不可加入真实工作区。</span>}
             </div>
             <button
               onClick={() => {
@@ -728,10 +732,10 @@ export function SchoolCourseSearchModal({
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          disabled={inCatalog}
+                          disabled={inCatalog || demoPreviewOnly}
                           onClick={() => onImportCrossCourse(cls, false, selectedTargetPool)}
                           className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition ${
-                            inCatalog
+                            inCatalog || demoPreviewOnly
                               ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-default'
                               : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 cursor-pointer'
                           }`}
@@ -752,10 +756,12 @@ export function SchoolCourseSearchModal({
 
                         <button
                           type="button"
-                          disabled={ev.isSelected}
+                          disabled={ev.isSelected || demoPreviewOnly}
                           onClick={() => onImportCrossCourse(cls, true, selectedTargetPool)}
                           className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition ${
-                            ev.isSelected
+                            demoPreviewOnly
+                              ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                              : ev.isSelected
                               ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-default'
                               : hasConflict
                                 ? 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 cursor-pointer'

@@ -612,6 +612,10 @@ export default function App() {
 
   const handleImportCrossCourse = useCallback(
     (cls: CourseClass, addToPlan: boolean, targetPool?: 'FANKC' | 'FAWKC' | 'XGXK' | 'TYKC') => {
+      if (cls.dataSource === 'demo' && workspaceRef.current.catalog.source !== 'demo') {
+        showToast('演示课程不能加入真实工作区');
+        return;
+      }
       const resolvedPool: CoursePoolType =
         targetPool ??
         (cls.classType === 'TYKC'
@@ -1252,6 +1256,7 @@ export default function App() {
         {schoolSearchOpen && (
           <SchoolCourseSearchModal
             open={schoolSearchOpen}
+            allowDemoImport={workspace.catalog.source === 'demo'}
             selectedClasses={activeClasses}
             existingCourseIds={existingCourseIds}
             inPlanCourseNumbers={inPlanCourseNumbers}
