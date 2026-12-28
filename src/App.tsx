@@ -15,6 +15,7 @@ import {
   buildNormalizedCourseKey,
   formatPeGroupName,
   resolveCourseNature,
+  type CoursePoolFilter,
 } from '@shared/courseClassification';
 import { applyProgramPlanToCourses } from '@shared/programPlan';
 import { formatLocationsSummary, formatSessionsSummary } from '@shared/scheduleParser';
@@ -75,7 +76,7 @@ export default function App() {
   const [searchKeyword, setSearchKeyword] = useState('');
   const [slotFilter, setSlotFilter] = useState<SlotFilter | null>(null);
   const [explorerJump, setExplorerJump] = useState<{
-    pool: CoursePoolType;
+    pool: CoursePoolFilter;
     crossYearOnly?: boolean;
     nonce: number;
   } | null>(null);
@@ -1142,9 +1143,12 @@ export default function App() {
     }));
   }, []);
 
-  const handleJumpToCourse = useCallback((kw: string) => {
+  const handleJumpToCourse = useCallback((kw: string, category?: CoursePoolType) => {
     setSearchKeyword(kw);
     setSlotFilter(null);
+    if (category && category !== 'TJKC' && category !== 'FANKC') {
+      setExplorerJump({ pool: 'ALL', nonce: Date.now() });
+    }
     setLeftTab('explorer');
   }, []);
 

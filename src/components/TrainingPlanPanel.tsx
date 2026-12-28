@@ -39,7 +39,7 @@ interface TrainingPlanPanelProps {
   onToggleRequired: (courseKey: string) => void;
   onRemoveEntry: (courseKey: string) => void;
   onAddEntry: (entry: TrainingPlanEntry) => void;
-  onJumpToCourse: (keyword: string) => void;
+  onJumpToCourse: (keyword: string, category?: CoursePoolType) => void;
   onJumpToFankc?: (crossYearOnly?: boolean) => void;
   onSyncTrainingPlan?: () => Promise<void>;
   onAutoScheduleFromPlan: (courseKeys: string[]) => void;
@@ -245,7 +245,7 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
 
           <div className="flex items-center gap-1 shrink-0">
             <button
-              onClick={() => onJumpToCourse(entry.courseName)}
+              onClick={() => onJumpToCourse(entry.courseName, entry.category)}
               className="px-2 py-1 rounded-md text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 transition cursor-pointer inline-flex items-center gap-0.5"
               title="跳转到选课目录挑班"
             >

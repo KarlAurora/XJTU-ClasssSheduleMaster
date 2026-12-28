@@ -34,6 +34,7 @@ import {
   type PlanScopeType,
 } from '@shared/types';
 import {
+  collectInPlanPeCourseKeys,
   extractPeTier,
   formatPeGroupName,
   isPracticeOrInternshipCourse,
@@ -57,7 +58,7 @@ interface CourseExplorerProps {
   campuses: CampusInfo[];
   trainingPlanKeys: Set<string>;
   programPlan?: MajorProgramPlan;
-  explorerJump?: { pool: CoursePoolType; crossYearOnly?: boolean; nonce: number } | null;
+  explorerJump?: { pool: CoursePoolFilter; crossYearOnly?: boolean; nonce: number } | null;
   syncingProgramPlan?: boolean;
   searchKeyword: string;
   onSearchChange: (kw: string) => void;
@@ -242,6 +243,22 @@ export const CourseExplorer = memo(function CourseExplorer({
     return { totalGrid, gridExcludingKey };
   }, [selectedClasses]);
 
+  // 点击课表空白格「空位反查」时，若当前停留在默认的「主修与方案内」，自动展开为「全部」以便查到通识/体育/跨选课
+  const prevSlotRef = useRef<SlotFilter | null>(null);
+  useEffect(() => {
+    const prev = prevSlotRef.current;
+    prevSlotRef.current = slotFilter;
+    if (slotFilter && !prev && (poolFilterChoice === null || poolFilterChoice === 'IN_PLAN')) {
+      setPoolFilter('ALL');
+      setNatureFilter('ALL');
+      setPlanScopeFilter('ALL');
+    }
+  }, [slotFilter, poolFilterChoice]);
+
+  // 属于学生本人选课池/已选的体育课集合（确保「主修与方案内」包含本学期体育但不混入跨年级纯教务体育）
+  const inPlanPeKeys = useMemo(() => collectInPlanPeCourseKeys(allCourses), [allCourses]);
+  const poolFilterOpts = useMemo(() => ({ inPlanPeKeys }), [inPlanPeKeys]);
+
   // 统计各分类课程数
   const poolCounts = useMemo(() => {
     const counts: Record<PoolFilter, number> = {
@@ -257,11 +274,11 @@ export const CourseExplorer = memo(function CourseExplorer({
     };
     for (const c of allCourses) {
       counts[c.classType]++;
-      if (matchesCoursePoolFilter(c, 'IN_PLAN')) counts.IN_PLAN++;
+      if (matchesCoursePoolFilter(c, 'IN_PLAN', poolFilterOpts)) counts.IN_PLAN++;
       if (c.isPreselected) counts.PRESELECTED++;
     }
     return counts;
-  }, [allCourses]);
+  }, [allCourses, poolFilterOpts]);
   // 仅有全校教务目录时，默认展示全部，避免首屏为空。
   const poolFilter = poolFilterChoice ?? (poolCounts.IN_PLAN > 0 ? 'IN_PLAN' : 'ALL');
 
@@ -279,12 +296,35 @@ export const CourseExplorer = memo(function CourseExplorer({
     };
     for (const item of indexedCourses) {
       const c = item.course;
-      if (!matchesCoursePoolFilter(c, poolFilter)) continue;
+      if (!matchesCoursePoolFilter(c, poolFilter, poolFilterOpts)) continue;
       counts.ALL++;
       counts[item.nature]++;
     }
     return counts;
-  }, [indexedCourses, poolFilter]);
+  }, [indexedCourses, poolFilter, poolFilterOpts]);
+
+  // 在非「全部」分类下搜索关键词时，统计其他分类的命中教学班数，避免默认「主修与方案内」静默隐藏通识/跨专业搜索结果
+  const otherPoolMatchCount = useMemo(() => {
+    const kw = deferredKeyword.trim().toLowerCase();
+    if (!kw || poolFilter === 'ALL') return 0;
+    let count = 0;
+    for (const item of indexedCourses) {
+      const c = item.course;
+      if (matchesCoursePoolFilter(c, poolFilter, poolFilterOpts)) continue;
+      if (campusFilter !== 'ALL' && c.campus !== campusFilter) continue;
+      if (slotFilter) {
+        const matchesSlot = c.sessions.some(
+          (s) =>
+            s.dayOfWeek === slotFilter.dayOfWeek &&
+            s.startPeriod <= slotFilter.period &&
+            s.endPeriod >= slotFilter.period,
+        );
+        if (!matchesSlot) continue;
+      }
+      if (item.searchText.includes(kw)) count++;
+    }
+    return count;
+  }, [indexedCourses, deferredKeyword, poolFilter, poolFilterOpts, campusFilter, slotFilter]);
 
   // 方案内跨选 (FANKC) 跨学年/培养方案子维度统计
   const fankcScopeCounts = useMemo(() => {
@@ -347,7 +387,7 @@ export const CourseExplorer = memo(function CourseExplorer({
 
     for (const item of indexedCourses) {
       const c = item.course;
-      if (!matchesCoursePoolFilter(c, poolFilter)) continue;
+      if (!matchesCoursePoolFilter(c, poolFilter, poolFilterOpts)) continue;
 
       if (natureFilter !== 'ALL' && item.nature !== natureFilter) {
         continue;
@@ -507,6 +547,7 @@ export const CourseExplorer = memo(function CourseExplorer({
   }, [
     indexedCourses,
     poolFilter,
+    poolFilterOpts,
     natureFilter,
     planScopeFilter,
     sportFilter,
@@ -803,6 +844,49 @@ export const CourseExplorer = memo(function CourseExplorer({
 
       {/* 归组课程列表 */}
       <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
+        {/* 搜索关键词在其他分类池有匹配时的显式提示条（避免默认「主修与方案内」静默隐藏通识/跨专业/体育结果） */}
+        {otherPoolMatchCount > 0 && deferredKeyword.trim() && (
+          <div className="px-3 py-2 rounded-xl bg-blue-50/90 border border-blue-200 flex items-center justify-between gap-2 text-[11.5px] text-blue-900">
+            <span className="min-w-0 truncate">
+              其他分类中还有 <strong>{otherPoolMatchCount}</strong> 个教学班匹配「
+              {deferredKeyword.trim()}」
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setPoolFilter('ALL');
+                setNatureFilter('ALL');
+                setPlanScopeFilter('ALL');
+              }}
+              className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold shrink-0 cursor-pointer transition"
+            >
+              查看全部
+            </button>
+          </div>
+        )}
+
+        {/* 默认「主修与方案内」视图下的培养方案同步引导（未关联完整培养方案时提示补全跨学年课程） */}
+        {poolFilter === 'IN_PLAN' && !programPlan && isLiveConnected && onSyncTrainingPlan && (
+          <div className="px-3 py-2 rounded-xl bg-emerald-50/80 border border-emerald-200/90 flex items-center justify-between gap-2 text-[11px] text-emerald-900">
+            <span className="leading-snug">
+              当前展示本学期主修、方案内与体育课；同步个人培养方案可自动补全跨学年方案内跨选
+            </span>
+            <button
+              type="button"
+              disabled={syncingProgramPlan}
+              onClick={() => void onSyncTrainingPlan()}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-emerald-100/80 text-emerald-800 border border-emerald-300 font-semibold shrink-0 cursor-pointer transition disabled:opacity-60"
+            >
+              {syncingProgramPlan ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3 h-3" />
+              )}
+              <span>同步方案</span>
+            </button>
+          </div>
+        )}
+
         {/* 体育专项空态引导条 */}
         {poolFilter === 'TYKC' && poolCounts.TYKC === 0 && (
           <div className="p-2.5 rounded-xl border bg-cyan-50/90 border-cyan-200 text-cyan-950 text-[11.5px] space-y-1.5">

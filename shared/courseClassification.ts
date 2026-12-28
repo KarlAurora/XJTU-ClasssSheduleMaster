@@ -648,15 +648,47 @@ export function isUnscheduledCourse(cls: Pick<CourseClass, 'sessions'>): boolean
   return !cls.sessions || cls.sessions.length === 0;
 }
 
-/** 课程浏览默认展示主修推荐与方案内跨选，其他池仍可单独查看。 */
+/** 课程浏览默认展示主修推荐、方案内跨选与本学期方案内体育，其他池仍可单独查看。 */
 export type CoursePoolFilter = 'ALL' | 'IN_PLAN' | 'PRESELECTED' | CoursePoolType;
 
+export interface CoursePoolFilterOptions {
+  /** 属于学生本人选课池/已选的体育课程键集合，避免纯教务全校跨年级体育班淹没首屏 */
+  inPlanPeKeys?: ReadonlySet<string>;
+}
+
+/**
+ * 收集属于学生本人选课池/已选（非纯教务跨年级）的体育课程键，与 deriveTrainingPlanFromCatalog 口径严格一致。
+ */
+export function collectInPlanPeCourseKeys(
+  courses: ReadonlyArray<Pick<CourseClass, 'classType' | 'dataSource' | 'isPreselected' | 'courseKey'>>,
+): Set<string> {
+  const keys = new Set<string>();
+  for (const c of courses) {
+    if (c.classType === 'TYKC' && c.courseKey && (c.dataSource !== 'jwxt' || c.isPreselected)) {
+      keys.add(c.courseKey);
+    }
+  }
+  return keys;
+}
+
 export function matchesCoursePoolFilter(
-  course: Pick<CourseClass, 'classType' | 'isPreselected'>,
+  course: Pick<CourseClass, 'classType' | 'isPreselected'> &
+    Partial<Pick<CourseClass, 'courseKey' | 'dataSource'>>,
   filter: CoursePoolFilter,
+  options?: CoursePoolFilterOptions,
 ): boolean {
   if (filter === 'ALL') return true;
-  if (filter === 'IN_PLAN') return course.classType === 'TJKC' || course.classType === 'FANKC';
+  if (filter === 'IN_PLAN') {
+    if (course.classType === 'TJKC' || course.classType === 'FANKC') return true;
+    if (course.classType === 'TYKC') {
+      if (course.isPreselected) return true;
+      if (options?.inPlanPeKeys) {
+        return Boolean(course.courseKey && options.inPlanPeKeys.has(course.courseKey));
+      }
+      return course.dataSource !== 'jwxt';
+    }
+    return false;
+  }
   if (filter === 'PRESELECTED') return Boolean(course.isPreselected);
   return course.classType === filter;
 }
