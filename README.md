@@ -44,7 +44,10 @@
 
 ### 5. 衔接正式选课的多格式导出
 - **高清课表 PNG 图片**（2x Retina Canvas 渲染）
-- **标准日历 `.ics` 文件**（支持设置开学第一周周一日期与冬春/夏秋作息，兼容 Apple / Google 日历与 WakeUp 课程表）
+- **WakeUp 课程表双格式导出**：
+  - **`.wakeup_schedule`（Android 端完整导入）**：5 行标准 JSON 备份格式，自动写入西交冬春/夏秋 11 节作息时间表、开学第 1 周周一日期、学分、备注与课程配色
+  - **`.csv`（iOS / Android 全平台通用）**：严格遵循 WakeUp 官方 7 列标准表格模板（UTF-8 with BOM 防乱码、单双周与中文顿号间断周规范），可直接在 App 内「从 Excel / CSV 导入」
+- **标准日历 `.ics` 文件**（支持设置开学第一周周一日期与冬春/夏秋作息，兼容 Apple / Google / Outlook / 飞书等系统日历）
 
 ---
 
@@ -133,7 +136,7 @@ XJTU-ClasssSheduleMaster/
 │   ├── scheduleParser.ts      # XJTU 时间地点字符串 & teachingTimeList 解析器、周次位掩码
 │   ├── conflictEngine.ts      # 周次级精确冲突检测、跨校区紧邻预警、学分统计
 │   ├── autoScheduler.ts       # MRV + 位掩码剪枝的智能无冲突排课求解器
-│   ├── exporters.ts           # .ics 日历 / Course-Genius config.json / 快照校验导出
+│   ├── exporters.ts           # WakeUp (.wakeup_schedule / .csv) / .ics 日历 / Course-Genius config.json / 快照校验导出
 │   └── demoData.ts            # 西交三校区仿真演示数据集
 ├── server/                    # 本地只读 Express 代理后端 (127.0.0.1:18721)
 │   ├── http/cookieJar.ts      # 跨域重定向手动追踪 + 持久化 CookieJar

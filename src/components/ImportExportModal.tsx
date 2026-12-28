@@ -3,11 +3,13 @@ import {
   Calendar,
   Download,
   FileJson,
+  FileSpreadsheet,
   GitMerge,
   ImageDown,
   Rocket,
   RotateCcw,
   ShieldCheck,
+  Smartphone,
   Upload,
   X,
 } from 'lucide-react';
@@ -20,6 +22,8 @@ import type {
 import {
   exportToCourseGeniusConfig,
   exportToICS,
+  exportToWakeUpCSV,
+  exportToWakeUpSchedule,
   isCourseGeniusExportable,
   sanitizeFilename,
   sanitizeSnapshotForSharing,
@@ -80,7 +84,23 @@ export function ImportExportModal({
     .map((id) => courseMap.get(id))
     .filter((course): course is CourseClass => Boolean(course));
 
+  const scheduledClasses = activeClasses.filter((course) =>
+    course.sessions.some((session) => session.weeks.length > 0),
+  );
+  const unscheduledSkippedCount = activeClasses.length - scheduledClasses.length;
+  const skippedNotice =
+    unscheduledSkippedCount > 0
+      ? `（已跳过 ${unscheduledSkippedCount} 门未排固定节次的实践/实习课）`
+      : '';
+
   const handleExportICS = () => {
+    if (scheduledClasses.length === 0) {
+      setFeedback({
+        type: 'err',
+        text: '当前方案暂无已排定时间的课程可导出，请先排课或为未排节次课程补录上课时间',
+      });
+      return;
+    }
     const icsContent = exportToICS(
       activePlan.name,
       activeClasses,
@@ -91,7 +111,47 @@ export function ImportExportModal({
     downloadTextFile(filename, icsContent, 'text/calendar');
     setFeedback({
       type: 'ok',
-      text: `已导出「${filename}」，可直接导入系统日历或 WakeUp 课程表`,
+      text: `已导出「${filename}」${skippedNotice}，可直接导入 Apple / Google / Outlook / 飞书等系统日历`,
+    });
+  };
+
+  const handleExportWakeUpSchedule = () => {
+    if (scheduledClasses.length === 0) {
+      setFeedback({
+        type: 'err',
+        text: '当前方案暂无已排定时间的课程可导出，请先排课或为未排节次课程补录上课时间',
+      });
+      return;
+    }
+    const content = exportToWakeUpSchedule(
+      activePlan.name,
+      activeClasses,
+      workspace.termStartMonday,
+      workspace.season as SeasonSchedule,
+      { showWeekend: workspace.showWeekend },
+    );
+    const filename = `${sanitizeFilename(activePlan.name, 'schedule')}.wakeup_schedule`;
+    downloadTextFile(filename, content, 'application/octet-stream');
+    setFeedback({
+      type: 'ok',
+      text: `已导出「${filename}」${skippedNotice}（含西交${workspace.season === 'summer' ? '夏秋' : '冬春'}作息与开学日期），Android 端可用 WakeUp「从导出文件导入」或直接用 WakeUp 打开`,
+    });
+  };
+
+  const handleExportWakeUpCSV = () => {
+    if (scheduledClasses.length === 0) {
+      setFeedback({
+        type: 'err',
+        text: '当前方案暂无已排定时间的课程可导出，请先排课或为未排节次课程补录上课时间',
+      });
+      return;
+    }
+    const content = exportToWakeUpCSV(activeClasses);
+    const filename = `${sanitizeFilename(activePlan.name, 'schedule')}-wakeup.csv`;
+    downloadTextFile(filename, content, 'text/csv');
+    setFeedback({
+      type: 'ok',
+      text: `已导出「${filename}」${skippedNotice}，iOS / Android 端均可在 WakeUp 中选择「从 Excel / CSV 导入」`,
     });
   };
 
@@ -248,7 +308,7 @@ export function ImportExportModal({
           <div>
             <h2 className="text-base font-bold text-slate-900">导入与导出中心</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              导出高清课表图 / 系统日历 / 抢课配置，或保存与合并离线课程快照
+              导出高清课表图 / WakeUp 课表 / 系统日历 / 抢课配置，或保存与合并离线课程快照
             </p>
           </div>
           <button
@@ -302,21 +362,73 @@ export function ImportExportModal({
               </button>
             </div>
 
+            <div className="p-3 rounded-xl border border-slate-200/90 bg-slate-50/70 flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 text-[11px] text-slate-700">
+                <span className="font-semibold">第 1 周周一日期：</span>
+                <input
+                  type="date"
+                  value={workspace.termStartMonday}
+                  onChange={(e) => onUpdateTermStartMonday(e.target.value)}
+                  className="px-2 py-0.5 bg-white border border-slate-200 rounded-md text-xs outline-none"
+                />
+              </div>
+              <span className="text-[11px] text-slate-500">
+                当前作息：
+                <strong className="text-slate-700">
+                  {workspace.season === 'summer' ? '夏秋 (下午 14:30)' : '冬春 (下午 14:00)'}
+                </strong>
+                · 同时用于 WakeUp 与 .ics
+              </span>
+            </div>
+
+            <div className="p-3.5 rounded-xl border border-teal-200/80 bg-teal-50/40 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
+                  <Smartphone className="w-4 h-4 text-teal-600" />
+                  <span>导入 WakeUp 课程表</span>
+                </div>
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-teal-100/80 text-teal-800">
+                  Android / iOS 专属兼容
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600 leading-relaxed">
+                WakeUp 课程表不支持 .ics 导入：Android 推荐导出{' '}
+                <code className="px-1 py-0.2 rounded bg-white/80 text-teal-800 font-semibold">
+                  .wakeup_schedule
+                </code>
+                （自动写入西交 11 节作息表、开学日期与学分配色）；iOS 与全平台通用可导出{' '}
+                <code className="px-1 py-0.2 rounded bg-white/80 text-teal-800 font-semibold">
+                  .csv
+                </code>
+                ，在 App 内选择「从 Excel / CSV 导入」。
+              </p>
+              <div className="grid sm:grid-cols-2 gap-2">
+                <button
+                  onClick={handleExportWakeUpSchedule}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold transition cursor-pointer"
+                >
+                  <Smartphone className="w-3.5 h-3.5" />
+                  <span>下载 .wakeup_schedule (安卓完整版)</span>
+                </button>
+                <button
+                  onClick={handleExportWakeUpCSV}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-white hover:bg-teal-50 border border-teal-300 text-teal-800 text-xs font-semibold transition cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>下载 .csv (iOS / 安卓通用)</span>
+                </button>
+              </div>
+            </div>
+
             <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60 flex items-center justify-between gap-3 flex-wrap">
               <div>
                 <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
                   <Calendar className="w-4 h-4 text-emerald-600" />
                   <span>导出标准日历 (.ics)</span>
                 </div>
-                <div className="flex items-center gap-2 mt-1.5 text-[11px] text-slate-600">
-                  <span>第 1 周周一日期：</span>
-                  <input
-                    type="date"
-                    value={workspace.termStartMonday}
-                    onChange={(e) => onUpdateTermStartMonday(e.target.value)}
-                    className="px-2 py-0.5 bg-white border border-slate-200 rounded-md text-xs outline-none"
-                  />
-                </div>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  兼容 Apple 日历 / Google 日历 / Outlook / 飞书等系统日历（不支持直接导入 WakeUp）
+                </p>
               </div>
               <button
                 onClick={handleExportICS}

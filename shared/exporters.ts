@@ -18,6 +18,7 @@ import {
   DAYS_PER_WEEK,
   DEFAULT_TERM_START_MONDAY,
   MAX_SUPPORTED_WEEK,
+  MAX_TIMETABLE_VIEW_WEEK,
   PERIODS_PER_DAY,
   VALID_COURSE_NATURES,
   VALID_COURSE_POOLS,
@@ -48,6 +49,42 @@ const MAX_ICS_IDENTIFIER_LENGTH = 120;
 const MAX_FILENAME_LENGTH = 80;
 const DEFAULT_FALLBACK_START_TIME = '08:00';
 const DEFAULT_FALLBACK_END_TIME = '09:50';
+
+const WAKEUP_TIME_TABLE_ID = 1;
+const WAKEUP_TABLE_ID = 1;
+const WAKEUP_TOTAL_TIME_NODES = 30;
+const WAKEUP_COURSE_LEN_MINUTES = 50;
+const WAKEUP_BREAK_LEN_MINUTES = 10;
+const WAKEUP_CSV_HEADER = '课程名称,星期,开始节数,结束节数,老师,地点,周数';
+const WAKEUP_COURSE_COLORS = [
+  '#ff2563eb',
+  '#ff0d9488',
+  '#ffd97706',
+  '#ff7c3aed',
+  '#ffdb2777',
+  '#ff0284c7',
+  '#ffdc2626',
+  '#ff4f46e5',
+  '#ff059669',
+  '#ffea580c',
+  '#ff9333ea',
+  '#ffe11d48',
+  '#ff0891b2',
+  '#ff65a30d',
+  '#ff475569',
+  '#ffc026d3',
+] as const;
+
+export interface WakeUpWeekSpan {
+  startWeek: number;
+  endWeek: number;
+  /** WakeUp 周次类型：0 = 每周，1 = 单周，2 = 双周 */
+  type: 0 | 1 | 2;
+}
+
+export interface WakeUpScheduleOptions {
+  showWeekend?: boolean;
+}
 
 const MAX_CREDIT_VALUE = 30;
 const MAX_HOURS_VALUE = 500;
@@ -129,8 +166,353 @@ function formatICSDateTime(date: Date, hhmm: string): string {
   return `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}T${pad2(hour)}${pad2(minute)}00`;
 }
 
+function normalizeIsoDate(raw: string, fallback = DEFAULT_TERM_START_MONDAY): string {
+  const match = String(raw || '')
+    .trim()
+    .match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (!match) return fallback;
+  const year = parseInt(match[1], 10);
+  const month = parseInt(match[2], 10);
+  const day = parseInt(match[3], 10);
+  const probe = new Date(year, month - 1, day);
+  if (
+    probe.getFullYear() !== year ||
+    probe.getMonth() !== month - 1 ||
+    probe.getDate() !== day
+  ) {
+    return fallback;
+  }
+  return `${year}-${pad2(month)}-${pad2(day)}`;
+}
+
+function sanitizeSingleLineText(text: string): string {
+  return text
+    .replace(/[\r\n\t\x00-\x1F]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function formatCourseLocation(campusName: string, location: string): string {
+  const cleanCampus = sanitizeSingleLineText(campusName || '');
+  const cleanLocation = sanitizeSingleLineText(location || '');
+  if (!cleanLocation) return cleanCampus;
+  if (!cleanCampus || cleanLocation.includes(cleanCampus)) return cleanLocation;
+  return `${cleanCampus} ${cleanLocation}`;
+}
+
+function sanitizeWakeUpCsvCell(
+  text: string,
+  fallback: string,
+  commaReplacement = '，',
+): string {
+  const cleaned = sanitizeSingleLineText(text)
+    .replace(/\s*,\s*/g, commaReplacement)
+    .replace(/"/g, '”')
+    .replace(/^[=+@]+/, '')
+    .trim();
+  return cleaned || fallback;
+}
+
 /**
- * 导出为标准 RFC 5545 iCalendar (.ics) 文本，兼容系统日历与 WakeUp 课程表。
+ * 将任意升序周次数组压缩为 WakeUp 兼容的连续/单双周区间段（与原周次集合严格等价）。
+ */
+export function splitWeeksIntoWakeUpSpans(weeks: readonly number[]): WakeUpWeekSpan[] {
+  const sorted = Array.from(
+    new Set(
+      weeks
+        .map((week) => Number(week))
+        .filter((week) => Number.isInteger(week) && week >= 1 && week <= MAX_SUPPORTED_WEEK),
+    ),
+  ).sort((a, b) => a - b);
+
+  const spans: WakeUpWeekSpan[] = [];
+  let i = 0;
+  while (i < sorted.length) {
+    let run1 = 1;
+    while (i + run1 < sorted.length && sorted[i + run1] === sorted[i + run1 - 1] + 1) {
+      run1++;
+    }
+    if (run1 >= 2) {
+      spans.push({
+        startWeek: sorted[i],
+        endWeek: sorted[i + run1 - 1],
+        type: 0,
+      });
+      i += run1;
+      continue;
+    }
+
+    let run2 = 1;
+    while (i + run2 < sorted.length && sorted[i + run2] === sorted[i + run2 - 1] + 2) {
+      run2++;
+    }
+    // 仅两周步长为 2 且末周紧邻连续段（如 [1,3,4,5]）时，先拆出首周让后续合并为 3-5
+    if (
+      run2 >= 2 &&
+      !(run2 === 2 && i + 2 < sorted.length && sorted[i + 2] === sorted[i + 1] + 1)
+    ) {
+      spans.push({
+        startWeek: sorted[i],
+        endWeek: sorted[i + run2 - 1],
+        type: sorted[i] % 2 === 1 ? 1 : 2,
+      });
+      i += run2;
+      continue;
+    }
+
+    spans.push({
+      startWeek: sorted[i],
+      endWeek: sorted[i],
+      type: 0,
+    });
+    i += 1;
+  }
+
+  return spans;
+}
+
+/**
+ * 将周次数组格式化为 WakeUp 官方 CSV 模板语法（中文顿号分隔、单双周后缀、单周纯数字）。
+ */
+export function formatWakeUpCsvWeeks(weeks: readonly number[]): string {
+  const spans = splitWeeksIntoWakeUpSpans(weeks);
+  return spans
+    .map((span) => {
+      if (span.startWeek === span.endWeek) return String(span.startWeek);
+      const suffix = span.type === 1 ? '单' : span.type === 2 ? '双' : '';
+      return `${span.startWeek}-${span.endWeek}${suffix}`;
+    })
+    .join('、');
+}
+
+/**
+ * 导出为 WakeUp 课程表 6.x 原生 `.wakeup_schedule` 备份/导入格式（5 行换行分隔 JSON）。
+ * 完整包含西交冬春/夏秋 11 节作息时间表、开学第一周周一日期、颜色、学分与课程明细，适用于 Android 端直接导入。
+ */
+export function exportToWakeUpSchedule(
+  planName: string,
+  classes: CourseClass[],
+  termStartMonday: string,
+  season: SeasonSchedule = 'winter',
+  options?: WakeUpScheduleOptions,
+): string {
+  const bell = XJTU_BELL_SCHEDULE[season];
+  const startDate = normalizeIsoDate(termStartMonday, DEFAULT_TERM_START_MONDAY);
+  const tableName = sanitizeSingleLineText(planName) || '仙交课表';
+
+  const timeTableBean = {
+    courseLen: WAKEUP_COURSE_LEN_MINUTES,
+    id: WAKEUP_TIME_TABLE_ID,
+    name: season === 'summer' ? '西交夏秋作息' : '西交冬春作息',
+    sameBreakLen: false,
+    sameLen: true,
+    theBreakLen: WAKEUP_BREAK_LEN_MINUTES,
+  };
+
+  const timeDetailBeans = Array.from({ length: WAKEUP_TOTAL_TIME_NODES }, (_, idx) => {
+    const node = idx + 1;
+    const slot = bell[idx];
+    return {
+      endTime: slot?.end ?? '00:00',
+      node,
+      startTime: slot?.start ?? '00:00',
+      timeTable: WAKEUP_TIME_TABLE_ID,
+    };
+  });
+
+  const courseBaseBeans: Array<{
+    color: string;
+    courseName: string;
+    credit: number;
+    id: number;
+    note: string;
+    tableId: number;
+  }> = [];
+
+  const courseDetailBeans: Array<{
+    day: number;
+    endTime: string;
+    endWeek: number;
+    id: number;
+    level: number;
+    ownTime: boolean;
+    room: string;
+    startNode: number;
+    startTime: string;
+    startWeek: number;
+    step: number;
+    tableId: number;
+    teacher: string;
+    type: 0 | 1 | 2;
+  }> = [];
+
+  let nextCourseId = 1;
+  let maxWeekFound = MAX_TIMETABLE_VIEW_WEEK;
+  let maxEndPeriodFound = PERIODS_PER_DAY;
+  let hasSaturday = false;
+  let hasSunday = false;
+
+  for (const course of classes) {
+    const teacher = sanitizeSingleLineText(course.teacherName || '');
+    const pendingDetails: typeof courseDetailBeans = [];
+
+    for (const session of course.sessions) {
+      if (
+        !Number.isInteger(session.dayOfWeek) ||
+        session.dayOfWeek < 1 ||
+        session.dayOfWeek > DAYS_PER_WEEK ||
+        !Number.isInteger(session.startPeriod) ||
+        session.startPeriod < 1 ||
+        session.startPeriod > WAKEUP_TOTAL_TIME_NODES
+      ) {
+        continue;
+      }
+
+      const endPeriod = Number.isInteger(session.endPeriod)
+        ? Math.max(session.startPeriod, Math.min(WAKEUP_TOTAL_TIME_NODES, session.endPeriod))
+        : session.startPeriod;
+      const spans = splitWeeksIntoWakeUpSpans(session.weeks);
+      if (spans.length === 0) continue;
+
+      const room = formatCourseLocation(course.campusName, session.location);
+      if (session.dayOfWeek === 6) hasSaturday = true;
+      if (session.dayOfWeek === 7) hasSunday = true;
+      if (endPeriod > maxEndPeriodFound) maxEndPeriodFound = endPeriod;
+
+      for (const span of spans) {
+        if (span.endWeek > maxWeekFound) maxWeekFound = span.endWeek;
+        pendingDetails.push({
+          day: session.dayOfWeek,
+          endTime: '',
+          endWeek: span.endWeek,
+          id: nextCourseId,
+          level: 0,
+          ownTime: false,
+          room,
+          startNode: session.startPeriod,
+          startTime: '',
+          startWeek: span.startWeek,
+          step: endPeriod - session.startPeriod + 1,
+          tableId: WAKEUP_TABLE_ID,
+          teacher,
+          type: span.type,
+        });
+      }
+    }
+
+    if (pendingDetails.length === 0) continue;
+
+    const note = sanitizeSingleLineText(
+      [
+        course.courseNumber,
+        course.courseTypeName || course.classType,
+        course.teachingClassId,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+    );
+
+    courseBaseBeans.push({
+      color: WAKEUP_COURSE_COLORS[(nextCourseId - 1) % WAKEUP_COURSE_COLORS.length],
+      courseName: sanitizeSingleLineText(course.courseName) || '未命名课程',
+      credit: Number.isFinite(course.credit) ? course.credit : 0,
+      id: nextCourseId,
+      note,
+      tableId: WAKEUP_TABLE_ID,
+    });
+    courseDetailBeans.push(...pendingDetails);
+    nextCourseId++;
+  }
+
+  const tableBean = {
+    background: '',
+    courseTextColor: -1,
+    id: WAKEUP_TABLE_ID,
+    itemAlpha: 60,
+    itemHeight: 64,
+    itemTextSize: 12,
+    maxWeek: Math.min(MAX_SUPPORTED_WEEK, Math.max(MAX_TIMETABLE_VIEW_WEEK, maxWeekFound)),
+    nodes: Math.min(WAKEUP_TOTAL_TIME_NODES, Math.max(PERIODS_PER_DAY, maxEndPeriodFound)),
+    showOtherWeekCourse: true,
+    showSat: Boolean(options?.showWeekend || hasSaturday),
+    showSun: Boolean(options?.showWeekend || hasSunday),
+    showTime: true,
+    startDate,
+    strokeColor: -2130706433,
+    sundayFirst: false,
+    tableName,
+    textColor: -16777216,
+    timeTable: WAKEUP_TIME_TABLE_ID,
+    type: 0,
+    widgetCourseTextColor: -1,
+    widgetItemAlpha: 60,
+    widgetItemHeight: 64,
+    widgetItemTextSize: 12,
+    widgetStrokeColor: -2130706433,
+    widgetTextColor: -16777216,
+  };
+
+  return [
+    JSON.stringify(timeTableBean),
+    JSON.stringify(timeDetailBeans),
+    JSON.stringify(tableBean),
+    JSON.stringify(courseBaseBeans),
+    JSON.stringify(courseDetailBeans),
+  ].join('\n');
+}
+
+/**
+ * 导出为 WakeUp 课程表官方 7 列 CSV 表格导入格式（UTF-8 with BOM），兼容 Android 与 iOS 端「从 Excel / CSV 导入」。
+ */
+export function exportToWakeUpCSV(classes: CourseClass[]): string {
+  const rows: string[] = [WAKEUP_CSV_HEADER];
+
+  for (const course of classes) {
+    const courseName = sanitizeWakeUpCsvCell(course.courseName, '未命名课程');
+    const teacher = sanitizeWakeUpCsvCell(course.teacherName, '无', '、');
+
+    for (const session of course.sessions) {
+      if (
+        !Number.isInteger(session.dayOfWeek) ||
+        session.dayOfWeek < 1 ||
+        session.dayOfWeek > DAYS_PER_WEEK ||
+        !Number.isInteger(session.startPeriod) ||
+        session.startPeriod < 1 ||
+        session.startPeriod > WAKEUP_TOTAL_TIME_NODES
+      ) {
+        continue;
+      }
+
+      const endPeriod = Number.isInteger(session.endPeriod)
+        ? Math.max(session.startPeriod, Math.min(WAKEUP_TOTAL_TIME_NODES, session.endPeriod))
+        : session.startPeriod;
+      const weekStr = formatWakeUpCsvWeeks(session.weeks);
+      if (!weekStr) continue;
+
+      const location = sanitizeWakeUpCsvCell(
+        formatCourseLocation(course.campusName, session.location),
+        '无',
+      );
+
+      rows.push(
+        [
+          courseName,
+          String(session.dayOfWeek),
+          String(session.startPeriod),
+          String(endPeriod),
+          teacher,
+          location,
+          weekStr,
+        ].join(','),
+      );
+    }
+  }
+
+  return `\uFEFF${rows.join('\r\n')}`;
+}
+
+/**
+ * 导出为标准 RFC 5545 iCalendar (.ics) 文本，兼容 Apple / Google / Outlook / 飞书等系统日历。
  */
 export function exportToICS(
   planName: string,
@@ -139,9 +521,9 @@ export function exportToICS(
   season: SeasonSchedule = 'winter',
 ): string {
   const bell = XJTU_BELL_SCHEDULE[season];
-  const [defaultYear, defaultMonth, defaultDay] = DEFAULT_TERM_START_MONDAY.split('-').map(Number);
-  const [year, month, day] = termStartMonday.split('-').map((part) => parseInt(part, 10));
-  const baseMonday = new Date(year || defaultYear, (month || defaultMonth) - 1, day || defaultDay);
+  const normalizedStart = normalizeIsoDate(termStartMonday, DEFAULT_TERM_START_MONDAY);
+  const [year, month, day] = normalizedStart.split('-').map((part) => parseInt(part, 10));
+  const baseMonday = new Date(year, month - 1, day);
   const nowStamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
 
   const lines: string[] = [
@@ -194,7 +576,7 @@ export function exportToICS(
           `DTSTART;TZID=Asia/Shanghai:${formatICSDateTime(eventDate, startTime)}`,
           `DTEND;TZID=Asia/Shanghai:${formatICSDateTime(eventDate, endTime)}`,
           `SUMMARY:${escapeICS(course.courseName)}`,
-          `LOCATION:${escapeICS([course.campusName, session.location].filter(Boolean).join(' '))}`,
+          `LOCATION:${escapeICS(formatCourseLocation(course.campusName, session.location))}`,
           `DESCRIPTION:${escapeICS(description)}`,
           'END:VEVENT',
         );
