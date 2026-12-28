@@ -165,7 +165,8 @@ export function createLocalSecurityMiddleware(options: LocalSecurityOptions = {}
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
 
-    const isApi = req.path === '/api' || req.path.startsWith('/api/');
+    const apiPath = req.path.toLowerCase();
+    const isApi = apiPath === '/api' || apiPath.startsWith('/api/');
     if (isApi) {
       res.setHeader('Cache-Control', 'no-store, max-age=0');
       res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
@@ -237,7 +238,7 @@ export function createLocalSecurityMiddleware(options: LocalSecurityOptions = {}
 
       const method = req.method.toUpperCase();
       const isPublicHealthCheck =
-        (method === 'GET' || method === 'HEAD') && req.path === '/api/health';
+        (method === 'GET' || method === 'HEAD') && apiPath === '/api/health';
 
       if (!isPublicHealthCheck) {
         const customHeader = req.headers['x-xjtu-planner'];
