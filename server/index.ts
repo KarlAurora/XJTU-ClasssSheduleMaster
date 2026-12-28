@@ -140,7 +140,10 @@ export function createApp(options: CreateAppOptions = {}) {
       res.status(400).json({ error: 'NetID / 学号与密码不能为空' });
       return;
     }
-    const result = await cas.login(account, password, captcha, target);
+    const epoch = cas.currentEpoch;
+    const login = cas.login(account, password, captcha, target);
+    if (cas.currentEpoch !== epoch) jwxt.clearCache();
+    const result = await login;
     res.json(result);
   });
 

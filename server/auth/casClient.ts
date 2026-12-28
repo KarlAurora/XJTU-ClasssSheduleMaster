@@ -583,6 +583,10 @@ export class XjtuCasSession {
       this.clearInFlightLocks();
       this.http.reset();
       this.token = '';
+      this.studentCode = '';
+      this.campus = '';
+      this.batchCode = '';
+      this.batchType = '';
       this.jwxtLoggedIn = false;
       this.jwxtNeedsSafetyVerify = false;
       this.lastXkfwAliveAt = 0;
