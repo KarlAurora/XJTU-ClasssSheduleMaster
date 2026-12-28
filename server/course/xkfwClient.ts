@@ -1,9 +1,10 @@
-import type {
-  BatchInfo,
-  CampusInfo,
-  CatalogSnapshot,
-  CourseClass,
-  CoursePoolType,
+import {
+  COURSE_POOL_META,
+  type BatchInfo,
+  type CampusInfo,
+  type CatalogSnapshot,
+  type CourseClass,
+  type CoursePoolType,
 } from '../../shared/types.js';
 import {
   buildNormalizedCourseKey,
@@ -1161,8 +1162,10 @@ export class XkfwReadOnlyClient {
         : [{ endpoint: cfg.endpoint, isPublicCourse: cfg.isPublicCourse, isMajor: '1' }];
 
     let lastErr: unknown = null;
+    let primaryErr: unknown = null;
     let hadSuccessfulAttempt = false;
-    for (const attempt of attempts) {
+    for (let idx = 0; idx < attempts.length; idx++) {
+      const attempt = attempts[idx];
       try {
         const list = await this.fetchEndpointPages(classType, campus, opEpoch, attempt);
         hadSuccessfulAttempt = true;
@@ -1172,11 +1175,17 @@ export class XkfwReadOnlyClient {
       } catch (err) {
         if (this.cas.currentEpoch !== opEpoch) throw err;
         lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const isNotDeployedEndpoint = /HTTP (404|405)\b/.test(msg);
+        if (idx === 0 || (!isNotDeployedEndpoint && attempt.endpoint !== 'sportCourse.do')) {
+          primaryErr = primaryErr ?? err;
+        }
         if (attempts.length === 1) throw err;
       }
     }
 
-    if (lastErr && !hadSuccessfulAttempt) throw lastErr;
+    if (!hadSuccessfulAttempt && lastErr) throw lastErr;
+    if (primaryErr) throw primaryErr;
     return [];
   }
 
@@ -1236,17 +1245,23 @@ export class XkfwReadOnlyClient {
         }
       }
 
-      // 已选课查询失败时不能构造一个虚假的空已选列表。
-      const selectedList = await this.querySelected();
-      const poolResults = await mapWithConcurrency(tasks, UPSTREAM_CONCURRENCY, async ({ campus, pool }) => {
-        try {
-          return await this.queryPool(pool, campus, '', true);
-        } catch {
-          // 未开放或查询失败的课程池允许跳过，但须告知用户数据不完整。
-          warnings.push(`${this.getCampusMap().get(campus) || campus} · ${pool}`);
-          return [] as CourseClass[];
-        }
-      });
+      // 已选课与各课程池保持并行拉取以维持同步性能；已选课失败直接中止，不得构造虚假空已选列表。
+      const [selectedList, poolResults] = await Promise.all([
+        this.querySelected(),
+        mapWithConcurrency(tasks, UPSTREAM_CONCURRENCY, async ({ campus, pool }) => {
+          try {
+            return await this.queryPool(pool, campus, '', true);
+          } catch {
+            // 未开放或查询失败的课程池允许跳过，但须告知用户数据不完整。
+            const campusLabel = this.getCampusMap().get(campus) || campus;
+            const poolLabel = COURSE_POOL_META[pool]?.label;
+            warnings.push(
+              `${campusLabel} · ${poolLabel ? `${poolLabel}(${pool})` : pool}`,
+            );
+            return [] as CourseClass[];
+          }
+        }),
+      ]);
 
       if (this.cas.currentEpoch !== opEpoch) {
         throw new Error('会话已重置，同步已取消');

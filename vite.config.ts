@@ -5,6 +5,9 @@ import path from 'node:path';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  worker: {
+    format: 'es',
+  },
   resolve: {
     alias: {
       '@shared': path.resolve(__dirname, 'shared'),

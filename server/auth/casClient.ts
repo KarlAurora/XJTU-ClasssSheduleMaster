@@ -576,7 +576,10 @@ export class XjtuCasSession {
     captcha = '',
     target: LoginTarget = 'xkfw',
   ): Promise<LoginOutcome> {
-    const isCaptchaRetry = Boolean(captcha && this.captchaCASURL);
+    const trimmedAccount = account.trim();
+    const isCaptchaRetry = Boolean(
+      captcha && this.captchaCASURL && trimmedAccount === this.account,
+    );
     if (!isCaptchaRetry) {
       // 新登录会话：递增代际号并中止任何残留飞行请求，重置 cookie jar 与失败计数
       this.epoch++;
@@ -596,7 +599,7 @@ export class XjtuCasSession {
     }
     const opEpoch = this.epoch;
 
-    this.account = account.trim();
+    this.account = trimmedAccount;
     // 最小化内存暴露：默认不缓存明文密码，仅在 detectMFA 确认进入标准 MFA 流程时短暂暂存
     this.clearPendingPassword();
     this.loginTarget = target;
@@ -846,10 +849,20 @@ export class XjtuCasSession {
       const outcome = verifiedMFA.flow === 'sec'
         ? await this.finishSafetyVerifyLogin(opEpoch)
         : await this.completeMFALogin(opEpoch);
-      if (this.epoch === opEpoch && this.currentMFA === verifiedMFA) this.currentMFA = null;
+      if (this.epoch === opEpoch && this.currentMFA === verifiedMFA) {
+        this.currentMFA = null;
+        if (this.pendingMFAState === verifiedMFA.state) {
+          this.pendingMFAState = '';
+        }
+      }
       return outcome;
     } catch (err) {
-      if (this.epoch === opEpoch && this.currentMFA === verifiedMFA) this.currentMFA = null;
+      if (this.epoch === opEpoch && this.currentMFA === verifiedMFA) {
+        this.currentMFA = null;
+        if (this.pendingMFAState === verifiedMFA.state) {
+          this.pendingMFAState = '';
+        }
+      }
       return { error: `MFA 验证通过但完成登录失败：${sanitizeErrorMessage(err)}` };
     }
   }

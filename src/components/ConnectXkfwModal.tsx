@@ -514,7 +514,17 @@ export function ConnectXkfwModal({
         jwxtTermCode: jwxtTermCode || undefined,
       });
       if (res.snapshot.courses.length === 0) {
-        setError('同步完成但未拉取到任何课程（当前轮次可能尚未发布排课数据）');
+        if (res.syncWarnings?.length) {
+          setError(
+            `同步未获取到课程，以下课程池查询失败：${res.syncWarnings.join('、')}${res.jwxtWarning ? `；${res.jwxtWarning}` : ''}`,
+          );
+        } else {
+          setError(
+            res.jwxtWarning
+              ? `同步完成但未拉取到任何课程；${res.jwxtWarning}`
+              : '同步完成但未拉取到任何课程（当前轮次可能尚未发布排课数据）',
+          );
+        }
         return;
       }
       onCatalogSynced(res.snapshot, res);

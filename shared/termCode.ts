@@ -4,11 +4,21 @@ import type { TermOption } from './types.js';
 export function extractBatchTermCodes(batchName: string, batchCode: string): string[] {
   const candidates: string[] = [];
 
-  // 1) 从名称提取如 "2025-2026学年第二学期" 或 "2026-2027-1"
-  const mFull = batchName.match(/(20\d{2})\s*[-–]\s*(20\d{2}).*?(第?([一二三四1234])学期|-([1234]))/);
+  // 1) 从名称提取如 "2025-2026学年第二学期"、"2025-2026学年春季学期" 或 "2026-2027-1"
+  const mFull = batchName.match(
+    /(20\d{2})\s*[-–]\s*(20\d{2}).*?(?:第?([一二三四1234])学期|-([1234])|([秋春夏])季?(?:小学期|学期)|小学期)/,
+  );
   if (mFull) {
-    const semMap: Record<string, string> = { 一: '1', 二: '2', 三: '3', 四: '4' };
-    const rawSem = mFull[4] || mFull[5] || '';
+    const semMap: Record<string, string> = {
+      一: '1',
+      二: '2',
+      三: '3',
+      四: '4',
+      秋: '1',
+      春: '2',
+      夏: '3',
+    };
+    const rawSem = mFull[3] || mFull[4] || mFull[5] || (mFull[0].includes('小学期') ? '3' : '');
     const sem = semMap[rawSem] || rawSem;
     if (sem) candidates.push(`${mFull[1]}-${mFull[2]}-${sem}`);
   }

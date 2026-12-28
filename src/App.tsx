@@ -629,9 +629,17 @@ export default function App() {
                 ? '跨专业跨选（教务全校课表）'
                 : cls.courseTypeName,
       };
+      const defaultVolunteerRank = normalizedCls.isPreselected ? '' : '1';
       const current = workspaceRef.current;
       const currentPlan = current.plans.find((p) => p.id === current.activePlanId) ?? current.plans[0];
-      const selection = addToPlan ? addCourseSelection(currentPlan.selections, normalizedCls, courseMapRef.current) : null;
+      const selection = addToPlan
+        ? addCourseSelection(
+            currentPlan.selections,
+            normalizedCls,
+            courseMapRef.current,
+            defaultVolunteerRank,
+          )
+        : null;
       setWorkspace((prev) => {
         const alreadyInCross = prev.crossSelectCourses.some(
           (c) => c.teachingClassId === normalizedCls.teachingClassId,
@@ -656,15 +664,36 @@ export default function App() {
           ? prev.activePlanId
           : prev.plans[0]?.id;
 
+        let liveCourseMap = courseMapRef.current;
+        if (addToPlan) {
+          // 补充 prev 中刚新增但尚未提交到 courseMapRef 的跨选/自建课，避免连续快点同门课两班时误双选
+          const missingFromRef = [...prev.crossSelectCourses, ...prev.manualCourses].filter(
+            (c) => !liveCourseMap.has(c.teachingClassId),
+          );
+          if (missingFromRef.length > 0) {
+            liveCourseMap = new Map(liveCourseMap);
+            for (const c of missingFromRef) {
+              liveCourseMap.set(c.teachingClassId, c);
+            }
+          }
+        }
+
         const nextPlans = addToPlan
           ? prev.plans.map((p) => {
               if (p.id !== targetId) return p;
-              const result = addCourseSelection(p.selections, normalizedCls, courseMapRef.current);
-              return result.selections === p.selections ? p : {
-                ...p,
-                updatedAt: new Date().toISOString(),
-                selections: result.selections,
-              };
+              const result = addCourseSelection(
+                p.selections,
+                normalizedCls,
+                liveCourseMap,
+                defaultVolunteerRank,
+              );
+              return result.selections === p.selections
+                ? p
+                : {
+                    ...p,
+                    updatedAt: new Date().toISOString(),
+                    selections: result.selections,
+                  };
             })
           : prev.plans;
 
@@ -798,9 +827,7 @@ export default function App() {
           `已合并 ${snapshot.courses.length} 个教学班（选课系统 ${xkfwCount} + 方案内跨选补齐 ${jwxtAddedInPlanCount} + 跨专业补齐 ${jwxtAddedCrossCount}，补全信息 ${enrichedCount} 门）`,
         );
       } else {
-        showToast(meta?.jwxtWarning
-          ? `已同步 ${snapshot.courses.length} 个教学班；${meta.jwxtWarning}`
-          : `已同步 ${snapshot.courses.length} 个教学班（来自 ${snapshot.termLabel}）`);
+        showToast(`已同步 ${snapshot.courses.length} 个教学班（来自 ${snapshot.termLabel}）`);
       }
     },
     [showToast],

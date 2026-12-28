@@ -189,17 +189,32 @@ export async function exportTimetablePng(opts: PngExportOptions): Promise<void> 
 
       ctx.fillStyle = '#475569';
       ctx.font = '400 10.5px "PingFang SC", "Microsoft YaHei UI", sans-serif';
+      const maxMetaWidth = w - 14;
       if (item.course.teacherName && curY + 13 < y + h - 4) {
-        ctx.fillText(`${item.course.teacherName} · ${item.course.credit}学分`, x + 9, curY + 2);
-        curY += 15;
+        const teacherLine = wrapText(
+          ctx,
+          `${item.course.teacherName} · ${item.course.credit}学分`,
+          maxMetaWidth,
+          1,
+        )[0];
+        if (teacherLine) {
+          ctx.fillText(teacherLine, x + 9, curY + 2);
+          curY += 15;
+        }
       }
       if (item.location && curY + 13 < y + h - 4) {
-        ctx.fillText(item.location, x + 9, curY + 2);
-        curY += 15;
+        const locLine = wrapText(ctx, item.location, maxMetaWidth, 1)[0];
+        if (locLine) {
+          ctx.fillText(locLine, x + 9, curY + 2);
+          curY += 15;
+        }
       }
       if (curY + 12 < y + h - 4) {
         ctx.fillStyle = '#64748B';
-        ctx.fillText(`${item.weekText} · ${meta.shortLabel}`, x + 9, curY + 2);
+        const weekLine = wrapText(ctx, `${item.weekText} · ${meta.shortLabel}`, maxMetaWidth, 1)[0];
+        if (weekLine) {
+          ctx.fillText(weekLine, x + 9, curY + 2);
+        }
       }
       ctx.restore();
     }

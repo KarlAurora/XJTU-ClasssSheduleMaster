@@ -140,10 +140,7 @@ export function createApp(options: CreateAppOptions = {}) {
       res.status(400).json({ error: 'NetID / 学号与密码不能为空' });
       return;
     }
-    const epoch = cas.currentEpoch;
-    const login = cas.login(account, password, captcha, target);
-    if (cas.currentEpoch !== epoch) jwxt.clearCache();
-    const result = await login;
+    const result = await cas.login(account, password, captcha, target);
     res.json(result);
   });
 
@@ -549,7 +546,7 @@ export function createApp(options: CreateAppOptions = {}) {
         },
       }),
     );
-    app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
+    app.get(/^(?!\/api(?:\/|$)).*/i, (_req, res) => {
       res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });

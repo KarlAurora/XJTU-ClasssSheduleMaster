@@ -118,6 +118,15 @@ export function ImportExportModal({
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : '无法导出选课配置' });
       return;
     }
+    if (cfg.course.length === 0) {
+      setFeedback({
+        type: 'err',
+        text: skipped
+          ? `当前方案没有可导出的真实待选教学班（已跳过 ${skipped} 个自建、演示或缺少真实教学班号的课程）`
+          : '当前方案没有需要新增抢选的教学班（已有课程均为系统预置/已选或方案为空）',
+      });
+      return;
+    }
     downloadTextFile('config.json', JSON.stringify(cfg, null, 2));
     setFeedback({
       type: 'ok',

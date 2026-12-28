@@ -834,6 +834,7 @@ export class JwxtSchoolCourseClient {
   private cachedDepartments: DepartmentOption[] | null = null;
   private cachedCurrentTerm = '';
   private syncInFlight = false;
+  private cacheEpoch: number;
   private readyInFlight: { epoch: number; promise: Promise<number> } | null = null;
   private metadataInFlight: {
     epoch: number;
@@ -846,7 +847,15 @@ export class JwxtSchoolCourseClient {
     }>;
   } | null = null;
 
-  constructor(private readonly cas: XjtuCasSession) {}
+  constructor(private readonly cas: XjtuCasSession) {
+    this.cacheEpoch = cas.currentEpoch;
+  }
+
+  private ensureCacheEpoch(): void {
+    if (this.cacheEpoch === this.cas.currentEpoch) return;
+    this.cacheEpoch = this.cas.currentEpoch;
+    this.clearCache();
+  }
 
   public isSyncInFlight(): boolean {
     return this.syncInFlight;
@@ -862,6 +871,7 @@ export class JwxtSchoolCourseClient {
   }
 
   private async ensureReady(): Promise<number> {
+    this.ensureCacheEpoch();
     const startEpoch = this.cas.currentEpoch;
     if (this.readyInFlight && this.readyInFlight.epoch === startEpoch) {
       return this.readyInFlight.promise;
@@ -1181,13 +1191,23 @@ export class JwxtSchoolCourseClient {
         const batchPages: number[] = [];
         for (let k = p; k < p + 3 && k <= totalPages; k++) batchPages.push(k);
         const settled = await Promise.allSettled(
-          batchPages.map((pg) =>
-            this.queryCoursePageRaw(
-              { ...baseParams, page: pg },
-              opEpoch,
-              prebuiltQuerySetting,
-            ),
-          ),
+          batchPages.map(async (pg) => {
+            try {
+              return await this.queryCoursePageRaw(
+                { ...baseParams, page: pg },
+                opEpoch,
+                prebuiltQuerySetting,
+              );
+            } catch (firstErr) {
+              if (this.cas.currentEpoch !== opEpoch) throw firstErr;
+              // 单页偶发网络抖动时重试一次，避免长分页同步被单次瞬时失败整批中断
+              return await this.queryCoursePageRaw(
+                { ...baseParams, page: pg },
+                opEpoch,
+                prebuiltQuerySetting,
+              );
+            }
+          }),
         );
         for (const s of settled) {
           if (s.status !== 'fulfilled') throw s.reason;

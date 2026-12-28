@@ -120,11 +120,18 @@ export function AutoSchedulerModal({
     setSolving(false);
   }, [open, initialCourseKeys, lockedKeys, groups, inStudentPlanPeKeys]);
 
-  // Terminate a running search when the modal closes or its inputs change.
+  // Terminate a running search when the modal closes or its inputs change,
+  // while keeping previously computed recommendations visible until re-run or modal reopen.
   useEffect(() => {
+    if (workerRef.current) {
+      workerRef.current.terminate();
+      workerRef.current = null;
+    }
     setSolving(false);
-    setResult(null);
     setSolveError('');
+    if (!open) {
+      setResult(null);
+    }
     return () => {
       workerRef.current?.terminate();
       workerRef.current = null;
@@ -478,10 +485,16 @@ export function AutoSchedulerModal({
               <div className="p-5 rounded-xl bg-rose-50 border border-rose-200 space-y-2.5">
                 <div className="flex items-center gap-2 text-sm font-bold text-rose-800">
                   <AlertTriangle className="w-5 h-5 text-rose-600" />
-                  <span>未找到完全无冲突的排课组合</span>
+                  <span>
+                    {result.truncated && !result.conflictPairs?.length
+                      ? '已达搜索上限，尚未找到无冲突方案'
+                      : '未找到完全无冲突的排课组合'}
+                  </span>
                 </div>
                 <p className="text-xs text-rose-700 leading-relaxed">
-                  {result.unsolvableReason}
+                  {result.truncated && !result.conflictPairs?.length
+                    ? '搜索空间较大已达安全节点上限，可先减少部分候选课程或放宽条件后重试。'
+                    : result.unsolvableReason}
                 </p>
                 {result.conflictPairs && result.conflictPairs.length > 0 && (
                   <div className="pt-1 space-y-1">
