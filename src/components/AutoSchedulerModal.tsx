@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -20,7 +20,7 @@ import {
   type SchedulerSolution,
 } from '@shared/types';
 import { formatPeGroupName, resolveCourseNature } from '@shared/courseClassification';
-import { solveSchedules } from '@shared/autoScheduler';
+import type { SchedulerRequest, SchedulerResponse } from '../lib/scheduler.worker';
 
 interface AutoSchedulerModalProps {
   open: boolean;
@@ -55,6 +55,8 @@ export function AutoSchedulerModal({
   });
   const [result, setResult] = useState<SchedulerResult | null>(null);
   const [solving, setSolving] = useState(false);
+  const [solveError, setSolveError] = useState('');
+  const workerRef = useRef<Worker | null>(null);
 
   const lockedKeys = useMemo(
     () => new Set(lockedClasses.map((c) => c.courseKey)),
@@ -118,6 +120,17 @@ export function AutoSchedulerModal({
     setSolving(false);
   }, [open, initialCourseKeys, lockedKeys, groups, inStudentPlanPeKeys]);
 
+  // Terminate a running search when the modal closes or its inputs change.
+  useEffect(() => {
+    setSolving(false);
+    setResult(null);
+    setSolveError('');
+    return () => {
+      workerRef.current?.terminate();
+      workerRef.current = null;
+    };
+  }, [open, groups, lockedClasses, selectedKeys, prefs]);
+
   if (!open) return null;
 
   const toggleKey = (key: string) => {
@@ -130,20 +143,41 @@ export function AutoSchedulerModal({
   };
 
   const handleSolve = () => {
-    if (solving) return;
+    if (workerRef.current) return;
     const targetGroups = groups.filter((g) => selectedKeys.has(g.courseKey));
     setSolving(true);
-    // 让出一帧渲染加载状态后再执行回溯搜索，避免高分支组合计算期间按钮无反馈
-    requestAnimationFrame(() => {
-      setTimeout(() => {
-        try {
-          const solved = solveSchedules(lockedClasses, targetGroups, prefs);
-          setResult(solved);
-        } finally {
-          setSolving(false);
-        }
-      }, 0);
-    });
+    setResult(null);
+    setSolveError('');
+    try {
+      const worker = new Worker(new URL('../lib/scheduler.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+      workerRef.current = worker;
+      const finish = () => {
+        worker.terminate();
+        if (workerRef.current !== worker) return false;
+        workerRef.current = null;
+        setSolving(false);
+        return true;
+      };
+      worker.onmessage = ({ data }: MessageEvent<SchedulerResponse>) => {
+        if (!finish()) return;
+        if ('result' in data) setResult(data.result);
+        else setSolveError(data.error);
+      };
+      worker.onerror = () => {
+        if (finish()) setSolveError('排课计算失败，请重试');
+      };
+      worker.onmessageerror = () => {
+        if (finish()) setSolveError('无法读取排课结果，请重试');
+      };
+      worker.postMessage({ lockedClasses, targetGroups, prefs } satisfies SchedulerRequest);
+    } catch (err) {
+      workerRef.current?.terminate();
+      workerRef.current = null;
+      setSolving(false);
+      setSolveError(err instanceof Error ? err.message : '无法启动排课计算');
+    }
   };
 
   const renderSolutionCard = (sol: SchedulerSolution, idx: number) => {
@@ -428,7 +462,9 @@ export function AutoSchedulerModal({
 
           {/* 右侧：求解结果 */}
           <div className="md:col-span-7 p-4 overflow-y-auto bg-white">
-            {!result ? (
+            {solveError ? (
+              <div role="alert" className="p-4 text-sm text-rose-700">{solveError}</div>
+            ) : !result ? (
               <div className="h-full flex flex-col items-center justify-center text-center px-6 py-12">
                 <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-500 flex items-center justify-center mb-3">
                   <Wand2 className="w-6 h-6" />
