@@ -319,10 +319,14 @@ export function createApp(options: CreateAppOptions = {}) {
       let jwxtNeedsSafetyVerify = false;
       let jwxtTermCode = '';
       let jwxtWarning = '';
+      let programPlanIncluded = false;
+      let programPlanName = '';
+      let programPlanWarning = '';
       let mergeStats = {
         xkfwCount: snapshot.courses.length,
         jwxtAddedCount: 0,
         jwxtAddedInPlanCount: 0,
+        jwxtAddedCrossYearInPlanCount: 0,
         jwxtAddedPeCount: 0,
         jwxtAddedCrossCount: 0,
         jwxtAddedGeneralCount: 0,
@@ -353,16 +357,49 @@ export function createApp(options: CreateAppOptions = {}) {
                 .map((code) => mapCampusToJwxtCode(code, campusNameByCode.get(code) || ''))
                 .filter(Boolean);
 
-              const jwxtCourses = await jwxt.fetchCatalogCourses({
-                termCode: jwxtTermCode,
-                campusCodes: jwxtCampuses,
-                departmentCodes: jwxtDepartments,
-              });
+              const studentProfile = xkfw.getStudentProfile();
+              const hasUnscheduledPreselected = snapshot.courses.some(
+                (c) => c.isPreselected && c.sessions.length === 0,
+              );
+
+              // 并行拉取：全校开课表 + 个人完整专业培养方案（用于跨学年方案内跨选） + （按需）未排课元数据补全
+              const [jwxtCourses, planOutcome, unscheduledHints] = await Promise.all([
+                jwxt.fetchCatalogCourses({
+                  termCode: jwxtTermCode,
+                  campusCodes: jwxtCampuses,
+                  departmentCodes: jwxtDepartments,
+                }),
+                jwxt
+                  .fetchTrainingPlan({ studentProfile })
+                  .then((res) => ({ ok: true as const, res }))
+                  .catch((err) => ({ ok: false as const, err })),
+                hasUnscheduledPreselected
+                  ? jwxt.fetchUnscheduledSelectedCourses(jwxtTermCode)
+                  : Promise.resolve([]),
+              ]);
+
+              let programPlan = undefined;
+              if (planOutcome.ok && planOutcome.res.plan && planOutcome.res.plan.courses.length > 0) {
+                programPlan = planOutcome.res.plan;
+                programPlanIncluded = true;
+                programPlanName = programPlan.planName;
+              } else if (!planOutcome.ok) {
+                programPlanWarning = sanitizeErrorMessage(
+                  planOutcome.err,
+                  '暂未能读取个人培养方案，已按当前学期规则匹配方案内跨选',
+                );
+              }
 
               const merged = mergeXkfwAndJwxtCourses(snapshot.courses, jwxtCourses, {
-                studentProfile: xkfw.getStudentProfile(),
+                studentProfile,
+                programPlan,
+                currentTermCode: jwxtTermCode,
+                unscheduledHints,
               });
               snapshot.courses = merged.courses;
+              if (programPlan) {
+                snapshot.programPlan = programPlan;
+              }
               mergeStats = merged.stats;
               jwxtIncluded = true;
             }
@@ -380,6 +417,9 @@ export function createApp(options: CreateAppOptions = {}) {
         jwxtIncluded,
         jwxtNeedsSafetyVerify,
         jwxtTermCode,
+        programPlanIncluded,
+        ...(programPlanName ? { programPlanName } : {}),
+        ...(programPlanWarning ? { programPlanWarning } : {}),
         ...(jwxtWarning ? { jwxtWarning } : {}),
         ...(syncWarnings.length ? { syncWarnings } : {}),
       });
@@ -471,6 +511,22 @@ export function createApp(options: CreateAppOptions = {}) {
       res.json(meta);
     } catch (err) {
       res.status(500).json({ error: sanitizeErrorMessage(err, '获取全校课表元数据失败') });
+    }
+  });
+
+  app.get('/api/jwxt/training-plan', queryRateLimiter, async (req, res) => {
+    const planCode =
+      typeof req.query.planCode === 'string' ? asBoundedString(req.query.planCode, 80) : '';
+    const forceRefresh = req.query.refresh === '1';
+    try {
+      const result = await jwxt.fetchTrainingPlan({
+        studentProfile: xkfw.getStudentProfile(),
+        planCode: planCode || undefined,
+        forceRefresh,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err, '读取个人培养方案失败') });
     }
   });
 

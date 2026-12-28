@@ -1,10 +1,14 @@
 import { memo, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
   BookMarked,
   CheckCircle2,
   Circle,
+  GraduationCap,
+  Loader2,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
   Trash2,
@@ -15,6 +19,7 @@ import {
   type CourseClass,
   type CourseNature,
   type CoursePoolType,
+  type MajorProgramPlan,
   type PlanAnalysis,
   type TrainingPlanEntry,
 } from '@shared/types';
@@ -23,29 +28,39 @@ import type { CreditGoalConfig } from '../lib/storage';
 
 interface TrainingPlanPanelProps {
   trainingPlan: TrainingPlanEntry[];
+  programPlan?: MajorProgramPlan;
   selectedClasses: CourseClass[];
   allCourses: CourseClass[];
   analysis: PlanAnalysis;
   creditGoal: CreditGoalConfig;
+  isLiveConnected?: boolean;
+  syncingProgramPlan?: boolean;
   onUpdateCreditGoal: (goal: CreditGoalConfig) => void;
   onToggleRequired: (courseKey: string) => void;
   onRemoveEntry: (courseKey: string) => void;
   onAddEntry: (entry: TrainingPlanEntry) => void;
   onJumpToCourse: (keyword: string) => void;
+  onJumpToFankc?: (crossYearOnly?: boolean) => void;
+  onSyncTrainingPlan?: () => Promise<void>;
   onAutoScheduleFromPlan: (courseKeys: string[]) => void;
 }
 
 export const TrainingPlanPanel = memo(function TrainingPlanPanel({
   trainingPlan,
+  programPlan,
   selectedClasses,
   allCourses,
   analysis,
   creditGoal,
+  isLiveConnected = false,
+  syncingProgramPlan = false,
   onUpdateCreditGoal,
   onToggleRequired,
   onRemoveEntry,
   onAddEntry,
   onJumpToCourse,
+  onJumpToFankc,
+  onSyncTrainingPlan,
   onAutoScheduleFromPlan,
 }: TrainingPlanPanelProps) {
   const [adding, setAdding] = useState(false);
@@ -77,6 +92,31 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
   const requiredScheduledCount = requiredEntries.filter((e) =>
     selectedByCourseKey.has(e.courseKey),
   ).length;
+
+  const crossYearInPlanStats = useMemo(() => {
+    const courseKeys = new Set<string>();
+    let advanceCount = 0;
+    let retakeCount = 0;
+    for (const c of allCourses) {
+      if (c.classType !== 'FANKC') continue;
+      if (
+        c.planScope === 'advance' ||
+        c.planScope === 'retake' ||
+        c.planScope === 'cross_term'
+      ) {
+        if (!courseKeys.has(c.courseKey)) {
+          courseKeys.add(c.courseKey);
+          if (c.planScope === 'advance') advanceCount++;
+          else if (c.planScope === 'retake') retakeCount++;
+        }
+      }
+    }
+    return {
+      totalCrossYearCourses: courseKeys.size,
+      advanceCount,
+      retakeCount,
+    };
+  }, [allCourses]);
 
   const { creditSummary } = analysis;
   const maxRef = Math.max(creditGoal.maxCredits, creditSummary.total, 1);
@@ -391,6 +431,61 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
           </span>
         </div>
       </div>
+
+      {/* 完整专业培养方案（大一~大四）与跨学年方案内跨选入口 */}
+      {(programPlan || isLiveConnected) && (
+        <div className="p-3 rounded-xl bg-emerald-50/80 border border-emerald-200/90 space-y-2">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-950">
+                <GraduationCap className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span className="truncate">
+                  {programPlan ? programPlan.planName : '完整专业培养方案（跨学年方案内跨选）'}
+                </span>
+              </div>
+              <p className="text-[11px] text-emerald-800/90 mt-0.5 leading-relaxed">
+                {programPlan
+                  ? `已载入全学年 ${programPlan.courses.length} 门培养方案课程 · 本学期匹配到 ${crossYearInPlanStats.totalCrossYearCourses} 门可跨学年/跨学期修读方案课${
+                      crossYearInPlanStats.advanceCount > 0
+                        ? `（含提前修 ${crossYearInPlanStats.advanceCount} 门）`
+                        : ''
+                    }`
+                  : '同步教务系统个人培养方案后，可将本学期开设的高/低年级本专业方案课自动归入「方案内跨选」'}
+              </p>
+            </div>
+            {onSyncTrainingPlan && (
+              <button
+                type="button"
+                disabled={syncingProgramPlan}
+                onClick={() => void onSyncTrainingPlan()}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-emerald-100/70 text-emerald-800 border border-emerald-300 text-[11px] font-semibold shrink-0 cursor-pointer transition disabled:opacity-60"
+              >
+                {syncingProgramPlan ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3 h-3" />
+                )}
+                <span>{programPlan ? '刷新' : '同步方案'}</span>
+              </button>
+            )}
+          </div>
+
+          {programPlan && onJumpToFankc && (
+            <button
+              type="button"
+              onClick={() => onJumpToFankc(crossYearInPlanStats.totalCrossYearCourses > 0)}
+              className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition cursor-pointer"
+            >
+              <span>
+                {crossYearInPlanStats.totalCrossYearCourses > 0
+                  ? `浏览 ${crossYearInPlanStats.totalCrossYearCourses} 门跨学年方案内跨选课`
+                  : '浏览方案内跨选目录'}
+              </span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
 
       {/* 一键根据必排清单智能排课 */}
       <div className="flex items-center justify-between gap-2">

@@ -5,6 +5,7 @@ import type {
   CourseClass,
   CourseNature,
   CoursePoolType,
+  ScheduleOverride,
   SchedulePlan,
   SeasonSchedule,
   TrainingPlanEntry,
@@ -15,6 +16,9 @@ import {
   formatPeGroupName,
   resolveCourseNature,
 } from '@shared/courseClassification';
+import { applyProgramPlanToCourses } from '@shared/programPlan';
+import { formatLocationsSummary, formatSessionsSummary } from '@shared/scheduleParser';
+import { extractBatchTermCodes } from '@shared/termCode';
 import { analyzePlan } from '@shared/conflictEngine';
 import { addCourseSelection } from '@shared/planSelections';
 import { selectionsForSchedule } from '@shared/scheduleSelections';
@@ -70,9 +74,16 @@ export default function App() {
   const [leftTab, setLeftTab] = useState<LeftTab>('explorer');
   const [searchKeyword, setSearchKeyword] = useState('');
   const [slotFilter, setSlotFilter] = useState<SlotFilter | null>(null);
+  const [explorerJump, setExplorerJump] = useState<{
+    pool: CoursePoolType;
+    crossYearOnly?: boolean;
+    nonce: number;
+  } | null>(null);
+  const [syncingProgramPlan, setSyncingProgramPlan] = useState(false);
   const [selectedWeek, setSelectedWeek] = useState<number | 'all'>('all');
   const [hoverClass, setHoverClass] = useState<CourseClass | null>(null);
   const [inspectClass, setInspectClass] = useState<CourseClass | null>(null);
+  const [inspectAutoEditSchedule, setInspectAutoEditSchedule] = useState(false);
 
   // Modals
   const [connectOpen, setConnectOpen] = useState(false);
@@ -178,7 +189,7 @@ export default function App() {
     return () => window.removeEventListener('pagehide', flushOnHide);
   }, []);
 
-  // 合并系统/快照课程 + 教务全校跨选候选课程 + 手动自建课程，并统一应用用户手动归属池与性质覆盖
+  // 合并系统/快照课程 + 教务全校跨选候选课程 + 手动自建课程，并统一应用用户手动归属池、性质与补录排课时间覆盖
   const allCourses = useMemo(() => {
     const merged: CourseClass[] = [];
     const seenIds = new Set<string>();
@@ -193,7 +204,8 @@ export default function App() {
         seenIds.add(c.teachingClassId);
         const poolOverride = workspace.poolOverrides[c.teachingClassId];
         const natureOverride = workspace.natureOverrides[c.courseKey];
-        if (poolOverride || natureOverride) {
+        const scheduleOverride = workspace.scheduleOverrides?.[c.teachingClassId];
+        if (poolOverride || natureOverride || scheduleOverride) {
           const nextPool = poolOverride ?? c.classType;
           let nextNature = natureOverride ?? c.courseNature;
           let nextNatureSource = natureOverride ? ('manual' as const) : c.courseNatureSource;
@@ -209,11 +221,23 @@ export default function App() {
               nextNatureSource = 'manual';
             }
           }
+          const nextSessions = scheduleOverride ? scheduleOverride.sessions : c.sessions;
+          const nextClassTime = scheduleOverride
+            ? formatSessionsSummary(scheduleOverride.sessions)
+            : c.classTime;
+          const nextTeachingPlace = scheduleOverride
+            ? scheduleOverride.teachingPlace ||
+              formatLocationsSummary(scheduleOverride.sessions, c.teachingPlace)
+            : c.teachingPlace;
           merged.push({
             ...c,
             classType: nextPool,
             courseNature: nextNature,
             courseNatureSource: nextNatureSource,
+            sessions: nextSessions,
+            classTime: nextClassTime,
+            teachingPlace: nextTeachingPlace,
+            ...(scheduleOverride ? { hasManualSchedule: true } : {}),
           });
         } else {
           merged.push(c);
@@ -227,9 +251,10 @@ export default function App() {
     workspace.manualCourses,
     workspace.natureOverrides,
     workspace.poolOverrides,
+    workspace.scheduleOverrides,
   ]);
 
-  // 本专业培养方案内已知课程号集合（用于全校开课检索与快照合并时自动区分方案内跨选与跨专业跨选）
+  // 本专业培养方案内已知课程号集合（覆盖当前学期推荐/方案内 + 个人完整专业培养方案的全部跨学年课程号）
   const inPlanCourseNumbers = useMemo(() => {
     const set = new Set<string>();
     for (const c of allCourses) {
@@ -248,8 +273,13 @@ export default function App() {
         set.add(t.courseNumber.trim().toUpperCase());
       }
     }
+    for (const pc of workspace.catalog.programPlan?.courses ?? []) {
+      if (pc.courseNumber) {
+        set.add(pc.courseNumber.trim().toUpperCase());
+      }
+    }
     return set;
-  }, [allCourses, workspace.trainingPlan]);
+  }, [allCourses, workspace.trainingPlan, workspace.catalog.programPlan]);
 
   const existingCourseIds = useMemo(
     () => new Set(allCourses.map((c) => c.teachingClassId)),
@@ -585,6 +615,82 @@ export default function App() {
     [showToast],
   );
 
+  const handleSetCourseSchedule = useCallback(
+    (teachingClassId: string, override: ScheduleOverride | null) => {
+      setWorkspace((prev) => {
+        const nextScheduleOverrides = { ...(prev.scheduleOverrides ?? {}) };
+        if (override && override.sessions.length > 0) {
+          nextScheduleOverrides[teachingClassId] = override;
+        } else {
+          delete nextScheduleOverrides[teachingClassId];
+        }
+        return {
+          ...prev,
+          scheduleOverrides: nextScheduleOverrides,
+        };
+      });
+      showToast(
+        override && override.sessions.length > 0
+          ? '已保存手动补录的上课时间，课程将按此显示在周课表并参与冲突检测'
+          : '已恢复该课程的系统原始排课时间',
+      );
+    },
+    [showToast],
+  );
+
+  const handleSyncTrainingPlan = useCallback(async () => {
+    if (syncingProgramPlan) return;
+    setSyncingProgramPlan(true);
+    try {
+      const res = await xkfwApi.jwxtTrainingPlan({ refresh: true });
+      if (!res.plan || res.plan.courses.length === 0) {
+        showToast('教务系统暂未返回个人培养方案，请确认已用本科生身份连接教务系统');
+        return;
+      }
+      const plan = res.plan;
+      const ws = workspaceRef.current;
+      const termCandidates = extractBatchTermCodes(
+        ws.catalog.batchName || ws.catalog.termLabel,
+        ws.catalog.batchCode || '',
+      );
+      const currentTermCode = termCandidates[0];
+      const catApplied = applyProgramPlanToCourses(
+        ws.catalog.courses,
+        plan,
+        currentTermCode,
+        { promoteCurrentTermToTjkc: Boolean(ws.catalog.batchCode?.startsWith('JWXT-')) },
+      );
+      const crossApplied = applyProgramPlanToCourses(
+        ws.crossSelectCourses,
+        plan,
+        currentTermCode,
+      );
+      setWorkspace((prev) => ({
+        ...prev,
+        catalog: {
+          ...prev.catalog,
+          courses: catApplied.courses,
+          programPlan: plan,
+        },
+        crossSelectCourses: crossApplied.courses,
+      }));
+      const totalPromoted = catApplied.promotedCount + crossApplied.promotedCount;
+      const totalCrossYear = catApplied.crossYearCount + crossApplied.crossYearCount;
+      showToast(
+        `已同步「${plan.planName}」（${plan.courses.length} 门）：新识别方案内跨选 ${totalPromoted} 个班（含跨学年/跨学期 ${totalCrossYear} 个班）`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '读取个人培养方案失败';
+      if (msg.includes('未登录') || msg.includes('二次认证')) {
+        setPreferJwxtVerify(true);
+        setConnectOpen(true);
+      }
+      showToast(msg);
+    } finally {
+      setSyncingProgramPlan(false);
+    }
+  }, [syncingProgramPlan, showToast]);
+
   const handleImportCrossCourse = useCallback(
     (cls: CourseClass, addToPlan: boolean, targetPool?: 'FANKC' | 'FAWKC' | 'XGXK' | 'TYKC') => {
       if (cls.dataSource === 'demo' && workspaceRef.current.catalog.source !== 'demo') {
@@ -820,11 +926,17 @@ export default function App() {
         const {
           xkfwCount,
           jwxtAddedInPlanCount = 0,
+          jwxtAddedCrossYearInPlanCount = 0,
           jwxtAddedCrossCount,
           enrichedCount,
         } = meta.mergeStats;
+        const planSummary = meta.programPlanIncluded
+          ? `（已关联培养方案，识别跨学年/跨学期方案内 ${jwxtAddedCrossYearInPlanCount} 班）`
+          : meta.programPlanWarning
+            ? `（${meta.programPlanWarning}）`
+            : '';
         showToast(
-          `已合并 ${snapshot.courses.length} 个教学班（选课系统 ${xkfwCount} + 方案内跨选补齐 ${jwxtAddedInPlanCount} + 跨专业补齐 ${jwxtAddedCrossCount}，补全信息 ${enrichedCount} 门）`,
+          `已合并 ${snapshot.courses.length} 个教学班（选课系统 ${xkfwCount} + 方案内跨选 ${jwxtAddedInPlanCount} + 跨专业 ${jwxtAddedCrossCount}，补全 ${enrichedCount} 门）${planSummary}`,
         );
       } else {
         showToast(`已同步 ${snapshot.courses.length} 个教学班（来自 ${snapshot.termLabel}）`);
@@ -1036,6 +1148,18 @@ export default function App() {
     setLeftTab('explorer');
   }, []);
 
+  const handleJumpToFankc = useCallback((crossYearOnly = true) => {
+    setSearchKeyword('');
+    setSlotFilter(null);
+    setExplorerJump({ pool: 'FANKC', crossYearOnly, nonce: Date.now() });
+    setLeftTab('explorer');
+  }, []);
+
+  const handleInspectCourse = useCallback((cls: CourseClass, autoEditSchedule = false) => {
+    setInspectAutoEditSchedule(autoEditSchedule);
+    setInspectClass(cls);
+  }, []);
+
   const handleAutoScheduleFromPlan = useCallback((keys: string[]) => {
     setAutoScheduleInitialKeys(keys);
     setAutoScheduleOpen(true);
@@ -1128,6 +1252,9 @@ export default function App() {
                 selectedClasses={activeClasses}
                 campuses={workspace.catalog.campuses}
                 trainingPlanKeys={trainingPlanKeys}
+                programPlan={workspace.catalog.programPlan}
+                explorerJump={explorerJump}
+                syncingProgramPlan={syncingProgramPlan}
                 searchKeyword={searchKeyword}
                 onSearchChange={setSearchKeyword}
                 slotFilter={slotFilter}
@@ -1136,24 +1263,30 @@ export default function App() {
                 onToggleCourseClass={handleToggleCourseClass}
                 onToggleTrainingPlan={handleToggleTrainingPlan}
                 onHoverClass={setHoverClass}
-                onInspectClass={setInspectClass}
+                onInspectClass={(cls) => handleInspectCourse(cls, false)}
                 onRefreshCapacity={handleRefreshCapacity}
                 onOpenSchoolCourseSearch={handleOpenSchoolSearch}
+                onSyncTrainingPlan={handleSyncTrainingPlan}
               />
             )}
 
             {leftTab === 'plan' && (
               <TrainingPlanPanel
                 trainingPlan={workspace.trainingPlan}
+                programPlan={workspace.catalog.programPlan}
                 selectedClasses={activeClasses}
                 allCourses={allCourses}
                 analysis={analysis}
                 creditGoal={workspace.creditGoal}
+                isLiveConnected={workspace.catalog.source === 'xkfw'}
+                syncingProgramPlan={syncingProgramPlan}
                 onUpdateCreditGoal={handleUpdateCreditGoal}
                 onToggleRequired={handleToggleRequired}
                 onRemoveEntry={handleRemoveTrainingEntry}
                 onAddEntry={handleAddTrainingEntry}
                 onJumpToCourse={handleJumpToCourse}
+                onJumpToFankc={handleJumpToFankc}
+                onSyncTrainingPlan={handleSyncTrainingPlan}
                 onAutoScheduleFromPlan={handleAutoScheduleFromPlan}
               />
             )}
@@ -1167,7 +1300,8 @@ export default function App() {
                 onToggleLock={handleToggleLock}
                 onSetVolunteerRank={handleSetVolunteerRank}
                 onRemoveClass={handleRemoveClass}
-                onInspectClass={setInspectClass}
+                onInspectClass={(cls) => handleInspectCourse(cls, false)}
+                onEditClassSchedule={(cls) => handleInspectCourse(cls, true)}
                 onHoverClass={setHoverClass}
                 onClearUnlocked={handleClearUnlocked}
               />
@@ -1191,7 +1325,8 @@ export default function App() {
             onToggleWeekend={handleToggleWeekend}
             activeSlotFilter={slotFilter}
             onClickEmptySlot={handleClickEmptySlot}
-            onClickCourseBlock={setInspectClass}
+            onClickCourseBlock={(cls) => handleInspectCourse(cls, false)}
+            onEditCourseSchedule={(cls) => handleInspectCourse(cls, true)}
             onExportPng={handleExportPng}
           />
         </section>
@@ -1212,13 +1347,19 @@ export default function App() {
             isRemovableCrossCourse={crossSelectIdSet.has(inspectClass.teachingClassId)}
             manualNatureOverride={workspace.natureOverrides[inspectClass.courseKey]}
             manualPoolOverride={workspace.poolOverrides[inspectClass.teachingClassId]}
-            onClose={() => setInspectClass(null)}
+            manualScheduleOverride={workspace.scheduleOverrides?.[inspectClass.teachingClassId]}
+            initialEditingSchedule={inspectAutoEditSchedule}
+            onClose={() => {
+              setInspectClass(null);
+              setInspectAutoEditSchedule(false);
+            }}
             onToggleClass={handleToggleCourseClass}
             onToggleLock={handleToggleLock}
             onSetVolunteerRank={handleSetVolunteerRank}
             onToggleTrainingPlan={handleToggleTrainingPlan}
             onSetCourseNature={handleSetCourseNature}
             onSetCoursePool={handleSetCoursePool}
+            onSetCourseSchedule={handleSetCourseSchedule}
             onDeleteManualCourse={handleDeleteManualCourse}
             onDeleteCrossCourse={handleDeleteCrossCourse}
             onRefreshCapacity={handleRefreshCapacity}
@@ -1250,6 +1391,7 @@ export default function App() {
             selectedClasses={activeClasses}
             existingCourseIds={existingCourseIds}
             inPlanCourseNumbers={inPlanCourseNumbers}
+            programPlan={workspace.catalog.programPlan}
             slotFilter={slotFilter}
             onClose={() => setSchoolSearchOpen(false)}
             onOpenConnectJwxt={() => {
@@ -1301,6 +1443,7 @@ export default function App() {
                 manualCourses: prev.manualCourses,
                 natureOverrides: prev.natureOverrides,
                 poolOverrides: prev.poolOverrides,
+                scheduleOverrides: prev.scheduleOverrides,
                 season: prev.season,
                 showWeekend: prev.showWeekend,
                 creditGoal: prev.creditGoal,

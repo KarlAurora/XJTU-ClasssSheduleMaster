@@ -5,6 +5,7 @@ import type {
   CoursePoolType,
   DepartmentOption,
   ElectiveCategoryOption,
+  MajorProgramPlan,
   SchoolCourseSearchParams,
   SchoolCourseSearchResult,
   TermOption,
@@ -45,6 +46,7 @@ export interface UnifiedSyncResponse {
     xkfwCount: number;
     jwxtAddedCount: number;
     jwxtAddedInPlanCount?: number;
+    jwxtAddedCrossYearInPlanCount?: number;
     jwxtAddedPeCount?: number;
     jwxtAddedCrossCount: number;
     jwxtAddedGeneralCount: number;
@@ -54,7 +56,26 @@ export interface UnifiedSyncResponse {
   jwxtNeedsSafetyVerify?: boolean;
   jwxtTermCode?: string;
   jwxtWarning?: string;
+  programPlanIncluded?: boolean;
+  programPlanName?: string;
+  programPlanWarning?: string;
   syncWarnings?: string[];
+}
+
+export interface TrainingPlanOptionItem {
+  planCode: string;
+  planName: string;
+  routeCode?: string;
+  routeName?: string;
+  grade?: string;
+  majorName?: string;
+  departmentName?: string;
+  requiredCredits?: number;
+}
+
+export interface JwxtTrainingPlanResponse {
+  plan: MajorProgramPlan | null;
+  availablePlans: TrainingPlanOptionItem[];
 }
 
 export interface JwxtMetadataResponse {
@@ -200,6 +221,16 @@ export const xkfwApi = {
     ),
 
   jwxtMeta: () => requestJson<JwxtMetadataResponse>('/api/jwxt/meta'),
+
+  jwxtTrainingPlan: (options?: { planCode?: string; refresh?: boolean }) => {
+    const params = new URLSearchParams();
+    if (options?.planCode) params.set('planCode', options.planCode);
+    if (options?.refresh) params.set('refresh', '1');
+    const qs = params.toString();
+    return requestJson<JwxtTrainingPlanResponse>(
+      `/api/jwxt/training-plan${qs ? `?${qs}` : ''}`,
+    );
+  },
 
   jwxtSyncStandalone: (options: {
     termCode?: string;

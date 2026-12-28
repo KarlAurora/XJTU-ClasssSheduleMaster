@@ -2,6 +2,7 @@ import { memo, useMemo } from 'react';
 import {
   AlertTriangle,
   ArrowRightLeft,
+  CalendarPlus,
   Flag,
   Lock,
   Trash2,
@@ -14,7 +15,12 @@ import {
   type PlanAnalysis,
   type PlanSelection,
 } from '@shared/types';
-import { resolveCourseNature } from '@shared/courseClassification';
+import {
+  isPracticeOrInternshipCourse,
+  isUnscheduledCourse,
+  resolveCourseNature,
+} from '@shared/courseClassification';
+import { PLAN_SCOPE_META } from '@shared/programPlan';
 
 interface SelectedListPanelProps {
   selections: PlanSelection[];
@@ -25,6 +31,7 @@ interface SelectedListPanelProps {
   onSetVolunteerRank: (teachingClassId: string, rank: string) => void;
   onRemoveClass: (teachingClassId: string) => void;
   onInspectClass: (cls: CourseClass) => void;
+  onEditClassSchedule?: (cls: CourseClass) => void;
   onHoverClass: (cls: CourseClass | null) => void;
   onClearUnlocked: () => void;
 }
@@ -48,6 +55,7 @@ export const SelectedListPanel = memo(function SelectedListPanel({
   onSetVolunteerRank,
   onRemoveClass,
   onInspectClass,
+  onEditClassSchedule,
   onHoverClass,
   onClearUnlocked,
 }: SelectedListPanelProps) {
@@ -102,6 +110,12 @@ export const SelectedListPanel = memo(function SelectedListPanel({
             const natureMeta = COURSE_NATURE_META[resolveCourseNature(cls)];
             const isConflicted = analysis.conflictingClassIds.has(cls.teachingClassId);
             const altCount = (siblingsCountMap.get(cls.courseKey) ?? 1) - 1;
+            const unscheduled = isUnscheduledCourse(cls);
+            const isPractice = isPracticeOrInternshipCourse(cls);
+            const isCrossYear =
+              cls.planScope === 'advance' ||
+              cls.planScope === 'retake' ||
+              cls.planScope === 'cross_term';
 
             return (
               <div
@@ -112,7 +126,9 @@ export const SelectedListPanel = memo(function SelectedListPanel({
                 className={`p-2.5 rounded-xl border bg-white transition cursor-pointer ${
                   isConflicted
                     ? 'border-rose-300 bg-rose-50/40'
-                    : 'border-slate-200/80 hover:border-blue-300'
+                    : unscheduled
+                      ? 'border-teal-200/90 bg-teal-50/20 hover:border-teal-400'
+                      : 'border-slate-200/80 hover:border-blue-300'
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
@@ -137,6 +153,22 @@ export const SelectedListPanel = memo(function SelectedListPanel({
                       >
                         {meta.shortLabel}
                       </span>
+                      {unscheduled && (
+                        <span className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded bg-teal-50 text-teal-800 border border-teal-200">
+                          {isPractice ? '实习/未排节次' : '未排节次'}
+                        </span>
+                      )}
+                      {cls.hasManualSchedule && (
+                        <span className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                          已补录时间
+                        </span>
+                      )}
+                      {isCrossYear && cls.planScope && (
+                        <span className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          {PLAN_SCOPE_META[cls.planScope].shortLabel}
+                          {cls.planTermLabel ? ` · ${cls.planTermLabel.split(' · ')[0]}` : ''}
+                        </span>
+                      )}
                       <span className="text-xs font-semibold text-slate-900 truncate">
                         {cls.courseName}
                       </span>
@@ -148,11 +180,19 @@ export const SelectedListPanel = memo(function SelectedListPanel({
                       )}
                     </div>
                     <p className="text-[11px] text-slate-600 mt-1 truncate">
-                      {cls.teacherName} · {cls.campusName}
+                      {cls.teacherName || '教师待定'} · {cls.campusName}
                     </p>
-                    <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">
-                      {cls.classTime}
-                    </p>
+                    {unscheduled ? (
+                      <p className="text-[11px] text-teal-700 mt-0.5 leading-snug">
+                        {isPractice
+                          ? `实习/实践预排课不走教务教室排课（${cls.classTime}），已在课表顶部「未排固定节次」栏显示`
+                          : `暂无固定上课节次（${cls.classTime}），已在课表顶部栏显示`}
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">
+                        {cls.classTime}
+                      </p>
+                    )}
                   </div>
 
                   <div
@@ -210,15 +250,26 @@ export const SelectedListPanel = memo(function SelectedListPanel({
                     </select>
                   </div>
 
-                  {altCount > 0 && (
-                    <button
-                      onClick={() => onInspectClass(cls)}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:text-indigo-800 cursor-pointer"
-                    >
-                      <ArrowRightLeft className="w-3 h-3" />
-                      <span>还有 {altCount} 个平行班可切换</span>
-                    </button>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {unscheduled && onEditClassSchedule && (
+                      <button
+                        onClick={() => onEditClassSchedule(cls)}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-700 hover:text-teal-900 cursor-pointer"
+                      >
+                        <CalendarPlus className="w-3 h-3" />
+                        <span>补录时间</span>
+                      </button>
+                    )}
+                    {altCount > 0 && (
+                      <button
+                        onClick={() => onInspectClass(cls)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                      >
+                        <ArrowRightLeft className="w-3 h-3" />
+                        <span>还有 {altCount} 个平行班可切换</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             );

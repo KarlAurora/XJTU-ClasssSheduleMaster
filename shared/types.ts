@@ -13,6 +13,45 @@ export type CourseNatureSource = 'xkfw' | 'jwxt' | 'inferred' | 'manual';
 
 export type CourseDataSource = 'xkfw' | 'jwxt' | 'manual' | 'demo';
 
+export type PlanScopeType = 'current_term' | 'advance' | 'retake' | 'cross_term' | 'in_plan';
+
+export interface ProgramPlanCourse {
+  courseNumber: string;
+  courseName: string;
+  credit?: number;
+  groupId?: string;
+  groupName?: string;
+  groupPath?: string;
+  natureName?: string;
+  categoryName?: string;
+  courseNature?: CourseNature;
+  plannedYear?: string;
+  plannedTerm?: string;
+  plannedTermCode?: string;
+  plannedSemester?: number;
+  plannedTermLabel?: string;
+  departmentName?: string;
+  required?: boolean;
+}
+
+export interface MajorProgramPlan {
+  planCode: string;
+  planName: string;
+  grade?: string;
+  majorName?: string;
+  departmentName?: string;
+  routeName?: string;
+  requiredCredits?: number;
+  fetchedAt: string;
+  courses: ProgramPlanCourse[];
+}
+
+export interface ScheduleOverride {
+  sessions: TeachingSession[];
+  teachingPlace?: string;
+  note?: string;
+}
+
 export type SeasonSchedule = 'winter' | 'summer';
 
 export interface CourseNatureMeta {
@@ -270,6 +309,12 @@ export interface CourseClass {
   selectedCount?: number;      // 已选人数
   firstVolunteerCount?: number;// 第一志愿人数
   isPreselected?: boolean;     // 来自 courseResult.do 的已预置/已选课程
+  isPracticeCourse?: boolean;  // 实习/实践类等不走本科教务教室排课系统的课程
+  hasManualSchedule?: boolean; // 是否已应用用户手动补录的上课时间
+  planScope?: PlanScopeType;   // 相对当前学期的培养方案跨度（本学期/跨学年提前修/跨学年补修/跨学期/方案内）
+  planTermLabel?: string;      // 培养方案建议修读时段（如 "大三下 · 2026-2027-2"）
+  planGroupName?: string;      // 培养方案所属课程组/模块（如 "专业核心课" / "专业方向选修"）
+  plannedSemester?: number;    // 培养方案建议修读学期序号（1..8）
   conflictDesc?: string;       // 选课系统自带冲突提示（若有）
   remark?: string;             // 备注/授课语言等
 }
@@ -419,6 +464,7 @@ export interface CatalogSnapshot {
   campuses: CampusInfo[];
   courses: CourseClass[];
   selectedIds: string[]; // 从系统同步的已选/预置教学班 ID
+  programPlan?: MajorProgramPlan; // 从教务系统拉取的个人完整专业培养方案（用于跨学年方案内跨选）
 }
 
 export interface SchedulerPreferences {

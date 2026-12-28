@@ -11,6 +11,8 @@ import {
   Clock,
   Filter,
   Globe,
+  GraduationCap,
+  Loader2,
   MapPin,
   Plus,
   RefreshCw,
@@ -28,12 +30,17 @@ import {
   type CourseGroup,
   type CourseNature,
   type CoursePoolType,
+  type MajorProgramPlan,
+  type PlanScopeType,
 } from '@shared/types';
 import {
   extractPeTier,
   formatPeGroupName,
+  isPracticeOrInternshipCourse,
+  isUnscheduledCourse,
   resolveCourseNature,
 } from '@shared/courseClassification';
+import { PLAN_SCOPE_META } from '@shared/programPlan';
 import { evaluateCandidateAgainstPlan } from '@shared/conflictEngine';
 import { dayLabel, weeksToMask } from '@shared/scheduleParser';
 
@@ -47,6 +54,9 @@ interface CourseExplorerProps {
   selectedClasses: CourseClass[];
   campuses: CampusInfo[];
   trainingPlanKeys: Set<string>;
+  programPlan?: MajorProgramPlan;
+  explorerJump?: { pool: CoursePoolType; crossYearOnly?: boolean; nonce: number } | null;
+  syncingProgramPlan?: boolean;
   searchKeyword: string;
   onSearchChange: (kw: string) => void;
   slotFilter: SlotFilter | null;
@@ -58,10 +68,12 @@ interface CourseExplorerProps {
   onInspectClass: (cls: CourseClass) => void;
   onRefreshCapacity: (teachingClassId: string) => Promise<void>;
   onOpenSchoolCourseSearch: () => void;
+  onSyncTrainingPlan?: () => Promise<void>;
 }
 
 type PoolFilter = 'ALL' | 'PRESELECTED' | CoursePoolType;
 type NatureFilter = 'ALL' | CourseNature;
+type PlanScopeFilter = 'ALL' | 'cross_year' | PlanScopeType;
 
 const POOL_TABS: Array<{ key: PoolFilter; label: string }> = [
   { key: 'ALL', label: '全部' },
@@ -123,6 +135,9 @@ export const CourseExplorer = memo(function CourseExplorer({
   selectedClasses,
   campuses,
   trainingPlanKeys,
+  programPlan,
+  explorerJump,
+  syncingProgramPlan = false,
   searchKeyword,
   onSearchChange,
   slotFilter,
@@ -134,9 +149,11 @@ export const CourseExplorer = memo(function CourseExplorer({
   onInspectClass,
   onRefreshCapacity,
   onOpenSchoolCourseSearch,
+  onSyncTrainingPlan,
 }: CourseExplorerProps) {
   const [poolFilter, setPoolFilter] = useState<PoolFilter>('ALL');
   const [natureFilter, setNatureFilter] = useState<NatureFilter>('ALL');
+  const [planScopeFilter, setPlanScopeFilter] = useState<PlanScopeFilter>('ALL');
   const [sportFilter, setSportFilter] = useState<string>('ALL');
   const [campusFilter, setCampusFilter] = useState<string>('ALL');
   const [onlyConflictFree, setOnlyConflictFree] = useState(false);
@@ -148,6 +165,14 @@ export const CourseExplorer = memo(function CourseExplorer({
 
   const deferredKeyword = useDeferredValue(searchKeyword);
 
+  useEffect(() => {
+    if (!explorerJump) return;
+    setPoolFilter(explorerJump.pool);
+    setNatureFilter('ALL');
+    setSportFilter('ALL');
+    setPlanScopeFilter(explorerJump.crossYearOnly ? 'cross_year' : 'ALL');
+  }, [explorerJump]);
+
   // 预构建课程检索、性质与紧凑位掩码节次索引：仅在 allCourses 变化时运行一次
   const indexedCourses = useMemo(
     () =>
@@ -155,6 +180,7 @@ export const CourseExplorer = memo(function CourseExplorer({
         const nature = resolveCourseNature(c);
         const peGroupLabel =
           c.classType === 'TYKC' ? formatPeGroupName(c.courseNumber, c.courseName, c.sportName) : '';
+        const scopeLabel = c.planScope ? PLAN_SCOPE_META[c.planScope].label : '';
         const searchText = [
           c.courseName,
           peGroupLabel,
@@ -167,6 +193,9 @@ export const CourseExplorer = memo(function CourseExplorer({
           c.courseTypeName,
           COURSE_NATURE_META[nature].label,
           c.classGroup || '',
+          c.planTermLabel || '',
+          c.planGroupName || '',
+          scopeLabel,
           c.campusName,
         ]
           .join(' ')
@@ -253,6 +282,32 @@ export const CourseExplorer = memo(function CourseExplorer({
     return counts;
   }, [indexedCourses, poolFilter]);
 
+  // 方案内跨选 (FANKC) 跨学年/培养方案子维度统计
+  const fankcScopeCounts = useMemo(() => {
+    const counts: Record<PlanScopeFilter, number> = {
+      ALL: 0,
+      cross_year: 0,
+      advance: 0,
+      retake: 0,
+      cross_term: 0,
+      in_plan: 0,
+      current_term: 0,
+    };
+    if (poolFilter !== 'FANKC') return counts;
+    for (const item of indexedCourses) {
+      const c = item.course;
+      if (c.classType !== 'FANKC') continue;
+      if (campusFilter !== 'ALL' && c.campus !== campusFilter) continue;
+      counts.ALL++;
+      const scope: PlanScopeType = c.planScope ?? 'current_term';
+      counts[scope]++;
+      if (scope === 'advance' || scope === 'retake' || scope === 'cross_term') {
+        counts.cross_year++;
+      }
+    }
+    return counts;
+  }, [indexedCourses, poolFilter, campusFilter]);
+
   // 体育专项快速筛选选项（仅在切换到「体育」池且存在多个专项时显示）
   const sportCounts = useMemo(() => {
     if (poolFilter !== 'TYKC') return [] as Array<{ name: string; count: number }>;
@@ -300,6 +355,21 @@ export const CourseExplorer = memo(function CourseExplorer({
 
       if (poolFilter === 'TYKC' && sportFilter !== 'ALL' && (c.sportName || '') !== sportFilter) {
         continue;
+      }
+
+      if (poolFilter === 'FANKC' && planScopeFilter !== 'ALL') {
+        const effectiveScope: PlanScopeType = c.planScope ?? 'current_term';
+        if (planScopeFilter === 'cross_year') {
+          if (
+            effectiveScope !== 'advance' &&
+            effectiveScope !== 'retake' &&
+            effectiveScope !== 'cross_term'
+          ) {
+            continue;
+          }
+        } else if (effectiveScope !== planScopeFilter) {
+          continue;
+        }
       }
 
       if (campusFilter !== 'ALL' && c.campus !== campusFilter) {
@@ -438,6 +508,7 @@ export const CourseExplorer = memo(function CourseExplorer({
     indexedCourses,
     poolFilter,
     natureFilter,
+    planScopeFilter,
     sportFilter,
     campusFilter,
     slotFilter,
@@ -453,6 +524,7 @@ export const CourseExplorer = memo(function CourseExplorer({
   }, [
     poolFilter,
     natureFilter,
+    planScopeFilter,
     sportFilter,
     campusFilter,
     slotFilter,
@@ -465,7 +537,7 @@ export const CourseExplorer = memo(function CourseExplorer({
   useEffect(() => {
     setExpandOverrides({});
     setGroupClassLimits({});
-  }, [poolFilter, sportFilter, deferredKeyword, slotFilter]);
+  }, [poolFilter, planScopeFilter, sportFilter, deferredKeyword, slotFilter]);
 
   useEffect(() => {
     const el = loadMoreRef.current;
@@ -554,6 +626,7 @@ export const CourseExplorer = memo(function CourseExplorer({
                   setPoolFilter(tab.key);
                   setNatureFilter('ALL');
                   setSportFilter('ALL');
+                  setPlanScopeFilter('ALL');
                 }}
                 className={`px-2 py-1 rounded-md text-[11px] font-medium transition cursor-pointer flex items-center gap-1 ${
                   active
@@ -573,6 +646,42 @@ export const CourseExplorer = memo(function CourseExplorer({
             );
           })}
         </div>
+
+        {/* 方案内跨选 (FANKC) 跨学年/培养方案快捷筛选条 */}
+        {poolFilter === 'FANKC' && fankcScopeCounts.ALL > 0 && (
+          <div className="flex flex-wrap gap-1 pt-0.5">
+            {(
+              [
+                { key: 'ALL', label: '全部方案内' },
+                { key: 'cross_year', label: '跨学年/跨学期' },
+                { key: 'advance', label: '跨学年提前修' },
+                { key: 'retake', label: '跨学年补修' },
+                { key: 'in_plan', label: '方案模块选修' },
+                { key: 'current_term', label: '本学期平行班' },
+              ] as Array<{ key: PlanScopeFilter; label: string }>
+            )
+              .filter((tab) => tab.key === 'ALL' || fankcScopeCounts[tab.key] > 0)
+              .map((tab) => {
+                const active = planScopeFilter === tab.key;
+                return (
+                  <button
+                    key={tab.key}
+                    onClick={() => setPlanScopeFilter(active && tab.key !== 'ALL' ? 'ALL' : tab.key)}
+                    className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold border transition cursor-pointer flex items-center gap-1 ${
+                      active
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-emerald-50/70 text-emerald-800 border-emerald-200 hover:bg-emerald-100/70'
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    <span className="text-[9.5px] opacity-80 tabular-nums">
+                      {fankcScopeCounts[tab.key]}
+                    </span>
+                  </button>
+                );
+              })}
+          </div>
+        )}
 
         {/* 体育专项快捷筛选条 */}
         {poolFilter === 'TYKC' && sportCounts.length > 1 && (
@@ -723,31 +832,55 @@ export const CourseExplorer = memo(function CourseExplorer({
                 : 'bg-amber-50/90 border-amber-200 text-amber-900'
             }`}
           >
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold flex items-center gap-1.5">
-                <Globe
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    poolFilter === 'FANKC' ? 'text-emerald-600' : 'text-amber-600'
-                  }`}
-                />
-                {poolFilter === 'FANKC'
-                  ? '方案内跨选（本培养方案平行班 / 高年级方案课）'
-                  : '跨专业跨选（方案外 / 其他学院专业课）'}
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="font-semibold flex items-center gap-1.5 min-w-0">
+                {poolFilter === 'FANKC' ? (
+                  <GraduationCap className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                ) : (
+                  <Globe className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                )}
+                <span className="truncate">
+                  {poolFilter === 'FANKC'
+                    ? programPlan
+                      ? `已关联培养方案：${programPlan.planName}`
+                      : '方案内跨选（支持读取专业培养方案解锁跨学年）'
+                    : '跨专业跨选（方案外 / 其他学院专业课）'}
+                </span>
               </span>
-              <button
-                onClick={onOpenSchoolCourseSearch}
-                className={`px-2.5 py-1 rounded-lg text-white text-[11px] font-semibold cursor-pointer shrink-0 transition ${
-                  poolFilter === 'FANKC'
-                    ? 'bg-emerald-600 hover:bg-emerald-700'
-                    : 'bg-amber-600 hover:bg-amber-700'
-                }`}
-              >
-                查全校开课
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {poolFilter === 'FANKC' && onSyncTrainingPlan && (
+                  <button
+                    type="button"
+                    disabled={syncingProgramPlan}
+                    onClick={() => void onSyncTrainingPlan()}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-emerald-100/80 text-emerald-800 border border-emerald-300 text-[11px] font-semibold cursor-pointer transition disabled:opacity-60"
+                    title="从教务系统读取个人完整 4 年培养方案，自动识别跨学年/跨学期方案内跨选课"
+                  >
+                    {syncingProgramPlan ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3 h-3" />
+                    )}
+                    <span>{programPlan ? '刷新培养方案' : '同步培养方案'}</span>
+                  </button>
+                )}
+                <button
+                  onClick={onOpenSchoolCourseSearch}
+                  className={`px-2.5 py-1 rounded-lg text-white text-[11px] font-semibold cursor-pointer shrink-0 transition ${
+                    poolFilter === 'FANKC'
+                      ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : 'bg-amber-600 hover:bg-amber-700'
+                  }`}
+                >
+                  查全校开课
+                </button>
+              </div>
             </div>
             <p className="text-[11px] opacity-90 leading-relaxed">
               {poolFilter === 'FANKC'
-                ? '已自动将教务全校课表中与本专业主修同课程号或面向本行政班的教学班归入此池。若某门教务课属于本专业高年级培养方案，可在「全校开课」或课程详情中一键标为「方案内跨选」。'
+                ? programPlan
+                  ? `已按本专业完整培养方案（共 ${programPlan.courses.length} 门）自动匹配本学期开设的跨学年提前修、跨学年补修、跨学期及模块选修课程；上方可按跨学年类型快捷筛选。`
+                  : '当前仅识别了本学期主修同课号与本班平行班。点击「同步培养方案」或在重新同步时勾选合并教务全校课表，即可跟着个人完整专业培养方案自动识别跨学年方案内跨选！'
                 : '这里展示非本专业培养方案的跨专业/跨学院课程。点进任意课程详情均可一键在「方案内跨选」与「跨专业跨选」之间调整归属。'}
             </p>
           </div>
@@ -779,6 +912,16 @@ export const CourseExplorer = memo(function CourseExplorer({
                 group.classType !== 'FAWKC' &&
                 group.classes.some((c) => c.classType === 'FAWKC');
               const allFromJwxt = group.classes.every((c) => c.dataSource === 'jwxt');
+              const groupPlanScope = group.classes.find(
+                (c) =>
+                  c.planScope === 'advance' ||
+                  c.planScope === 'retake' ||
+                  c.planScope === 'cross_term',
+              )?.planScope;
+              const groupPlanTermLabel = group.classes.find((c) => c.planTermLabel)?.planTermLabel;
+              const allUnscheduled = group.classes.every((c) => isUnscheduledCourse(c));
+              const isPracticeGroup =
+                allUnscheduled && group.classes.some((c) => isPracticeOrInternshipCourse(c));
               const selectedInGroup = group.classes.find((c) =>
                 selectedIdSet.has(c.teachingClassId),
               );
@@ -851,6 +994,26 @@ export const CourseExplorer = memo(function CourseExplorer({
                       {hasOutOfPlanCrossClass && (
                         <span className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
                           含跨专业班
+                        </span>
+                      )}
+                      {groupPlanScope && (
+                        <span
+                          className={`text-[9.5px] font-semibold px-1.5 py-0.5 rounded border ${
+                            groupPlanScope === 'advance'
+                              ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                              : groupPlanScope === 'retake'
+                                ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                : 'bg-teal-50 text-teal-700 border-teal-200'
+                          }`}
+                          title={groupPlanTermLabel ? `计划修读：${groupPlanTermLabel}` : undefined}
+                        >
+                          {PLAN_SCOPE_META[groupPlanScope].shortLabel}
+                          {groupPlanTermLabel ? ` · ${groupPlanTermLabel.split(' · ')[0]}` : ''}
+                        </span>
+                      )}
+                      {allUnscheduled && (
+                        <span className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded bg-teal-50 text-teal-800 border border-teal-200">
+                          {isPracticeGroup ? '实习/未排节次' : '未排节次'}
                         </span>
                       )}
                       {allFromJwxt && group.classType !== 'TYKC' && (
@@ -962,6 +1125,22 @@ export const CourseExplorer = memo(function CourseExplorer({
                                 {cls.dataSource === 'jwxt' && cls.classType !== 'TYKC' && (
                                   <span className="text-[9.5px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
                                     教务课表
+                                  </span>
+                                )}
+                                {cls.planScope &&
+                                  (cls.planScope === 'advance' ||
+                                    cls.planScope === 'retake' ||
+                                    cls.planScope === 'cross_term') && (
+                                    <span className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                      {PLAN_SCOPE_META[cls.planScope].shortLabel}
+                                      {cls.planTermLabel
+                                        ? ` · ${cls.planTermLabel.split(' · ')[0]}`
+                                        : ''}
+                                    </span>
+                                  )}
+                                {isUnscheduledCourse(cls) && (
+                                  <span className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded bg-teal-50 text-teal-800 border border-teal-200">
+                                    {isPracticeOrInternshipCourse(cls) ? '实习/未排节次' : '未排节次'}
                                   </span>
                                 )}
                                 {cls.sportName && (

@@ -13,6 +13,7 @@ import {
   extractSportNameFromText,
   formatPeCourseName,
   isPhysicalEducationCourse,
+  isPracticeOrInternshipCourse,
 } from '../../shared/courseClassification.js';
 import {
   extractCourseSchedule,
@@ -506,6 +507,12 @@ export function normalizeXkfwRecords(
         timeText: rawTimeText,
         locationText: rawLocationText,
       });
+      const isPracticeCourse = isPracticeOrInternshipCourse({
+        courseName,
+        courseTypeName: resolvedTypeName,
+        rawNatureLabel: rawNatureLabel || undefined,
+        remark: remarkText,
+      });
 
       results.push({
         teachingClassId,
@@ -540,6 +547,7 @@ export function normalizeXkfwRecords(
         capacity: asNumber(tc.classCapacity ?? tc.capacity ?? parent.classCapacity),
         selectedCount: asNumber(tc.numberOfSelected ?? tc.selectedCount ?? parent.numberOfSelected),
         firstVolunteerCount: asNumber(tc.numberOfFirstVolunteer ?? parent.numberOfFirstVolunteer),
+        ...(isPracticeCourse ? { isPracticeCourse: true } : {}),
         conflictDesc: asString(tc.conflictDesc ?? parent.conflictDesc) || undefined,
         remark: remarkText,
       });
@@ -558,26 +566,41 @@ export function normalizeSelectedRecords(
   const results: CourseClass[] = [];
 
   for (const raw of rawDataList as Array<Record<string, unknown>>) {
-    const teachingClassId = asString(raw.teachingClassID ?? raw.teachingClassId);
-    const rawCourseName = asString(raw.courseName);
+    const teachingClassId = asString(
+      raw.teachingClassID ?? raw.teachingClassId ?? raw.jxbid ?? raw.JXBID,
+    );
+    const rawCourseName = asString(raw.courseName ?? raw.kcm ?? raw.KCM);
     if (!teachingClassId || !rawCourseName) continue;
 
     const courseNumber = asString(
       raw.courseNumber ?? raw.courseNo ?? raw.courseCode ?? raw.kch ?? raw.KCH ?? raw.kcdm ?? raw.KCDM,
     );
-    const departmentName = asString(raw.departmentName ?? raw.collegeName ?? raw.kkdw) || undefined;
-    const remarkText = asString(raw.extInfo ?? raw.remark) || undefined;
-    const campus = asString(raw.campus) || '1';
-    const campusName = asString(raw.campusName) || campusMap.get(campus) || campus;
-    const rawPlace = asString(raw.teachingPlace);
+    const departmentName =
+      asString(raw.departmentName ?? raw.collegeName ?? raw.kkdw ?? raw.KKDWDM_DISPLAY) ||
+      undefined;
+    const remarkText =
+      asString(raw.extInfo ?? raw.remark ?? raw.bz ?? raw.BZ) || undefined;
+    const campus = asString(raw.campus ?? raw.xq ?? raw.XQ) || '1';
+    const campusName = asString(raw.campusName ?? raw.xqmc) || campusMap.get(campus) || campus;
+    const rawPlace = firstNonEmpty(raw.teachingPlace, raw.skdd, raw.SKDD);
     const rawTimeText = firstNonEmpty(
       raw.classTime,
       raw.teachingTime,
       raw.sksj,
+      raw.SKSJ,
       raw.ypsjdd,
+      raw.YPSJDD,
       raw.timePlace,
     );
-    const rawLocationText = firstNonEmpty(raw.classroomName, raw.classroom, raw.jasmc, raw.skdd);
+    const rawWeekHint = firstNonEmpty(raw.weekName, raw.weeks, raw.skzc, raw.SKZC, raw.zcmc, raw.ZCMC);
+    const rawLocationText = firstNonEmpty(
+      raw.classroomName,
+      raw.classroom,
+      raw.jasmc,
+      raw.JASMC,
+      raw.skdd,
+      raw.SKDD,
+    );
     const rawTimeList = raw.teachingTimeList as RawTeachingTimeItem[] | undefined;
 
     const schedule = extractCourseSchedule({
@@ -632,6 +655,26 @@ export function normalizeSelectedRecords(
       isPublicElective: classType === 'XGXK',
     });
 
+    const resolvedTypeName =
+      firstNonEmpty(
+        hints.courseNatureName,
+        hints.publicCourseTypeName,
+        hints.typeName,
+        classified.displayLabel,
+      ) || '已预置/已选课程';
+    const isPracticeCourse = isPracticeOrInternshipCourse({
+      courseName,
+      courseTypeName: resolvedTypeName,
+      rawNatureLabel:
+        firstNonEmpty(hints.courseNatureName, hints.publicCourseTypeName, hints.typeName) ||
+        undefined,
+      remark: remarkText,
+    });
+    const resolvedClassTime =
+      schedule.sessions.length === 0 && schedule.classTime === '时间待定' && rawWeekHint
+        ? rawWeekHint
+        : schedule.classTime;
+
     results.push({
       teachingClassId,
       courseNumber,
@@ -642,16 +685,10 @@ export function normalizeSelectedRecords(
         sportName || undefined,
       ),
       courseName,
-      teacherName: asString(raw.teacherName),
-      credit: asNumber(raw.credit) ?? 0,
+      teacherName: asString(raw.teacherName ?? raw.skjs ?? raw.SKJS),
+      credit: asNumber(raw.credit ?? raw.xf ?? raw.XF) ?? 0,
       classType,
-      courseTypeName:
-        firstNonEmpty(
-          hints.courseNatureName,
-          hints.publicCourseTypeName,
-          hints.typeName,
-          classified.displayLabel,
-        ) || '已预置/已选课程',
+      courseTypeName: resolvedTypeName,
       courseNature: classified.nature,
       courseNatureSource: classified.source,
       rawNatureLabel:
@@ -663,10 +700,12 @@ export function normalizeSelectedRecords(
       campusName,
       sportName: sportName || undefined,
       teachingPlace: schedule.teachingPlace,
-      classTime: schedule.classTime,
+      classTime: resolvedClassTime,
       rawSchedule: schedule.rawSchedule,
       sessions: schedule.sessions,
       isPreselected: true,
+      ...(isPracticeCourse ? { isPracticeCourse: true } : {}),
+      remark: remarkText,
     });
   }
 

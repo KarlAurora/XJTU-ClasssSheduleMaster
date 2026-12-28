@@ -3,13 +3,19 @@ import type {
   CourseClass,
   CourseNature,
   CoursePoolType,
+  ScheduleOverride,
   SchedulePlan,
   SeasonSchedule,
+  TeachingSession,
   TrainingPlanEntry,
 } from '@shared/types';
 import { extractBatchTermCodes } from '@shared/termCode';
 import { createDemoSnapshot, deriveTrainingPlanFromCatalog } from '@shared/demoData';
-import { sanitizeCourseClass, validateCatalogSnapshot } from '@shared/exporters';
+import {
+  sanitizeCourseClass,
+  sanitizeTeachingSession,
+  validateCatalogSnapshot,
+} from '@shared/exporters';
 
 const LEGACY_STORAGE_KEY = 'xjtu_schedule_master_state_v1';
 const STORAGE_KEY_USER = 'xjtu_schedule_master_user_v2';
@@ -43,6 +49,7 @@ interface StoredUserHotPayload {
   manualCourses: CourseClass[];
   natureOverrides: Record<string, CourseNature>;
   poolOverrides: Record<string, CoursePoolType>;
+  scheduleOverrides?: Record<string, ScheduleOverride>;
   plans: SchedulePlan[];
   activePlanId: string;
   trainingPlan: TrainingPlanEntry[];
@@ -70,6 +77,7 @@ function buildUserHotPayload(
     manualCourses: ws.manualCourses,
     natureOverrides: ws.natureOverrides,
     poolOverrides: ws.poolOverrides,
+    scheduleOverrides: ws.scheduleOverrides,
     plans: ws.plans,
     activePlanId: ws.activePlanId,
     trainingPlan: ws.trainingPlan,
@@ -249,6 +257,8 @@ export interface PersistedWorkspace {
   natureOverrides: Record<string, CourseNature>;
   /** 用户对教学班选课归属的手动标注覆盖（teachingClassId -> CoursePoolType，用于区分方案内跨选/跨专业跨选） */
   poolOverrides: Record<string, CoursePoolType>;
+  /** 用户对教学班排课时间/地点的手动补录覆盖（teachingClassId -> ScheduleOverride，用于实习/实践等未排节次课程） */
+  scheduleOverrides: Record<string, ScheduleOverride>;
   plans: SchedulePlan[];
   activePlanId: string;
   trainingPlan: TrainingPlanEntry[];
@@ -297,6 +307,31 @@ export function sanitizePoolOverrides(raw: unknown): Record<string, CoursePoolTy
     if (typeof v === 'string' && VALID_POOLS.has(v as CoursePoolType)) {
       result[k.slice(0, 120)] = v as CoursePoolType;
     }
+  }
+  return result;
+}
+
+export function sanitizeScheduleOverrides(raw: unknown): Record<string, ScheduleOverride> {
+  const result: Record<string, ScheduleOverride> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const rec = v as Record<string, unknown>;
+    if (!Array.isArray(rec.sessions)) continue;
+    const sessions = rec.sessions
+      .slice(0, 24)
+      .map(sanitizeTeachingSession)
+      .filter((s): s is TeachingSession => Boolean(s));
+    if (sessions.length === 0) continue;
+    const teachingPlace =
+      typeof rec.teachingPlace === 'string' ? rec.teachingPlace.trim().slice(0, 160) : undefined;
+    const note = typeof rec.note === 'string' ? rec.note.trim().slice(0, 200) : undefined;
+    result[k.slice(0, 120)] = {
+      sessions,
+      ...(teachingPlace ? { teachingPlace } : {}),
+      ...(note ? { note } : {}),
+    };
   }
   return result;
 }
@@ -472,6 +507,7 @@ export function sanitizeWorkspaceData(raw: unknown): PersistedWorkspace {
     manualCourses,
     natureOverrides: sanitizeNatureOverrides(obj.natureOverrides),
     poolOverrides: sanitizePoolOverrides(obj.poolOverrides),
+    scheduleOverrides: sanitizeScheduleOverrides(obj.scheduleOverrides),
     plans,
     activePlanId,
     trainingPlan,
@@ -533,6 +569,7 @@ export function createDefaultWorkspace(catalogInput?: CatalogSnapshot): Persiste
     manualCourses: [],
     natureOverrides: {},
     poolOverrides: {},
+    scheduleOverrides: {},
     plans: [planA, planB],
     activePlanId: planA.id,
     trainingPlan: deriveTrainingPlanFromCatalog(catalog.courses),
@@ -580,6 +617,7 @@ export function applyCatalogSync(ws: PersistedWorkspace, catalog: CatalogSnapsho
       manualCourses: ws.manualCourses,
       natureOverrides: ws.natureOverrides,
       poolOverrides: ws.poolOverrides,
+      scheduleOverrides: ws.scheduleOverrides,
       season: ws.season,
       showWeekend: ws.showWeekend,
       creditGoal: ws.creditGoal,
@@ -642,7 +680,15 @@ export function applyCatalogSync(ws: PersistedWorkspace, catalog: CatalogSnapsho
 
   return {
     ...ws,
-    catalog: { ...catalog, courses, selectedIds, studentCode: catalog.studentCode || previous.studentCode },
+    catalog: {
+      ...catalog,
+      courses,
+      selectedIds,
+      studentCode: catalog.studentCode || previous.studentCode,
+      ...(!catalog.programPlan && previous.programPlan
+        ? { programPlan: previous.programPlan }
+        : {}),
+    },
     crossSelectCourses,
     plans,
     trainingPlan,

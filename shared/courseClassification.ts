@@ -617,3 +617,33 @@ export function resolveCourseNature(
     fromJwxt: cls.dataSource === 'jwxt',
   }).nature;
 }
+
+const PRACTICE_OR_INTERNSHIP_REGEX =
+  /(?:专业实习|生产实习|认识实习|毕业实习|工程实习|金工实习|电工电子实习|临床实习|综合实习|教育实习|顶岗实习|实习|社会实践|综合实践|集中实践|实践环节|课程设计|毕业设计|毕业论文|科研训练|工程训练|军事训练|军训|社会调查|创新创业实践)/;
+
+export interface PracticeDetectionInput {
+  courseName?: string;
+  courseTypeName?: string;
+  rawNatureLabel?: string;
+  remark?: string;
+  isPracticeCourse?: boolean;
+}
+
+/**
+ * 识别实习 / 实践 / 课程设计 / 科研训练等通常不走本科教务教室排课系统的实践类课程。
+ */
+export function isPracticeOrInternshipCourse(input: PracticeDetectionInput): boolean {
+  if (input.isPracticeCourse) return true;
+  const text = [input.courseName, input.courseTypeName, input.rawNatureLabel, input.remark]
+    .map(normalizeText)
+    .filter(Boolean)
+    .join(' ');
+  return PRACTICE_OR_INTERNSHIP_REGEX.test(text);
+}
+
+/**
+ * 判断课程当前是否缺乏固定星期/节次排课数据（无法直接渲染在周课表节次格子内）。
+ */
+export function isUnscheduledCourse(cls: Pick<CourseClass, 'sessions'>): boolean {
+  return !cls.sessions || cls.sessions.length === 0;
+}

@@ -1022,10 +1022,10 @@ export function ConnectXkfwModal({
                     />
                     <span>
                       <strong className="font-semibold">
-                        同步时自动合并本科教务全校课表 (jwxt)
+                        同步时自动合并本科教务全校课表与个人培养方案 (jwxt)
                       </strong>
                       <span className="block text-[11px] text-amber-800 mt-0.5">
-                        自动补齐第一轮未开放的跨选课：与本专业培养方案同课号/面向本班的平行班自动归为「方案内跨选 (FANKC)」，其余专业课归为「跨专业跨选 (FAWKC)」，并补全通识核心/选修分类
+                        自动拉取本专业完整培养方案（大一~大四）与全校开课表：精准识别跨学年提前修/补修及同课平行班归入「方案内跨选 (FANKC)」，其余外专业课归入「跨专业跨选 (FAWKC)」，并补全通识分类与未排节次实践课信息
                       </span>
                     </span>
                   </label>

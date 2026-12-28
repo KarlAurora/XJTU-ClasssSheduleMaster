@@ -26,6 +26,7 @@ export async function exportTimetablePng(opts: PngExportOptions): Promise<void> 
   const periods = 11;
   const bell = XJTU_BELL_SCHEDULE[season];
   const analysis = analyzePlan(classes);
+  const unscheduled = classes.filter((c) => c.sessions.length === 0);
 
   const scale = 2;
   const leftColW = 86;
@@ -33,11 +34,12 @@ export async function exportTimetablePng(opts: PngExportOptions): Promise<void> 
   const headerH = 84;
   const dayHeaderH = 42;
   const rowH = 64;
+  const unscheduledBandH = unscheduled.length > 0 ? 46 : 0;
   const footerH = 40;
   const padX = 24;
 
   const width = padX * 2 + leftColW + dayColW * days;
-  const height = headerH + dayHeaderH + rowH * periods + footerH + 20;
+  const height = headerH + dayHeaderH + rowH * periods + unscheduledBandH + footerH + 20;
 
   const canvas = document.createElement('canvas');
   canvas.width = width * scale;
@@ -220,8 +222,40 @@ export async function exportTimetablePng(opts: PngExportOptions): Promise<void> 
     }
   }
 
+  // 未排固定节次 / 实践实习课程补充行（保证导出图片与顶部总门数/总学分一致）
+  const gridBottom = gridTop + dayHeaderH + rowH * periods;
+  if (unscheduled.length > 0) {
+    const bandY = gridBottom + 8;
+    const bandW = leftColW + dayColW * days;
+    drawRoundRect(ctx, gridLeft, bandY, bandW, 34, 8);
+    ctx.fillStyle = '#F0FDFA';
+    ctx.fill();
+    ctx.strokeStyle = '#99F6E4';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#115E59';
+    ctx.font = '600 12px "PingFang SC", "Microsoft YaHei UI", sans-serif';
+    const summaryText = `未排固定节次 / 实践实习（${unscheduled.length} 门）：${unscheduled
+      .map((c) => {
+        const detail = [
+          `${c.credit}学分`,
+          c.teacherName || '',
+          c.classTime && c.classTime !== '时间待定' ? c.classTime : '不占固定节次',
+        ]
+          .filter(Boolean)
+          .join('·');
+        return `${c.courseName}(${detail})`;
+      })
+      .join('；')}`;
+    const line = wrapText(ctx, summaryText, bandW - 24, 1)[0] ?? summaryText;
+    ctx.fillText(line, gridLeft + 12, bandY + 17);
+  }
+
   // 页脚图例
-  const footerY = gridTop + dayHeaderH + rowH * periods + 22;
+  const footerY = gridBottom + unscheduledBandH + 22;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   let legendX = padX;

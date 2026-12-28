@@ -5,6 +5,8 @@ import type {
   CoursePoolType,
   DepartmentOption,
   ElectiveCategoryOption,
+  MajorProgramPlan,
+  ProgramPlanCourse,
   SchoolCourseSearchParams,
   SchoolCourseSearchResult,
   TermOption,
@@ -17,8 +19,17 @@ import {
   extractSportNameFromText,
   formatPeCourseName,
   isPhysicalEducationCourse,
+  isPracticeOrInternshipCourse,
   resolveCourseNature,
 } from '../../shared/courseClassification.js';
+import {
+  buildProgramPlanCourseIndex,
+  classifyPlanScope,
+  formatPlanScopeCourseTypeName,
+  inferPlanCourseNature,
+  parseGradeYear,
+  resolvePlanCourseTiming,
+} from '../../shared/programPlan.js';
 import {
   backfillSessionLocations,
   extractCourseSchedule,
@@ -34,6 +45,21 @@ const CURRENT_TERM_URL = `${KCBCX_BASE}/modules/bjkcb/dqxnxq.do`;
 const TERM_LIST_URL = `${KCBCX_BASE}/modules/bjkcb/xnxqcx.do`;
 const DEPT_URL = `${JWXT_BASE_URL}/jwapp/code/44e02e19-e31b-4916-91b2-0a04380cbd3a.do`;
 const SCHOOL_COURSE_QUERY_URL = `${KCBCX_BASE}/modules/qxkcb/qxfbkccx.do`;
+
+const HOMEAPP_CURRENT_USER_URL = `${JWXT_BASE_URL}/jwapp/sys/homeapp/api/home/currentUser.do`;
+const HOMEAPP_CHANGE_ROLE_URL = `${JWXT_BASE_URL}/jwapp/sys/homeapp/api/home/changeAppRole.do`;
+const JWPUB_SET_ROLE_URL = `${JWXT_BASE_URL}/jwapp/sys/jwpubapp/pub/setJwCommonAppRole.do`;
+
+const XSFACX_INDEX_URL = `${JWXT_BASE_URL}/jwapp/sys/xsfacx/*default/index.do`;
+const XSFACX_PERSONAL_PLAN_URL = `${JWXT_BASE_URL}/jwapp/sys/xsfacx/modules/pyfacxepg/grpyfacx.do`;
+const QXFACX_INDEX_URL = `${JWXT_BASE_URL}/jwapp/sys/qxfacx/*default/index.do`;
+const QXFACX_PLAN_LIST_URL = `${JWXT_BASE_URL}/jwapp/sys/qxfacx/modules/pyfacxepg/qxpyfacxzl.do`;
+const PYFA_GROUPS_URL = `${JWXT_BASE_URL}/jwapp/sys/jwpubapp/modules/pyfa/kzcx.do`;
+const PYFA_COURSES_URL = `${JWXT_BASE_URL}/jwapp/sys/jwpubapp/modules/pyfa/kzkccx.do`;
+const PYFA_COURSES_ALT_URL = `${JWXT_BASE_URL}/jwapp/sys/jwpubapp/modules/pyfa/kzkccxnddz.do`;
+
+const WDKB_INDEX_URL = `${JWXT_BASE_URL}/jwapp/sys/wdkb/*default/index.do`;
+const WDKB_UNSCHEDULED_URL = `${JWXT_BASE_URL}/jwapp/sys/wdkb/modules/xskcb/xswpkc.do`;
 
 const KCBCX_AJAX_HEADERS: Record<string, string> = {
   Accept: 'application/json, text/javascript, */*; q=0.01',
@@ -195,6 +221,12 @@ export function normalizeJwxtSchoolCourseRows(
     const classGroup = asString(raw.SKBJ);
     // 载荷瘦身：classGroup 已有独立字段、dataSource='jwxt' 前端已渲染徽章，避免万级课程重复拼接长固定模板文案
     const compactRemark = remarkRaw || undefined;
+    const isPracticeCourse = isPracticeOrInternshipCourse({
+      courseName,
+      courseTypeName: classified.displayLabel || natureDisplay,
+      rawNatureLabel: [electiveDisplay, natureDisplay].filter(Boolean).join(' / ') || undefined,
+      remark: compactRemark,
+    });
 
     results.push({
       teachingClassId,
@@ -237,6 +269,7 @@ export function normalizeJwxtSchoolCourseRows(
       sessions: schedule.sessions,
       capacity: asNumber(raw.KRL),
       selectedCount: asNumber(raw.XKZRS ?? raw.NSXKRS),
+      ...(isPracticeCourse ? { isPracticeCourse: true } : {}),
       remark: compactRemark,
     });
   }
@@ -307,10 +340,196 @@ export function buildJwxtQuerySetting(params: SchoolCourseSearchParams): string 
   return JSON.stringify(parts);
 }
 
+export interface TrainingPlanSummaryOption {
+  planCode: string;
+  planName: string;
+  routeCode?: string;
+  routeName?: string;
+  grade?: string;
+  majorName?: string;
+  departmentName?: string;
+  requiredCredits?: number;
+}
+
+export interface UnscheduledCourseHint {
+  teachingClassId: string;
+  courseNumber: string;
+  courseName: string;
+  teacherName: string;
+  weekText: string;
+  credit?: number;
+}
+
+/**
+ * 将本科教务系统 xswpkc.do 返回的未排固定节次课程（如专业实习、科研训练、实践课）归一化为辅助元数据。
+ */
+export function normalizeJwxtUnscheduledRows(rows: unknown): UnscheduledCourseHint[] {
+  if (!Array.isArray(rows)) return [];
+  const results: UnscheduledCourseHint[] = [];
+  for (const raw of rows as Array<Record<string, unknown>>) {
+    const courseName = asString(raw.KCM);
+    if (!courseName) continue;
+    const courseNumber = asString(raw.KCH).toUpperCase();
+    const teachingClassId =
+      asString(raw.JXBID) || (courseNumber ? `${courseNumber}-${asString(raw.KXH)}` : '');
+    results.push({
+      teachingClassId,
+      courseNumber,
+      courseName,
+      teacherName: asString(raw.SKJS),
+      weekText: asString(raw.SKZC ?? raw.ZCMC),
+      credit: asNumber(raw.XF),
+    });
+  }
+  return results;
+}
+
+/**
+ * 将本科教务系统个人培养方案接口 (grpyfacx.do + kzcx.do + kzkccx.do) 返回的原始行归一化为标准 MajorProgramPlan。
+ * 完整保留大一~大四各学年/学期的计划修读时段与课程组层次，供跨学年「方案内跨选」精准匹配。
+ */
+export function normalizeJwxtTrainingPlan(
+  planRow: Record<string, unknown>,
+  groupRows: unknown,
+  courseRows: unknown,
+): MajorProgramPlan {
+  const planCode = asString(planRow.PYFADM);
+  const planName = asString(planRow.PYFAMC) || planCode;
+  const rawGrade = asString(
+    planRow.XZNJ ?? planRow.NJDM ?? planRow.XZNJ_DISPLAY ?? planRow.NJDM_DISPLAY,
+  );
+  const parsedGrade = parseGradeYear(rawGrade) ?? parseGradeYear(planName);
+  const grade = parsedGrade ? String(parsedGrade) : rawGrade.replace(/级$/, '') || undefined;
+
+  const groupMetaById = new Map<
+    string,
+    {
+      id: string;
+      parentId: string;
+      name: string;
+      natureName: string;
+      categoryName: string;
+    }
+  >();
+
+  if (Array.isArray(groupRows)) {
+    for (const raw of groupRows as Array<Record<string, unknown>>) {
+      const id = asString(raw.KZH);
+      if (!id) continue;
+      const parentRaw = asString(raw.FKZH);
+      const parentId =
+        parentRaw && parentRaw !== '-1' && parentRaw !== 'null' && parentRaw !== planCode
+          ? parentRaw
+          : '';
+      groupMetaById.set(id, {
+        id,
+        parentId,
+        name: asString(raw.KZM),
+        natureName: asString(raw.KCXZDM_DISPLAY),
+        categoryName: asString(raw.KCLBDM_DISPLAY),
+      });
+    }
+  }
+
+  const groupPathCache = new Map<string, string>();
+  const resolveGroupPath = (id: string): string => {
+    if (!id) return '';
+    const cached = groupPathCache.get(id);
+    if (cached !== undefined) return cached;
+    const parts: string[] = [];
+    const visited = new Set<string>();
+    let cur = id;
+    while (cur && !visited.has(cur)) {
+      visited.add(cur);
+      const node = groupMetaById.get(cur);
+      if (!node) break;
+      if (node.name) parts.unshift(node.name);
+      cur = node.parentId;
+    }
+    const joined = parts.join(' / ');
+    groupPathCache.set(id, joined);
+    return joined;
+  };
+
+  const courses: ProgramPlanCourse[] = [];
+  if (Array.isArray(courseRows)) {
+    for (const raw of courseRows as Array<Record<string, unknown>>) {
+      const courseNumber = asString(raw.KCH).toUpperCase();
+      const courseName = asString(raw.KCM);
+      if (!courseNumber && !courseName) continue;
+
+      const groupId = asString(raw.KZH);
+      const gMeta = groupId ? groupMetaById.get(groupId) : undefined;
+      const groupName = gMeta?.name || asString(raw.KZM) || undefined;
+      const groupPath = (groupId ? resolveGroupPath(groupId) : '') || groupName;
+      const natureName = asString(raw.KCXZDM_DISPLAY) || gMeta?.natureName || undefined;
+      const categoryName = asString(raw.KCLBDM_DISPLAY) || gMeta?.categoryName || undefined;
+
+      const plannedYear = asString(raw.JHXNDM_DISPLAY ?? raw.JHXNDM) || undefined;
+      const plannedTerm = asString(raw.JHXQDM_DISPLAY ?? raw.JHXQDM) || undefined;
+      const xnxqRaw = asString(raw.XNXQ_DISPLAY ?? raw.XNXQ) || undefined;
+      const semNum = asNumber(raw.XDXNXQ ?? raw.JYXDXQ);
+      const plannedSemester =
+        semNum !== undefined && Number.isInteger(semNum) && semNum >= 1 && semNum <= 12
+          ? semNum
+          : undefined;
+
+      const timing = resolvePlanCourseTiming(
+        {
+          plannedYear,
+          plannedTerm,
+          plannedTermCode: xnxqRaw,
+          plannedSemester,
+          plannedTermLabel: xnxqRaw,
+        },
+        grade,
+      );
+
+      const combinedNatureText = [natureName, categoryName, groupPath].filter(Boolean).join(' ');
+      const isRequiredFlag =
+        (/必修|主干/.test(combinedNatureText) || asString(raw.SFZGKC_DISPLAY) === '是') &&
+        !/选修|限选|任选/.test(combinedNatureText);
+
+      const draft: ProgramPlanCourse = {
+        courseNumber,
+        courseName,
+        credit: asNumber(raw.XF),
+        groupId: groupId || undefined,
+        groupName,
+        groupPath,
+        natureName,
+        categoryName,
+        plannedYear,
+        plannedTerm,
+        plannedTermCode: timing.plannedTermCode,
+        plannedSemester: timing.plannedSemester,
+        plannedTermLabel: timing.label || undefined,
+        departmentName: asString(raw.KKDWDM_DISPLAY) || undefined,
+        required: isRequiredFlag,
+      };
+      draft.courseNature = inferPlanCourseNature(draft);
+      courses.push(draft);
+    }
+  }
+
+  return {
+    planCode: planCode || planName,
+    planName,
+    grade,
+    majorName: asString(planRow.ZYDM_DISPLAY ?? planRow.ZYMC) || undefined,
+    departmentName: asString(planRow.YXDM_DISPLAY ?? planRow.DWDM_DISPLAY) || undefined,
+    routeName: asString(planRow.XDLXDM_DISPLAY) || undefined,
+    requiredCredits: asNumber(planRow.ZSYQXF),
+    fetchedAt: new Date().toISOString(),
+    courses,
+  };
+}
+
 export interface UnifiedMergeStats {
   xkfwCount: number;
   jwxtAddedCount: number;
   jwxtAddedInPlanCount: number;
+  jwxtAddedCrossYearInPlanCount: number;
   jwxtAddedPeCount: number;
   jwxtAddedCrossCount: number;
   jwxtAddedGeneralCount: number;
@@ -319,6 +538,9 @@ export interface UnifiedMergeStats {
 
 export interface MergeCatalogOptions {
   studentProfile?: StudentProfileHints;
+  programPlan?: MajorProgramPlan | null;
+  currentTermCode?: string;
+  unscheduledHints?: UnscheduledCourseHint[];
 }
 
 const GENERIC_CLASS_GROUP_REGEX = /^(?:全校|校公选|通识|公选|跨选|体育|重修|辅修)/;
@@ -405,6 +627,24 @@ export function mergeXkfwAndJwxtCourses(
   jwxtCourses: CourseClass[],
   options?: MergeCatalogOptions,
 ): { courses: CourseClass[]; stats: UnifiedMergeStats } {
+  const programPlan = options?.programPlan ?? null;
+  const programPlanIndex = buildProgramPlanCourseIndex(programPlan);
+  const currentTermCode = options?.currentTermCode;
+  const studentGrade = programPlan?.grade || options?.studentProfile?.grade;
+  const isStandaloneJwxt = xkfwCourses.length === 0;
+
+  const unscheduledById = new Map<string, UnscheduledCourseHint>();
+  const unscheduledByNo = new Map<string, UnscheduledCourseHint>();
+  for (const hint of options?.unscheduledHints ?? []) {
+    if (hint.teachingClassId && !unscheduledById.has(hint.teachingClassId)) {
+      unscheduledById.set(hint.teachingClassId, hint);
+    }
+    const hcno = normalizeCourseNumber(hint.courseNumber);
+    if (hcno && !unscheduledByNo.has(hcno)) {
+      unscheduledByNo.set(hcno, hint);
+    }
+  }
+
   const jwxtById = new Map<string, CourseClass>();
   const jwxtByCourseNo = new Map<string, CourseClass>();
   const jwxtPeCourseNoByTier = new Map<number, string>();
@@ -472,6 +712,66 @@ export function mergeXkfwAndJwxtCourses(
 
     const cno = normalizeCourseNumber(updated.courseNumber);
     const courseMatch = exactMatch ?? (cno ? jwxtByCourseNo.get(cno) : undefined);
+
+    // 若选课系统返回了无排课节次的已选课（如专业实习、实践课），尝试用教务未排课清单 (xswpkc.do) 补齐缺失的教师/周次/学分
+    if (updated.sessions.length === 0 && (unscheduledById.size > 0 || unscheduledByNo.size > 0)) {
+      const hint =
+        unscheduledById.get(updated.teachingClassId) ??
+        (cno ? unscheduledByNo.get(cno) : undefined);
+      if (hint) {
+        if (!updated.teacherName && hint.teacherName) {
+          updated.teacherName = hint.teacherName;
+          didEnrich = true;
+        }
+        if (!updated.courseNumber && hint.courseNumber) {
+          updated.courseNumber = hint.courseNumber;
+          didEnrich = true;
+        }
+        if (!updated.credit && hint.credit) {
+          updated.credit = hint.credit;
+          didEnrich = true;
+        }
+        if (
+          hint.weekText &&
+          (!updated.classTime || updated.classTime === '时间待定')
+        ) {
+          updated.classTime = hint.weekText;
+          didEnrich = true;
+        }
+      }
+    }
+
+    // 用完整个人专业培养方案补强已有 TJKC / FANKC 课程的跨学年/模块/性质元数据
+    const xkfwPlanMatch = cno ? programPlanIndex.get(cno) : undefined;
+    if (xkfwPlanMatch) {
+      const scopeInfo = classifyPlanScope(xkfwPlanMatch, currentTermCode, studentGrade);
+      const planGroupName = xkfwPlanMatch.groupName || xkfwPlanMatch.groupPath || undefined;
+      if (!updated.planScope && (updated.classType === 'TJKC' || updated.classType === 'FANKC')) {
+        updated.planScope = scopeInfo.planScope;
+        didEnrich = true;
+      }
+      if (!updated.planTermLabel && scopeInfo.planTermLabel) {
+        updated.planTermLabel = scopeInfo.planTermLabel;
+        didEnrich = true;
+      }
+      if (!updated.planGroupName && planGroupName) {
+        updated.planGroupName = planGroupName;
+        didEnrich = true;
+      }
+      if (updated.plannedSemester === undefined && scopeInfo.plannedSemester !== undefined) {
+        updated.plannedSemester = scopeInfo.plannedSemester;
+        didEnrich = true;
+      }
+      if (updated.classType === 'TJKC' || updated.classType === 'FANKC') {
+        const curNature = resolveCourseNature(updated);
+        const planNature = inferPlanCourseNature(xkfwPlanMatch);
+        if (curNature === 'unknown' && planNature !== 'unknown') {
+          updated.courseNature = planNature;
+          updated.courseNatureSource = 'jwxt';
+          didEnrich = true;
+        }
+      }
+    }
 
     if (courseMatch) {
       // 若 xkfw 未给出明确细分性质（尤其通识核心 vs 通识选修），用 jwxt 的权威字段补强
@@ -637,6 +937,7 @@ export function mergeXkfwAndJwxtCourses(
   }
 
   let jwxtAddedInPlanCount = 0;
+  let jwxtAddedCrossYearInPlanCount = 0;
   let jwxtAddedPeCount = 0;
   let jwxtAddedCrossCount = 0;
   let jwxtAddedGeneralCount = 0;
@@ -757,11 +1058,22 @@ export function mergeXkfwAndJwxtCourses(
       continue;
     }
 
-    // 3) 课程号已在本专业 TJKC / FANKC 培养方案中 -> 自动识别为「方案内跨选 (FANKC)」
+    // 3) 课程号已在本学期 xkfw TJKC / FANKC 中 -> 自动识别为「方案内跨选 (FANKC · 本学期平行班)」
     const inPlanRef = cno ? xkfwInPlanByCourseNo.get(cno) : undefined;
+    const planCourse = cno ? programPlanIndex.get(cno) : undefined;
     if (inPlanRef) {
       const refNature = resolveCourseNature(inPlanRef);
-      const resolvedNature = refNature !== 'cross_elective' ? refNature : 'unknown';
+      const planNature = planCourse ? inferPlanCourseNature(planCourse) : 'unknown';
+      const resolvedNature =
+        refNature !== 'cross_elective' && refNature !== 'unknown'
+          ? refNature
+          : planNature !== 'unknown'
+            ? planNature
+            : 'unknown';
+      const scopeInfo = planCourse
+        ? classifyPlanScope(planCourse, currentTermCode, studentGrade)
+        : { planScope: 'current_term' as const, planTermLabel: '', plannedSemester: undefined };
+      const planGroupName = planCourse?.groupName || planCourse?.groupPath || undefined;
       const refLabel =
         inPlanRef.courseTypeName && !GENERIC_XKFW_TYPE_NAMES.has(inPlanRef.courseTypeName)
           ? `${inPlanRef.courseTypeName} · 方案内平行班`
@@ -773,6 +1085,10 @@ export function mergeXkfwAndJwxtCourses(
         courseNature: resolvedNature,
         courseNatureSource: inPlanRef.courseNatureSource ?? 'xkfw',
         courseTypeName: refLabel,
+        planScope: scopeInfo.planScope,
+        planTermLabel: scopeInfo.planTermLabel || undefined,
+        planGroupName,
+        plannedSemester: scopeInfo.plannedSemester,
         remark: [
           jc.classGroup ? `面向班级：${jc.classGroup}` : '',
           '本专业培养方案内同课程其他教学班（来自教务全校课表，可用于提前规划方案内跨选）',
@@ -781,6 +1097,63 @@ export function mergeXkfwAndJwxtCourses(
           .join(' · '),
       });
       jwxtAddedInPlanCount++;
+      if (
+        scopeInfo.planScope === 'advance' ||
+        scopeInfo.planScope === 'retake' ||
+        scopeInfo.planScope === 'cross_term'
+      ) {
+        jwxtAddedCrossYearInPlanCount++;
+      }
+      continue;
+    }
+
+    // 3b) 课程号命中学生完整个人专业培养方案（覆盖大一~大四全部学年）-> 识别跨学年/跨学期「方案内跨选 (FANKC)」
+    if (planCourse && programPlan) {
+      const scopeInfo = classifyPlanScope(planCourse, currentTermCode, studentGrade);
+      const planGroupName = planCourse.groupName || planCourse.groupPath || undefined;
+      const planNature = inferPlanCourseNature(planCourse);
+      const jcNature = resolveCourseNature(jc);
+      const resolvedNature =
+        planNature !== 'unknown'
+          ? planNature
+          : jcNature === 'cross_elective'
+            ? 'major_elective'
+            : jcNature;
+      const targetPool: CoursePoolType =
+        isStandaloneJwxt && scopeInfo.planScope === 'current_term' ? 'TJKC' : 'FANKC';
+
+      merged.push({
+        ...jc,
+        classType: targetPool,
+        courseNature: resolvedNature,
+        courseNatureSource: planNature !== 'unknown' ? 'jwxt' : 'inferred',
+        courseTypeName:
+          targetPool === 'TJKC'
+            ? planGroupName
+              ? `培养方案本学期 · ${planGroupName}`
+              : '培养方案本学期课程'
+            : formatPlanScopeCourseTypeName(scopeInfo.planScope, planGroupName),
+        planScope: scopeInfo.planScope,
+        planTermLabel: scopeInfo.planTermLabel || undefined,
+        planGroupName,
+        plannedSemester: scopeInfo.plannedSemester,
+        remark: [
+          jc.classGroup ? `面向班级：${jc.classGroup}` : '',
+          `命中培养方案「${programPlan.planName}」`,
+          scopeInfo.planTermLabel ? `计划修读：${scopeInfo.planTermLabel}` : '',
+          planGroupName ? `模块：${planGroupName}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+      });
+      jwxtAddedInPlanCount++;
+      if (
+        scopeInfo.planScope === 'advance' ||
+        scopeInfo.planScope === 'retake' ||
+        scopeInfo.planScope === 'cross_term'
+      ) {
+        jwxtAddedCrossYearInPlanCount++;
+      }
       continue;
     }
 
@@ -795,6 +1168,7 @@ export function mergeXkfwAndJwxtCourses(
           courseNature: jcNature === 'cross_elective' ? 'major_elective' : jcNature,
           courseNatureSource: jcNature === 'cross_elective' ? 'inferred' : jc.courseNatureSource,
           courseTypeName: '方案内跨选（面向本班）',
+          planScope: 'current_term',
           remark: [
             `面向班级：${jc.classGroup}`,
             '来源：教务全校课表（面向本行政班，已自动归入方案内跨选，可在课程详情调整）',
@@ -816,6 +1190,7 @@ export function mergeXkfwAndJwxtCourses(
       xkfwCount: xkfwCourses.length,
       jwxtAddedCount: jwxtAddedInPlanCount + jwxtAddedCrossCount + jwxtAddedGeneralCount,
       jwxtAddedInPlanCount,
+      jwxtAddedCrossYearInPlanCount,
       jwxtAddedPeCount,
       jwxtAddedCrossCount,
       jwxtAddedGeneralCount,
@@ -830,9 +1205,17 @@ export function mergeXkfwAndJwxtCourses(
  */
 export class JwxtSchoolCourseClient {
   private kcbcxInitialized = false;
+  private xsfacxInitialized = false;
+  private qxfacxInitialized = false;
+  private wdkbInitialized = false;
+  private studentRoleId = '';
+  private studentRoleApplied = false;
   private cachedTerms: TermOption[] | null = null;
   private cachedDepartments: DepartmentOption[] | null = null;
   private cachedCurrentTerm = '';
+  private cachedTrainingPlansByCode = new Map<string, MajorProgramPlan>();
+  private cachedAvailablePlans: TrainingPlanSummaryOption[] | null = null;
+  private cachedPrimaryPlanCode = '';
   private syncInFlight = false;
   private cacheEpoch: number;
   private readyInFlight: { epoch: number; promise: Promise<number> } | null = null;
@@ -863,9 +1246,17 @@ export class JwxtSchoolCourseClient {
 
   public clearCache(): void {
     this.kcbcxInitialized = false;
+    this.xsfacxInitialized = false;
+    this.qxfacxInitialized = false;
+    this.wdkbInitialized = false;
+    this.studentRoleId = '';
+    this.studentRoleApplied = false;
     this.cachedTerms = null;
     this.cachedDepartments = null;
     this.cachedCurrentTerm = '';
+    this.cachedTrainingPlansByCode.clear();
+    this.cachedAvailablePlans = null;
+    this.cachedPrimaryPlanCode = '';
     this.readyInFlight = null;
     this.metadataInFlight = null;
   }
@@ -1250,6 +1641,363 @@ export class JwxtSchoolCourseClient {
   }
 
   /**
+   * 切换到网页端「学生」身份后再初始化指定教务子应用上下文。
+   * 说明：移动教务登录可能把服务端当前身份切为「移动应用学生」，导致 xsfacx / qxfacx 返回 403；
+   * 先通过 homeapp currentUser.do 查出「学生」roleId 并按需切回即可恢复只读访问。
+   */
+  private async ensureAppContext(
+    opEpoch: number,
+    app: 'xsfacx' | 'qxfacx' | 'wdkb',
+  ): Promise<void> {
+    if (app === 'xsfacx' && this.xsfacxInitialized) return;
+    if (app === 'qxfacx' && this.qxfacxInitialized) return;
+    if (app === 'wdkb' && this.wdkbInitialized) return;
+
+    const indexUrl =
+      app === 'xsfacx'
+        ? XSFACX_INDEX_URL
+        : app === 'qxfacx'
+          ? QXFACX_INDEX_URL
+          : WDKB_INDEX_URL;
+
+    if (!this.studentRoleApplied) {
+      try {
+        const userResp = await this.cas.http.request(HOMEAPP_CURRENT_USER_URL, {
+          method: 'GET',
+          headers: {
+            Referer: `${JWXT_BASE_URL}/jwapp/sys/homeapp/home/index.html?av=&contextPath=/jwapp`,
+          },
+          timeoutMs: 12000,
+        });
+        if (this.cas.currentEpoch !== opEpoch) {
+          throw new Error('会话已重置，操作已取消');
+        }
+        const parsed = JSON.parse(userResp.bodyText) as {
+          datas?: {
+            userGroups?: Array<{
+              roleId?: string;
+              roleName?: string;
+              currentRole?: boolean | string;
+            }>;
+          };
+        };
+        const groups = parsed.datas?.userGroups ?? [];
+        const studentRole =
+          groups.find((g) => asString(g.roleName) === '学生') ??
+          groups.find((g) => asString(g.roleName).includes('本科')) ??
+          null;
+        const roleId = asString(studentRole?.roleId);
+        if (roleId) {
+          this.studentRoleId = roleId;
+          const isAlreadyCurrent =
+            studentRole?.currentRole === true || asString(studentRole?.currentRole) === 'true';
+          if (!isAlreadyCurrent) {
+            await this.cas.http.request(HOMEAPP_CHANGE_ROLE_URL, {
+              method: 'POST',
+              headers: {
+                'X-Requested-With': 'XMLHttpRequest',
+                Referer: `${JWXT_BASE_URL}/jwapp/sys/homeapp/home/index.html?av=&contextPath=/jwapp`,
+              },
+              form: { appRole: roleId },
+              timeoutMs: 12000,
+            });
+          }
+        }
+      } catch (err) {
+        if (this.cas.currentEpoch !== opEpoch) throw err;
+        // 身份探测失败不阻断直接尝试初始化应用上下文
+      }
+      this.studentRoleApplied = true;
+    }
+
+    if (this.studentRoleId && (app === 'xsfacx' || app === 'qxfacx')) {
+      try {
+        await this.cas.http.request(JWPUB_SET_ROLE_URL, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json, text/javascript, */*; q=0.01',
+            'X-Requested-With': 'XMLHttpRequest',
+            Referer: indexUrl,
+          },
+          form: { ROLEID: this.studentRoleId },
+          timeoutMs: 12000,
+        });
+      } catch (err) {
+        if (this.cas.currentEpoch !== opEpoch) throw err;
+      }
+    }
+
+    await this.cas.http.request(indexUrl, {
+      method: 'GET',
+      headers: { Accept: 'text/html' },
+      timeoutMs: 18000,
+    });
+    if (this.cas.currentEpoch !== opEpoch) {
+      throw new Error('会话已重置，操作已取消');
+    }
+
+    if (app === 'xsfacx') this.xsfacxInitialized = true;
+    else if (app === 'qxfacx') this.qxfacxInitialized = true;
+    else this.wdkbInitialized = true;
+  }
+
+  private async postJwxtTableRows(
+    url: string,
+    tableKey: string,
+    referer: string,
+    opEpoch: number,
+    form: Record<string, string> = {},
+    paginated = false,
+  ): Promise<Array<Record<string, unknown>>> {
+    const fetchPage = async (pageNumber: number, pageSize: number) => {
+      const resp = await this.cas.http.request(url, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json, text/javascript, */*; q=0.01',
+          'X-Requested-With': 'XMLHttpRequest',
+          Referer: referer,
+        },
+        form: paginated
+          ? { ...form, pageNumber: String(pageNumber), pageSize: String(pageSize) }
+          : form,
+        timeoutMs: 20000,
+      });
+      if (this.cas.currentEpoch !== opEpoch) {
+        throw new Error('会话已重置，操作已取消');
+      }
+      if (resp.finalUrl.includes('login.xjtu.edu.cn')) {
+        throw new Error('教务系统登录态已失效，请重新登录');
+      }
+      if (resp.status < 200 || resp.status >= 300) {
+        throw new Error(`教务培养方案接口请求失败（HTTP ${resp.status}）`);
+      }
+      const parsed = JSON.parse(resp.bodyText) as {
+        code?: string | number;
+        datas?: Record<string, { totalSize?: number | string; rows?: unknown }>;
+      };
+      const code = asString(parsed.code);
+      if (code && code !== '0') {
+        throw new Error(`教务培养方案接口返回异常（code=${code}）`);
+      }
+      const block = parsed.datas?.[tableKey];
+      const rows = Array.isArray(block?.rows)
+        ? (block!.rows as Array<Record<string, unknown>>)
+        : [];
+      const totalSize = Number(block?.totalSize ?? rows.length) || rows.length;
+      return { rows, totalSize };
+    };
+
+    const pageSize = 500;
+    const first = await fetchPage(1, pageSize);
+    if (!paginated || first.rows.length === 0 || first.totalSize <= first.rows.length) {
+      return first.rows;
+    }
+
+    const all = [...first.rows];
+    const totalPages = Math.min(10, Math.ceil(first.totalSize / pageSize));
+    for (let p = 2; p <= totalPages && all.length < first.totalSize; p++) {
+      const next = await fetchPage(p, pageSize);
+      if (next.rows.length === 0) break;
+      all.push(...next.rows);
+    }
+    return all;
+  }
+
+  /**
+   * 从本科教务系统 (jwxt.xjtu.edu.cn) 只读拉取学生本人的完整专业培养方案（覆盖大一~大四全学年课程）。
+   * 优先走个人培养方案接口 (xsfacx/grpyfacx.do)，若无结果且具备专业与年级信息则温和回退至全校方案查询 (qxfacx)。
+   */
+  public async fetchTrainingPlan(opts?: {
+    studentProfile?: StudentProfileHints;
+    planCode?: string;
+    forceRefresh?: boolean;
+  }): Promise<{
+    plan: MajorProgramPlan | null;
+    availablePlans: TrainingPlanSummaryOption[];
+  }> {
+    const opEpoch = await this.ensureReady();
+    const requestedCode = (opts?.planCode || '').trim();
+
+    if (!opts?.forceRefresh) {
+      const targetKey = requestedCode || this.cachedPrimaryPlanCode;
+      if (targetKey && this.cachedTrainingPlansByCode.has(targetKey)) {
+        return {
+          plan: this.cachedTrainingPlansByCode.get(targetKey)!,
+          availablePlans: this.cachedAvailablePlans ?? [],
+        };
+      }
+    }
+
+    let planRows: Array<Record<string, unknown>> = [];
+    let activeApp: 'xsfacx' | 'qxfacx' = 'xsfacx';
+
+    try {
+      await this.ensureAppContext(opEpoch, 'xsfacx');
+      planRows = await this.postJwxtTableRows(
+        XSFACX_PERSONAL_PLAN_URL,
+        'grpyfacx',
+        XSFACX_INDEX_URL,
+        opEpoch,
+      );
+    } catch (err) {
+      if (this.cas.currentEpoch !== opEpoch) throw err;
+      planRows = [];
+    }
+
+    // 个人方案入口无结果时，若已有学生专业与年级线索，尝试只读查询全校已发布主修培养方案兜底
+    if (
+      planRows.length === 0 &&
+      opts?.studentProfile?.majorName &&
+      parseGradeYear(opts.studentProfile.grade)
+    ) {
+      const gradeYear = String(parseGradeYear(opts.studentProfile.grade)!);
+      const majorName = opts.studentProfile.majorName.trim();
+      try {
+        await this.ensureAppContext(opEpoch, 'qxfacx');
+        const setting = [
+          [{ name: 'PYFAMC', value: majorName, builder: 'include', linkOpt: 'OR' }],
+          { name: 'NJDM', linkOpt: 'AND', builder: 'equal', value: gradeYear },
+          { name: 'FAZTDM', linkOpt: 'AND', builder: 'equal', value: '99' },
+          { name: 'XDLXDM', linkOpt: 'AND', builder: 'equal', value: '01' },
+        ];
+        const catalogRows = await this.postJwxtTableRows(
+          QXFACX_PLAN_LIST_URL,
+          'qxpyfacxzl',
+          QXFACX_INDEX_URL,
+          opEpoch,
+          {
+            querySetting: JSON.stringify(setting),
+            '*order': '-NJDM,+DWDM,+ZYDM',
+            pageSize: '20',
+            pageNumber: '1',
+          },
+        );
+        if (catalogRows.length > 0) {
+          const exactMajor = catalogRows.filter((r) =>
+            asString(r.ZYDM_DISPLAY || r.PYFAMC).includes(majorName),
+          );
+          if (exactMajor.length === 1) {
+            planRows = exactMajor;
+            activeApp = 'qxfacx';
+          } else if (catalogRows.length === 1) {
+            planRows = catalogRows;
+            activeApp = 'qxfacx';
+          }
+        }
+      } catch (err) {
+        if (this.cas.currentEpoch !== opEpoch) throw err;
+      }
+    }
+
+    if (planRows.length === 0) {
+      return { plan: null, availablePlans: [] };
+    }
+
+    const availablePlans: TrainingPlanSummaryOption[] = planRows
+      .map((r) => ({
+        planCode: asString(r.PYFADM),
+        planName: asString(r.PYFAMC) || asString(r.PYFADM),
+        routeCode: asString(r.XDLXDM) || undefined,
+        routeName: asString(r.XDLXDM_DISPLAY) || undefined,
+        grade: asString(r.XZNJ ?? r.NJDM) || undefined,
+        majorName: asString(r.ZYDM_DISPLAY) || undefined,
+        departmentName: asString(r.YXDM_DISPLAY ?? r.DWDM_DISPLAY) || undefined,
+        requiredCredits: asNumber(r.ZSYQXF),
+      }))
+      .filter((p) => Boolean(p.planCode));
+
+    const selectedRow =
+      (requestedCode
+        ? planRows.find((r) => asString(r.PYFADM) === requestedCode)
+        : undefined) ??
+      planRows.find((r) => asString(r.XDLXDM) === '01') ??
+      planRows[0];
+
+    const planCode = asString(selectedRow?.PYFADM);
+    if (!planCode) {
+      return { plan: null, availablePlans };
+    }
+
+    const referer = activeApp === 'xsfacx' ? XSFACX_INDEX_URL : QXFACX_INDEX_URL;
+    const [groupRes, courseRes] = await Promise.allSettled([
+      this.postJwxtTableRows(
+        PYFA_GROUPS_URL,
+        'kzcx',
+        referer,
+        opEpoch,
+        { PYFADM: planCode },
+        true,
+      ),
+      this.postJwxtTableRows(
+        PYFA_COURSES_URL,
+        'kzkccx',
+        referer,
+        opEpoch,
+        { PYFADM: planCode },
+        true,
+      ),
+    ]);
+
+    if (this.cas.currentEpoch !== opEpoch) {
+      throw new Error('会话已重置，操作已取消');
+    }
+
+    const groupRows = groupRes.status === 'fulfilled' ? groupRes.value : [];
+    let courseRows = courseRes.status === 'fulfilled' ? courseRes.value : [];
+
+    // 部分学校/版本部署采用 kzkccxnddz.do 返回培养方案课程列表
+    if (courseRows.length === 0) {
+      try {
+        courseRows = await this.postJwxtTableRows(
+          PYFA_COURSES_ALT_URL,
+          'kzkccxnddz',
+          referer,
+          opEpoch,
+          { PYFADM: planCode, '*order': '+KCH' },
+          true,
+        );
+      } catch (err) {
+        if (this.cas.currentEpoch !== opEpoch) throw err;
+      }
+    }
+
+    const normalized = normalizeJwxtTrainingPlan(selectedRow, groupRows, courseRows);
+    if (this.cas.currentEpoch === opEpoch) {
+      this.cachedAvailablePlans = availablePlans;
+      this.cachedTrainingPlansByCode.set(normalized.planCode, normalized);
+      if (!requestedCode || !this.cachedPrimaryPlanCode) {
+        this.cachedPrimaryPlanCode = normalized.planCode;
+      }
+    }
+
+    return { plan: normalized, availablePlans };
+  }
+
+  /**
+   * 可选只读补全：从教务「我的课表」未排课清单 (xswpkc.do) 获取本学期未排固定节次课程的教师/周次/学分线索。
+   * 仅作最佳实践类/实习课信息补强，接口不可用或无数据时静默返回空数组，绝不阻断主同步。
+   */
+  public async fetchUnscheduledSelectedCourses(termCode: string): Promise<UnscheduledCourseHint[]> {
+    const trimmed = termCode.trim();
+    if (!trimmed) return [];
+    try {
+      const opEpoch = await this.ensureReady();
+      await this.ensureAppContext(opEpoch, 'wdkb');
+      const rows = await this.postJwxtTableRows(
+        WDKB_UNSCHEDULED_URL,
+        'xswpkc',
+        WDKB_INDEX_URL,
+        opEpoch,
+        { XNXQDM: trimmed },
+        false,
+      );
+      return normalizeJwxtUnscheduledRows(rows);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
    * 仅基于教务全校课表构建可直接导入排课器的 CatalogSnapshot（用于选课系统暂未开放轮次的提前规划）
    */
   public async syncStandaloneCatalog(opts: {
@@ -1268,11 +2016,22 @@ export class JwxtSchoolCourseClient {
         throw new Error('未能获取到可用的学年学期');
       }
       const termName = meta.terms.find((t) => t.code === resolvedTerm)?.name || resolvedTerm;
-      const courses = await this.fetchCatalogCourses({
-        termCode: resolvedTerm,
-        campusCodes: opts.campusCodes,
-        departmentCodes: opts.departmentCodes,
-      });
+      const [rawCourses, planRes] = await Promise.all([
+        this.fetchCatalogCourses({
+          termCode: resolvedTerm,
+          campusCodes: opts.campusCodes,
+          departmentCodes: opts.departmentCodes,
+        }),
+        this.fetchTrainingPlan().catch(() => ({ plan: null, availablePlans: [] })),
+      ]);
+
+      const programPlan = planRes.plan && planRes.plan.courses.length > 0 ? planRes.plan : undefined;
+      const courses = programPlan
+        ? mergeXkfwAndJwxtCourses([], rawCourses, {
+            programPlan,
+            currentTermCode: resolvedTerm,
+          }).courses
+        : rawCourses;
 
       return {
         version: 1,
@@ -1286,6 +2045,7 @@ export class JwxtSchoolCourseClient {
         campuses: JWXT_CAMPUS_OPTIONS,
         courses,
         selectedIds: [],
+        ...(programPlan ? { programPlan } : {}),
       };
     } finally {
       this.syncInFlight = false;

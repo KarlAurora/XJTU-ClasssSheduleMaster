@@ -6,7 +6,10 @@ import type {
   CourseNature,
   CourseNatureSource,
   CoursePoolType,
+  MajorProgramPlan,
+  PlanScopeType,
   PlanSelection,
+  ProgramPlanCourse,
   SeasonSchedule,
   TeachingSession,
 } from './types.js';
@@ -36,9 +39,17 @@ const VALID_NATURES = new Set<CourseNature>([
 
 const VALID_DATA_SOURCES = new Set<CourseDataSource>(['xkfw', 'jwxt', 'manual', 'demo']);
 const VALID_NATURE_SOURCES = new Set<CourseNatureSource>(['xkfw', 'jwxt', 'inferred', 'manual']);
+const VALID_PLAN_SCOPES = new Set<PlanScopeType>([
+  'current_term',
+  'advance',
+  'retake',
+  'cross_term',
+  'in_plan',
+]);
 
 const MAX_SNAPSHOT_COURSES = 20000;
 const MAX_SESSIONS_PER_COURSE = 24;
+const MAX_PROGRAM_PLAN_COURSES = 1000;
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -250,15 +261,16 @@ export function sanitizeSnapshotForSharing(snapshot: CatalogSnapshot): CatalogSn
     ...snapshot,
     studentCode: undefined,
     selectedIds: [],
+    programPlan: undefined,
     courses: snapshot.courses.map((c) => {
       const sanitizedTypeName =
         c.courseTypeName === '方案内跨选（面向本班）' ? '方案内跨选' : c.courseTypeName;
       let sanitizedRemark = c.remark;
-      if (sanitizedRemark && sanitizedRemark.includes('面向本行政班')) {
+      if (sanitizedRemark && (sanitizedRemark.includes('面向本行政班') || sanitizedRemark.includes('命中培养方案'))) {
         sanitizedRemark =
           sanitizedRemark
             .split(' · ')
-            .filter((part) => !part.includes('面向本行政班'))
+            .filter((part) => !part.includes('面向本行政班') && !part.includes('命中培养方案'))
             .join(' · ')
             .trim() || undefined;
       }
@@ -287,7 +299,7 @@ function asSafeOptNumber(v: unknown, min: number, max: number): number | undefin
   return v;
 }
 
-function sanitizeTeachingSession(raw: unknown): TeachingSession | null {
+export function sanitizeTeachingSession(raw: unknown): TeachingSession | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   const day = Number(obj.dayOfWeek);
@@ -379,6 +391,9 @@ export function sanitizeCourseClass(raw: unknown): CourseClass | null {
   const rawSchedule = asSafeStr(obj.rawSchedule, 400) || undefined;
   const teachingPlace = asSafeStr(obj.teachingPlace, 200) || formatLocationsSummary(sessions);
   const classTime = asSafeStr(obj.classTime, 240) || formatSessionsSummary(sessions);
+  const rawPlanScope = asSafeStr(obj.planScope, 24) as PlanScopeType;
+  const planScope = VALID_PLAN_SCOPES.has(rawPlanScope) ? rawPlanScope : undefined;
+  const plannedSemester = asSafeOptNumber(obj.plannedSemester, 1, 12);
 
   return {
     teachingClassId,
@@ -409,8 +424,66 @@ export function sanitizeCourseClass(raw: unknown): CourseClass | null {
     selectedCount: asSafeOptNumber(obj.selectedCount, 0, 10000),
     firstVolunteerCount: asSafeOptNumber(obj.firstVolunteerCount, 0, 50000),
     isPreselected: Boolean(obj.isPreselected),
+    isPracticeCourse: obj.isPracticeCourse === true ? true : undefined,
+    planScope,
+    planTermLabel: asSafeStr(obj.planTermLabel, 80) || undefined,
+    planGroupName: asSafeStr(obj.planGroupName, 100) || undefined,
+    plannedSemester:
+      plannedSemester !== undefined && Number.isInteger(plannedSemester)
+        ? plannedSemester
+        : undefined,
     conflictDesc: asSafeStr(obj.conflictDesc, 160) || undefined,
     remark: asSafeStr(obj.remark, 300) || undefined,
+  };
+}
+
+export function sanitizeProgramPlan(raw: unknown): MajorProgramPlan | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const planCode = asSafeStr(obj.planCode, 80);
+  const planName = asSafeStr(obj.planName, 160);
+  if (!planCode && !planName) return undefined;
+  if (!Array.isArray(obj.courses)) return undefined;
+
+  const courses: ProgramPlanCourse[] = [];
+  for (const item of obj.courses.slice(0, MAX_PROGRAM_PLAN_COURSES)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const r = item as Record<string, unknown>;
+    const courseNumber = asSafeStr(r.courseNumber, 40).toUpperCase();
+    const courseName = asSafeStr(r.courseName, 140);
+    if (!courseNumber && !courseName) continue;
+    const rawNature = asSafeStr(r.courseNature, 32) as CourseNature;
+    const sem = asSafeOptNumber(r.plannedSemester, 1, 12);
+    courses.push({
+      courseNumber,
+      courseName,
+      credit: asSafeOptNumber(r.credit, 0, 30),
+      groupId: asSafeStr(r.groupId, 80) || undefined,
+      groupName: asSafeStr(r.groupName, 100) || undefined,
+      groupPath: asSafeStr(r.groupPath, 180) || undefined,
+      natureName: asSafeStr(r.natureName, 60) || undefined,
+      categoryName: asSafeStr(r.categoryName, 60) || undefined,
+      courseNature: VALID_NATURES.has(rawNature) ? rawNature : undefined,
+      plannedYear: asSafeStr(r.plannedYear, 40) || undefined,
+      plannedTerm: asSafeStr(r.plannedTerm, 40) || undefined,
+      plannedTermCode: asSafeStr(r.plannedTermCode, 32) || undefined,
+      plannedSemester: sem !== undefined && Number.isInteger(sem) ? sem : undefined,
+      plannedTermLabel: asSafeStr(r.plannedTermLabel, 80) || undefined,
+      departmentName: asSafeStr(r.departmentName, 80) || undefined,
+      required: typeof r.required === 'boolean' ? r.required : undefined,
+    });
+  }
+
+  return {
+    planCode: planCode || planName,
+    planName: planName || planCode,
+    grade: asSafeStr(obj.grade, 24) || undefined,
+    majorName: asSafeStr(obj.majorName, 100) || undefined,
+    departmentName: asSafeStr(obj.departmentName, 100) || undefined,
+    routeName: asSafeStr(obj.routeName, 40) || undefined,
+    requiredCredits: asSafeOptNumber(obj.requiredCredits, 0, 500),
+    fetchedAt: asSafeStr(obj.fetchedAt, 40) || new Date().toISOString(),
+    courses,
   };
 }
 
@@ -459,6 +532,8 @@ export function validateCatalogSnapshot(raw: unknown): CatalogSnapshot {
       )
     : [];
 
+  const programPlan = sanitizeProgramPlan(obj.programPlan);
+
   return {
     version: typeof obj.version === 'number' && Number.isFinite(obj.version) ? obj.version : 1,
     exportedAt: asSafeStr(obj.exportedAt, 40) || new Date().toISOString(),
@@ -471,5 +546,6 @@ export function validateCatalogSnapshot(raw: unknown): CatalogSnapshot {
     campuses,
     courses,
     selectedIds,
+    ...(programPlan ? { programPlan } : {}),
   };
 }

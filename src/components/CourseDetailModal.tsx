@@ -1,16 +1,21 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRightLeft,
   Bookmark,
   BookmarkCheck,
+  Briefcase,
   Building2,
+  CalendarPlus,
   Check,
   Clock,
   Flag,
+  GraduationCap,
   Lock,
   MapPin,
+  Plus,
   RefreshCw,
+  RotateCcw,
   Tag,
   Trash2,
   Unlock,
@@ -25,10 +30,23 @@ import {
   type CourseNature,
   type CoursePoolType,
   type PlanSelection,
+  type ScheduleOverride,
+  type TeachingSession,
 } from '@shared/types';
-import { resolveCourseNature } from '@shared/courseClassification';
+import {
+  isPracticeOrInternshipCourse,
+  resolveCourseNature,
+} from '@shared/courseClassification';
+import { PLAN_SCOPE_META } from '@shared/programPlan';
 import { evaluateCandidateAgainstPlan } from '@shared/conflictEngine';
-import { dayLabel } from '@shared/scheduleParser';
+import {
+  DAY_LABELS,
+  dayLabel,
+  formatLocationsSummary,
+  formatWeeks,
+  mergeAndSortSessions,
+  parseWeekString,
+} from '@shared/scheduleParser';
 
 interface CourseDetailModalProps {
   course: CourseClass | null;
@@ -40,6 +58,8 @@ interface CourseDetailModalProps {
   isRemovableCrossCourse?: boolean;
   manualNatureOverride?: CourseNature;
   manualPoolOverride?: CoursePoolType;
+  manualScheduleOverride?: ScheduleOverride;
+  initialEditingSchedule?: boolean;
   onClose: () => void;
   onToggleClass: (cls: CourseClass) => void;
   onToggleLock: (teachingClassId: string) => void;
@@ -51,9 +71,21 @@ interface CourseDetailModalProps {
     courseKey: string,
     pool: CoursePoolType | null,
   ) => void;
+  onSetCourseSchedule?: (
+    teachingClassId: string,
+    override: ScheduleOverride | null,
+  ) => void;
   onDeleteManualCourse?: (teachingClassId: string) => void;
   onDeleteCrossCourse?: (teachingClassId: string) => void;
   onRefreshCapacity: (teachingClassId: string) => Promise<void>;
+}
+
+interface DraftScheduleSlot {
+  dayOfWeek: number;
+  startPeriod: number;
+  endPeriod: number;
+  weekStr: string;
+  location: string;
 }
 
 const EDITABLE_POOLS: CoursePoolType[] = ['TJKC', 'FANKC', 'FAWKC', 'XGXK', 'TYKC'];
@@ -77,6 +109,8 @@ export function CourseDetailModal({
   isRemovableCrossCourse = false,
   manualNatureOverride,
   manualPoolOverride,
+  manualScheduleOverride,
+  initialEditingSchedule = false,
   onClose,
   onToggleClass,
   onToggleLock,
@@ -84,13 +118,95 @@ export function CourseDetailModal({
   onToggleTrainingPlan,
   onSetCourseNature,
   onSetCoursePool,
+  onSetCourseSchedule,
   onDeleteManualCourse,
   onDeleteCrossCourse,
   onRefreshCapacity,
 }: CourseDetailModalProps) {
   const [refreshing, setRefreshing] = useState(false);
+  const [editingSchedule, setEditingSchedule] = useState(initialEditingSchedule);
+  const [draftSlots, setDraftSlots] = useState<DraftScheduleSlot[]>(() => {
+    const base = manualScheduleOverride?.sessions ?? course?.sessions ?? [];
+    if (base.length > 0) {
+      return base.map((s) => ({
+        dayOfWeek: s.dayOfWeek,
+        startPeriod: s.startPeriod,
+        endPeriod: s.endPeriod,
+        weekStr: s.weekText || formatWeeks(s.weeks),
+        location: s.location || '',
+      }));
+    }
+    return [
+      {
+        dayOfWeek: 1,
+        startPeriod: 1,
+        endPeriod: 2,
+        weekStr:
+          course?.classTime && /\d/.test(course.classTime) && course.classTime.includes('周')
+            ? course.classTime
+            : '1-16周',
+        location: course?.teachingPlace || '',
+      },
+    ];
+  });
+
+  useEffect(() => {
+    setEditingSchedule(initialEditingSchedule);
+    const base = manualScheduleOverride?.sessions ?? course?.sessions ?? [];
+    if (base.length > 0) {
+      setDraftSlots(
+        base.map((s) => ({
+          dayOfWeek: s.dayOfWeek,
+          startPeriod: s.startPeriod,
+          endPeriod: s.endPeriod,
+          weekStr: s.weekText || formatWeeks(s.weeks),
+          location: s.location || '',
+        })),
+      );
+    } else {
+      setDraftSlots([
+        {
+          dayOfWeek: 1,
+          startPeriod: 1,
+          endPeriod: 2,
+          weekStr:
+            course?.classTime && /\d/.test(course.classTime) && course.classTime.includes('周')
+              ? course.classTime
+              : '1-16周',
+          location: course?.teachingPlace || '',
+        },
+      ]);
+    }
+  }, [course?.teachingClassId, initialEditingSchedule, manualScheduleOverride]);
 
   if (!course) return null;
+
+  const isPractice = isPracticeOrInternshipCourse(course);
+
+  const handleSaveManualSchedule = () => {
+    if (!onSetCourseSchedule) return;
+    const built: TeachingSession[] = [];
+    for (const slot of draftSlots) {
+      const startP = Math.max(1, Math.min(11, Math.floor(slot.startPeriod)));
+      const endP = Math.max(startP, Math.min(11, Math.floor(slot.endPeriod)));
+      const weeks = parseWeekString(slot.weekStr);
+      built.push({
+        dayOfWeek: Math.max(1, Math.min(7, Math.floor(slot.dayOfWeek))),
+        startPeriod: startP,
+        endPeriod: endP,
+        weeks,
+        weekText: formatWeeks(weeks),
+        location: slot.location.trim(),
+      });
+    }
+    const merged = mergeAndSortSessions(built);
+    if (merged.length === 0) return;
+    onSetCourseSchedule(course.teachingClassId, {
+      sessions: merged,
+      teachingPlace: formatLocationsSummary(merged),
+    });
+    setEditingSchedule(false);
+  };
 
   const meta = COURSE_POOL_META[course.classType];
   const resolvedNature = resolveCourseNature(course);
@@ -239,6 +355,27 @@ export function CourseDetailModal({
                 </div>
               </div>
             )}
+            {(course.planScope || course.planTermLabel || course.planGroupName) && (
+              <div className="col-span-2 flex items-center gap-2 text-emerald-900 pt-1 border-t border-slate-200/70">
+                <GraduationCap className="w-4 h-4 text-emerald-600 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[10.5px] text-emerald-700">专业培养方案归属</div>
+                  <div className="font-medium flex items-center gap-1.5 flex-wrap">
+                    {course.planScope && (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10.5px] font-semibold">
+                        {PLAN_SCOPE_META[course.planScope].label}
+                      </span>
+                    )}
+                    {course.planTermLabel && (
+                      <span className="text-slate-700">计划修读：{course.planTermLabel}</span>
+                    )}
+                    {course.planGroupName && (
+                      <span className="text-slate-500">· 模块：{course.planGroupName}</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* 选课归属池核对与手动切换（清晰区分 方案内跨选 vs 跨专业跨选） */}
@@ -339,13 +476,72 @@ export function CourseDetailModal({
             </div>
           </div>
 
-          {/* 详细时间表 */}
-          <div className="space-y-1.5">
-            <div className="text-xs font-bold text-slate-700">上课时间与地点</div>
+          {/* 详细时间表（支持为专业实习等无排课节次课程手动补录时间，持久化且重同步不丢失） */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-bold text-slate-700">上课时间与地点</span>
+                {manualScheduleOverride && (
+                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                    已手动补录
+                  </span>
+                )}
+              </div>
+              {onSetCourseSchedule && (
+                <div className="flex items-center gap-1.5">
+                  {manualScheduleOverride && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSetCourseSchedule(course.teachingClassId, null);
+                        setEditingSchedule(false);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 transition cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>恢复原始时间</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setEditingSchedule((v) => !v)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition cursor-pointer"
+                  >
+                    <CalendarPlus className="w-3 h-3" />
+                    <span>
+                      {editingSchedule
+                        ? '收起编辑'
+                        : course.sessions.length === 0
+                          ? '手动补录时间'
+                          : '调整本地时间'}
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+
             {course.sessions.length === 0 ? (
-              <p className="text-xs text-slate-400">
-                {course.teachingPlace || '暂无结构化排课时间'}
-              </p>
+              <div className="p-3 rounded-xl bg-teal-50/80 border border-teal-200/80 text-xs text-teal-900 space-y-1.5">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <Briefcase className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+                  <span>
+                    {isPractice
+                      ? '实习 / 实践类预排课（不走本科教务教室排课）'
+                      : '暂无固定星期/节次数据'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-teal-800/90 leading-relaxed">
+                  {isPractice
+                    ? '此类课程通常由学院或实践教学中心单独安排，不会进入本科教务系统的教室课表，因此在已选课程中存在但默认不占周课表节次格。我们已将其置顶展示在课表上方的「未排固定节次 / 实践实习」栏中，且默认不产生时间冲突；若学院已公布具体时间，也可点击上方「手动补录时间」将其排入周课表。'
+                    : '选课/教务系统暂未公布该教学班的固定星期与节次，已在周课表顶部「未排固定节次」栏展示。你也可以点击上方「手动补录时间」自行标注占位。'}
+                </p>
+                {course.classTime && course.classTime !== '时间待定' && (
+                  <p className="text-[11px] font-medium text-teal-900">
+                    系统原始说明：{course.classTime}
+                    {course.teachingPlace ? ` · ${course.teachingPlace}` : ''}
+                  </p>
+                )}
+              </div>
             ) : (
               <div className="space-y-1.5">
                 {course.sessions.map((s, idx) => (
@@ -366,6 +562,160 @@ export function CourseDetailModal({
                 ))}
               </div>
             )}
+
+            {editingSchedule && onSetCourseSchedule && (
+              <div className="p-3 rounded-xl bg-indigo-50/50 border border-indigo-200 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-indigo-900">
+                    手动补录上课时段（仅本地生效，重同步不丢失）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraftSlots((prev) => [
+                        ...prev,
+                        {
+                          dayOfWeek: 1,
+                          startPeriod: 5,
+                          endPeriod: 6,
+                          weekStr: prev[0]?.weekStr || '1-16周',
+                          location: prev[0]?.location || '',
+                        },
+                      ])
+                    }
+                    className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-indigo-700 hover:underline cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>加一时段</span>
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  {draftSlots.map((slot, idx) => (
+                    <div
+                      key={idx}
+                      className="grid grid-cols-12 gap-1.5 items-center bg-white p-2 rounded-lg border border-indigo-100"
+                    >
+                      <select
+                        value={slot.dayOfWeek}
+                        onChange={(e) =>
+                          setDraftSlots((prev) =>
+                            prev.map((s, i) =>
+                              i === idx ? { ...s, dayOfWeek: Number(e.target.value) } : s,
+                            ),
+                          )
+                        }
+                        className="col-span-3 px-1.5 py-1 text-[11px] border border-slate-200 rounded bg-white outline-none"
+                      >
+                        {DAY_LABELS.map((lbl, dIdx) => (
+                          <option key={dIdx} value={dIdx + 1}>
+                            {lbl}
+                          </option>
+                        ))}
+                      </select>
+
+                      <div className="col-span-3 flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={1}
+                          max={11}
+                          value={slot.startPeriod}
+                          onChange={(e) => {
+                            const v = Math.max(1, Math.min(11, Number(e.target.value) || 1));
+                            setDraftSlots((prev) =>
+                              prev.map((s, i) =>
+                                i === idx
+                                  ? { ...s, startPeriod: v, endPeriod: Math.max(v, s.endPeriod) }
+                                  : s,
+                              ),
+                            );
+                          }}
+                          className="w-full px-1 py-1 text-[11px] text-center border border-slate-200 rounded tabular-nums outline-none"
+                          title="开始节次"
+                        />
+                        <span className="text-slate-400">-</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={11}
+                          value={slot.endPeriod}
+                          onChange={(e) => {
+                            const v = Math.max(1, Math.min(11, Number(e.target.value) || 1));
+                            setDraftSlots((prev) =>
+                              prev.map((s, i) =>
+                                i === idx
+                                  ? { ...s, endPeriod: Math.max(s.startPeriod, v) }
+                                  : s,
+                              ),
+                            );
+                          }}
+                          className="w-full px-1 py-1 text-[11px] text-center border border-slate-200 rounded tabular-nums outline-none"
+                          title="结束节次"
+                        />
+                      </div>
+
+                      <input
+                        type="text"
+                        value={slot.weekStr}
+                        onChange={(e) =>
+                          setDraftSlots((prev) =>
+                            prev.map((s, i) =>
+                              i === idx ? { ...s, weekStr: e.target.value } : s,
+                            ),
+                          )
+                        }
+                        placeholder="如 17-18周"
+                        className="col-span-3 px-1.5 py-1 text-[11px] border border-slate-200 rounded outline-none"
+                      />
+
+                      <input
+                        type="text"
+                        value={slot.location}
+                        onChange={(e) =>
+                          setDraftSlots((prev) =>
+                            prev.map((s, i) =>
+                              i === idx ? { ...s, location: e.target.value } : s,
+                            ),
+                          )
+                        }
+                        placeholder="地点(选填)"
+                        className="col-span-2 px-1.5 py-1 text-[11px] border border-slate-200 rounded outline-none"
+                      />
+
+                      <button
+                        type="button"
+                        disabled={draftSlots.length <= 1}
+                        onClick={() =>
+                          setDraftSlots((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="col-span-1 flex justify-center text-slate-400 hover:text-rose-600 disabled:opacity-30 cursor-pointer"
+                        title="删除此时段"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingSchedule(false)}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 cursor-pointer"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveManualSchedule}
+                    className="px-3 py-1 rounded-lg text-[11px] font-semibold text-white bg-indigo-600 hover:bg-indigo-700 cursor-pointer"
+                  >
+                    保存并排入周课表
+                  </button>
+                </div>
+              </div>
+            )}
+
             {course.rawSchedule && course.rawSchedule !== course.classTime && (
               <p className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200/80 rounded-lg px-3 py-1.5 break-all">
                 原始排课文本：{course.rawSchedule}

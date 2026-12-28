@@ -806,6 +806,18 @@ export function deriveTrainingPlanFromCatalog(courses: CourseClass[]): TrainingP
     if (c.classType === 'TYKC' && !nonJwxtPeKeys.has(c.courseKey)) {
       continue;
     }
+    // 跨学年/跨学期从全校课表匹配进来的专业培养方案课，留给用户在「方案内跨选」中自主挑修，不自动塞进本学期必排清单
+    if (
+      c.classType === 'FANKC' &&
+      c.dataSource === 'jwxt' &&
+      !c.isPreselected &&
+      (c.planScope === 'advance' ||
+        c.planScope === 'retake' ||
+        c.planScope === 'cross_term' ||
+        c.planScope === 'in_plan')
+    ) {
+      continue;
+    }
     if (seen.has(c.courseKey)) continue;
     const nature = resolveCourseNature(c);
     const isRequired =

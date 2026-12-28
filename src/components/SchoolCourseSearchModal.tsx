@@ -24,9 +24,15 @@ import {
   type CourseClass,
   type DepartmentOption,
   type ElectiveCategoryOption,
+  type MajorProgramPlan,
   type TermOption,
 } from '@shared/types';
 import { resolveCourseNature } from '@shared/courseClassification';
+import {
+  buildProgramPlanCourseIndex,
+  classifyPlanScope,
+  PLAN_SCOPE_META,
+} from '@shared/programPlan';
 import { evaluateCandidateAgainstPlan } from '@shared/conflictEngine';
 import { createDemoSchoolCourses } from '@shared/demoData';
 import { DAY_LABELS } from '@shared/scheduleParser';
@@ -42,6 +48,7 @@ interface SchoolCourseSearchModalProps {
   selectedClasses: CourseClass[];
   existingCourseIds: Set<string>;
   inPlanCourseNumbers: Set<string>;
+  programPlan?: MajorProgramPlan;
   slotFilter: SlotFilter | null;
   onClose: () => void;
   onOpenConnectJwxt: () => void;
@@ -73,6 +80,7 @@ export function SchoolCourseSearchModal({
   selectedClasses,
   existingCourseIds,
   inPlanCourseNumbers,
+  programPlan,
   slotFilter,
   onClose,
   onOpenConnectJwxt,
@@ -117,6 +125,10 @@ export function SchoolCourseSearchModal({
   const pageSize = 30;
 
   const demoCatalog = useMemo(() => createDemoSchoolCourses(), []);
+  const programPlanIndex = useMemo(
+    () => buildProgramPlanCourseIndex(programPlan),
+    [programPlan],
+  );
 
   // 关键：所有 Hooks 必须声明在任何条件 return 之前，避免 React Hooks 数量变化引发白屏
   const displayedResults = useMemo(() => {
@@ -561,12 +573,17 @@ export function SchoolCourseSearchModal({
             displayedResults.map((cls) => {
               const isPe = cls.classType === 'TYKC';
               const isGeneral = cls.classType === 'XGXK';
+              const normalizedCno = cls.courseNumber ? cls.courseNumber.trim().toUpperCase() : '';
+              const matchedPlanCourse = normalizedCno ? programPlanIndex.get(normalizedCno) : undefined;
+              const matchedScopeInfo = matchedPlanCourse
+                ? classifyPlanScope(matchedPlanCourse, termCode, programPlan?.grade)
+                : null;
               const isAutoInPlan =
                 !isPe &&
                 !isGeneral &&
                 Boolean(
-                  cls.courseNumber &&
-                    inPlanCourseNumbers.has(cls.courseNumber.trim().toUpperCase()),
+                  matchedPlanCourse ||
+                    (normalizedCno && inPlanCourseNumbers.has(normalizedCno)),
                 );
               const selectedTargetPool: 'FANKC' | 'FAWKC' | 'XGXK' | 'TYKC' = isPe
                 ? 'TYKC'
@@ -611,7 +628,15 @@ export function SchoolCourseSearchModal({
                           </span>
                         ) : selectedTargetPool === 'FANKC' ? (
                           <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                            {isAutoInPlan ? '方案内跨选（命中培养方案）' : '方案内跨选'}
+                            {matchedScopeInfo
+                              ? `方案内跨选 · ${PLAN_SCOPE_META[matchedScopeInfo.planScope].shortLabel}${
+                                  matchedScopeInfo.planTermLabel
+                                    ? `（${matchedScopeInfo.planTermLabel.split(' · ')[0]}）`
+                                    : ''
+                                }`
+                              : isAutoInPlan
+                                ? '方案内跨选（命中培养方案）'
+                                : '方案内跨选'}
                           </span>
                         ) : (
                           <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
@@ -743,7 +768,27 @@ export function SchoolCourseSearchModal({
                         <button
                           type="button"
                           disabled={inCatalog || demoPreviewOnly}
-                          onClick={() => onImportCrossCourse(cls, false, selectedTargetPool)}
+                          onClick={() => {
+                            const enrichedCls: CourseClass =
+                              matchedScopeInfo && selectedTargetPool === 'FANKC'
+                                ? {
+                                    ...cls,
+                                    planScope: matchedScopeInfo.planScope,
+                                    planTermLabel: matchedScopeInfo.planTermLabel || undefined,
+                                    planGroupName:
+                                      matchedPlanCourse?.groupName ||
+                                      matchedPlanCourse?.groupPath ||
+                                      undefined,
+                                    plannedSemester: matchedScopeInfo.plannedSemester,
+                                    courseNature:
+                                      matchedPlanCourse?.courseNature &&
+                                      matchedPlanCourse.courseNature !== 'unknown'
+                                        ? matchedPlanCourse.courseNature
+                                        : cls.courseNature,
+                                  }
+                                : cls;
+                            onImportCrossCourse(enrichedCls, false, selectedTargetPool);
+                          }}
                           className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition ${
                             inCatalog || demoPreviewOnly
                               ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-default'
@@ -767,7 +812,27 @@ export function SchoolCourseSearchModal({
                         <button
                           type="button"
                           disabled={ev.isSelected || demoPreviewOnly}
-                          onClick={() => onImportCrossCourse(cls, true, selectedTargetPool)}
+                          onClick={() => {
+                            const enrichedCls: CourseClass =
+                              matchedScopeInfo && selectedTargetPool === 'FANKC'
+                                ? {
+                                    ...cls,
+                                    planScope: matchedScopeInfo.planScope,
+                                    planTermLabel: matchedScopeInfo.planTermLabel || undefined,
+                                    planGroupName:
+                                      matchedPlanCourse?.groupName ||
+                                      matchedPlanCourse?.groupPath ||
+                                      undefined,
+                                    plannedSemester: matchedScopeInfo.plannedSemester,
+                                    courseNature:
+                                      matchedPlanCourse?.courseNature &&
+                                      matchedPlanCourse.courseNature !== 'unknown'
+                                        ? matchedPlanCourse.courseNature
+                                        : cls.courseNature,
+                                  }
+                                : cls;
+                            onImportCrossCourse(enrichedCls, true, selectedTargetPool);
+                          }}
                           className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition ${
                             demoPreviewOnly
                               ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
