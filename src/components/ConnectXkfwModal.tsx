@@ -444,11 +444,14 @@ export function ConnectXkfwModal({
     }
   };
 
-  const handleChooseAccount = async (type: 'undergraduate' | 'postgraduate') => {
+  const handleChooseAccount = async (
+    type: 'undergraduate' | 'postgraduate',
+    choiceLabel?: string,
+  ) => {
     setLoading(true);
     setError('');
     try {
-      const res = await xkfwApi.chooseAccount(type);
+      const res = await xkfwApi.chooseAccount(type, choiceLabel);
       if (res.mfa_required) {
         setIsSafetyVerify(Boolean(res.isSafetyVerify));
         setStep('mfa');
@@ -797,7 +800,7 @@ export function ConnectXkfwModal({
                     <button
                       key={idx}
                       disabled={loading}
-                      onClick={() => handleChooseAccount(type)}
+                      onClick={() => handleChooseAccount(type, ch.label)}
                       className="w-full p-3 rounded-xl border border-slate-200 hover:border-blue-400 hover:bg-blue-50/50 text-left text-sm font-medium text-slate-800 transition cursor-pointer"
                     >
                       {ch.name}

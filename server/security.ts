@@ -19,22 +19,149 @@ const ALLOWED_XJTU_HOSTS = new Set<string>([
 const ALLOWED_XJTU_COOKIE_SUFFIX = '.xjtu.edu.cn';
 
 /**
- * 纵深防御只读黑名单：结构上永久禁止任何选课/退课/评教写入类端点，
- * 即使未来误加调用也会在最底层 HTTP 层被直接拦截。
+ * MFA attest 认证服务严格主机白名单：禁止远端响应将 attestServerUrl 指向选课/教务业务主机（避免附带选课 Token）。
+ */
+const ALLOWED_ATTEST_HOSTS = new Set<string>([
+  'login.xjtu.edu.cn',
+  'attest.xjtu.edu.cn',
+]);
+
+/**
+ * CAS 根认证票据 Cookie 名称：仅允许 login.xjtu.edu.cn 以 host-only 方式写入，
+ * 阻止其他 *.xjtu.edu.cn 子域通过 Domain=.xjtu.edu.cn 实施 Cookie Tossing 覆盖。
+ */
+const RESTRICTED_CAS_COOKIES = new Set<string>([
+  'castgc',
+  'tgc',
+  'casprivacy',
+  'mod_auth_cas',
+]);
+
+/**
+ * 纵深防御只读黑名单（作用于深度解码并剥离 Servlet 矩阵参数后的规范路径）：
+ * 永久禁止任何选课/退课/评教/保存/删除类写入端点。
  */
 const FORBIDDEN_WRITE_PATTERNS: RegExp[] = [
   /\/elective\/volunteer\.do(?:$|\?)/i,
   /\/elective\/deleteVolunteer\.do(?:$|\?)/i,
   /\/elective\/saveVolunteer/i,
+  /\/elective\/batchVolunteer/i,
   /\/deleteVolunteer\.do(?:$|\?)/i,
   /\/dropCourse/i,
   /\/selectCourse/i,
   /\/addXsPgysjg\.do(?:$|\?)/i,
 ];
 
+/**
+ * 选课系统 (xkfw.xjtu.edu.cn) 显式只读路径白名单（按 HTTP 方法区分）
+ */
+const ALLOWED_XKFW_GET_PATHS: RegExp[] = [
+  /^\/$/,
+  /^\/xsxkapp$/i,
+  /^\/xsxkapp\/(?:login|caslogin|sso|auth|oauth|callback)(?:\/.*)?$/i,
+  /^\/xsxkapp\/sys\/xsxkapp\/(?:\*default|default)\/(?:index\.do|index\.html|grablessons\.do)$/i,
+  /^\/xsxkapp\/sys\/xsxkapp\/index\.do$/i,
+  /^\/xsxkapp\/sys\/xsxkapp\/publicinfo\/dictionary\.do$/i,
+  /^\/xsxkapp\/sys\/xsxkapp\/student\/register\.do$/i,
+  /^\/xsxkapp\/sys\/xsxkapp\/student\/[A-Za-z0-9_-]+\.do$/i,
+  /^\/xsxkapp\/sys\/xsxkapp\/elective\/courseResult\.do$/i,
+  /^\/xsxkapp\/sys\/xsxkapp\/elective\/teachingclass\/capacity\.do$/i,
+];
+
+const ALLOWED_XKFW_POST_PATHS: RegExp[] = [
+  /^\/xsxkapp\/sys\/xsxkapp\/student\/xkxf\.do$/i,
+  /^\/xsxkapp\/sys\/xsxkapp\/elective\/recommendedCourse\.do$/i,
+  /^\/xsxkapp\/sys\/xsxkapp\/elective\/programCourse\.do$/i,
+  /^\/xsxkapp\/sys\/xsxkapp\/elective\/publicCourse\.do$/i,
+  /^\/xsxkapp\/sys\/xsxkapp\/elective\/sportCourse\.do$/i,
+];
+
+/**
+ * 本科教务系统 (jwxt.xjtu.edu.cn) 显式只读路径白名单（按 HTTP 方法区分）
+ */
+const ALLOWED_JWXT_GET_PATHS: RegExp[] = [
+  /^\/$/,
+  /^\/jwapp$/i,
+  /^\/jwapp\/(?:login|cas|sso|oauth|callback)(?:[/.].*)?$/i,
+  /^\/jwapp\/sys\/(?:emaphome|funauthapp)(?:\/.*)?$/i,
+  /^\/jwapp\/sys\/homeapp\/(?:index\.do|home\/index\.html|api\/home\/currentUser\.do)$/i,
+  /^\/jwapp\/sys\/(?:kcbcx|xsfacx|qxfacx|wdkb)\/(?:\*default\/)?index\.do$/i,
+];
+
+const ALLOWED_JWXT_POST_PATHS: RegExp[] = [
+  /^\/jwapp\/sys\/homeapp\/api\/home\/changeAppRole\.do$/i,
+  /^\/jwapp\/sys\/jwpubapp\/pub\/setJwCommonAppRole\.do$/i,
+  /^\/jwapp\/sys\/kcbcx\/modules\/bjkcb\/dqxnxq\.do$/i,
+  /^\/jwapp\/sys\/kcbcx\/modules\/bjkcb\/xnxqcx\.do$/i,
+  /^\/jwapp\/code\/44e02e19-e31b-4916-91b2-0a04380cbd3a\.do$/i,
+  /^\/jwapp\/sys\/kcbcx\/modules\/qxkcb\/qxfbkccx\.do$/i,
+  /^\/jwapp\/sys\/xsfacx\/modules\/pyfacxepg\/grpyfacx\.do$/i,
+  /^\/jwapp\/sys\/qxfacx\/modules\/pyfacxepg\/qxpyfacxzl\.do$/i,
+  /^\/jwapp\/sys\/jwpubapp\/modules\/pyfa\/kzcx\.do$/i,
+  /^\/jwapp\/sys\/jwpubapp\/modules\/pyfa\/kzkccx\.do$/i,
+  /^\/jwapp\/sys\/jwpubapp\/modules\/pyfa\/kzkccxnddz\.do$/i,
+  /^\/jwapp\/sys\/wdkb\/modules\/xskcb\/xswpkc\.do$/i,
+];
+
 export function isAllowedXjtuHost(hostname: string): boolean {
   const lower = hostname.trim().toLowerCase();
   return ALLOWED_XJTU_HOSTS.has(lower);
+}
+
+export function isAllowedAttestHost(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase();
+  return ALLOWED_ATTEST_HOSTS.has(lower);
+}
+
+export function isRestrictedCasCookieName(name: string): boolean {
+  return RESTRICTED_CAS_COOKIES.has(name.trim().toLowerCase());
+}
+
+/**
+ * 模拟 Java Servlet / Tomcat / Spring 容器的路径规范化：
+ * 1) 多轮百分号解码（阻断 %76olunteer.do 与双重编码绕过）
+ * 2) 拒绝控制字符与反斜杠
+ * 3) 按段剥离 Servlet 矩阵参数（如 ;jsessionid=...）、折叠重复斜杠与 . / ..、移除非根尾部斜杠
+ */
+export function normalizeServletPath(rawPathname: string): string {
+  let decoded = rawPathname || '/';
+  for (let i = 0; i < 3; i++) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+    } catch {
+      throw new Error('安全拦截：出站请求路径包含非法百分号编码');
+    }
+  }
+  if (/[\x00-\x1F\x7F\\]/.test(decoded)) {
+    throw new Error('安全拦截：出站请求路径包含非法控制字符或反斜杠');
+  }
+
+  const segments: string[] = [];
+  for (const rawSeg of decoded.split('/')) {
+    const cleanSeg = rawSeg.split(';')[0].trim();
+    if (!cleanSeg || cleanSeg === '.') continue;
+    if (cleanSeg === '..') {
+      segments.pop();
+      continue;
+    }
+    segments.push(cleanSeg);
+  }
+  return `/${segments.join('/')}`;
+}
+
+function isAllowedHostEndpoint(hostname: string, normalizedPath: string, method: string): boolean {
+  const isReadMethod = method === 'GET' || method === 'HEAD';
+  if (hostname === 'xkfw.xjtu.edu.cn') {
+    const rules = isReadMethod ? ALLOWED_XKFW_GET_PATHS : ALLOWED_XKFW_POST_PATHS;
+    return rules.some((re) => re.test(normalizedPath));
+  }
+  if (hostname === 'jwxt.xjtu.edu.cn') {
+    const rules = isReadMethod ? ALLOWED_JWXT_GET_PATHS : ALLOWED_JWXT_POST_PATHS;
+    return rules.some((re) => re.test(normalizedPath));
+  }
+  return true;
 }
 
 function isXjtuDomainOrSubdomain(hostname: string): boolean {
@@ -44,22 +171,39 @@ function isXjtuDomainOrSubdomain(hostname: string): boolean {
 
 /**
  * 校验出站请求 URL：
- * 1) 强制 HTTPS（防止明文降级泄漏凭据/Cookie/Token）
+ * 1) 强制 HTTPS 且禁止 URL 内嵌明文凭据，仅允许 GET/POST/HEAD 方法
  * 2) 严格限制域名在西交官方认证/教务选课主机白名单内（防止 SSRF 与恶意重定向）
- * 3) 拒绝一切已知选课/退课写入接口（纵深防御严格只读）
+ * 3) 对路径做 Java Servlet 规范化（防百分号编码、矩阵参数 ;jsessionid、双斜杠与尾部斜杠绕过）
+ * 4) 拒绝一切已知选课/退课写入接口，并对 xkfw / jwxt 启用显式只读路径白名单访问控制
  */
 export function assertSafeXjtuUrl(url: URL, method = 'GET'): void {
+  const upperMethod = method.trim().toUpperCase();
+  if (upperMethod !== 'GET' && upperMethod !== 'POST' && upperMethod !== 'HEAD') {
+    throw new Error(`安全拦截：严格只读模式禁止使用 HTTP 方法 (${upperMethod})`);
+  }
   if (url.protocol !== 'https:') {
     throw new Error(`安全拦截：禁止访问非 HTTPS 协议地址 (${url.protocol})`);
   }
-  if (!isAllowedXjtuHost(url.hostname)) {
+  if (url.username || url.password) {
+    throw new Error('安全拦截：禁止在出站 URL 中内嵌凭据信息');
+  }
+  const hostname = url.hostname.trim().toLowerCase();
+  if (!isAllowedXjtuHost(hostname)) {
     throw new Error(`安全拦截：禁止向非西交官方域（仅限认证与教务选课主机）发起请求 (${url.hostname})`);
   }
-  const pathAndQuery = `${url.pathname}${url.search}`;
+
+  const normalizedPath = normalizeServletPath(url.pathname);
+  const pathAndQuery = `${normalizedPath}${url.search}`;
   for (const re of FORBIDDEN_WRITE_PATTERNS) {
     if (re.test(pathAndQuery)) {
-      throw new Error(`安全拦截：严格只读模式禁止调用写入接口 (${method} ${url.pathname})`);
+      throw new Error(`安全拦截：严格只读模式禁止调用写入接口 (${upperMethod} ${normalizedPath})`);
     }
+  }
+
+  if (!isAllowedHostEndpoint(hostname, normalizedPath, upperMethod)) {
+    throw new Error(
+      `安全拦截：严格只读白名单拒绝访问未授权端点 (${upperMethod} ${hostname}${normalizedPath})`,
+    );
   }
 }
 
@@ -79,14 +223,19 @@ export function isSafeCookieDomain(requestHost: string, cookieDomain: string): b
 }
 
 export function hasControlChars(value: string): boolean {
-  return /[\r\n\0]/.test(value);
+  return /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\r\n]/.test(value);
+}
+
+export function hasCookieControlChars(value: string): boolean {
+  return /[\x00-\x1F\x7F]/.test(value);
 }
 
 const SENSITIVE_KV_REGEX =
-  /(token|cookie|password|passwd|authorization|ticket|castgc|tgc|jsessionid|gid|secstate|mfastate|employeeno)\s*[:=]\s*[^\s,;&"']+/gi;
+  /(["']?\b(?:token|cookie|set-cookie|password|passwd|authorization|ticket|castgc|tgc|jsessionid|gid|secstate|mfastate|employeeno)\b["']?)\s*(?:[:=]|%3[dD])\s*(?:"[^"]*"|'[^']*'|[^\s,;&"'}\]]+)/gi;
+const CAS_TICKET_TOKEN_REGEX = /\b(?:ST|TGT)-[A-Za-z0-9._-]{6,}/g;
 
 /**
- * 清理返回给前端的异常消息，避免透出 Cookie、Token、CAS ticket、学号参数或整页上游 HTML
+ * 清理返回给前端的异常消息，避免透出 Cookie、Token、JSON 凭据、URL 编码 CAS ticket、学号参数或整页上游 HTML
  */
 export function sanitizeErrorMessage(err: unknown, fallback = '请求处理失败'): string {
   const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : fallback;
@@ -94,8 +243,9 @@ export function sanitizeErrorMessage(err: unknown, fallback = '请求处理失�
     return fallback;
   }
   const cleaned = raw
-    .replace(/[\r\n\0]+/g, ' ')
+    .replace(/[\x00-\x1F\x7F]+/g, ' ')
     .replace(SENSITIVE_KV_REGEX, '$1=[REDACTED]')
+    .replace(CAS_TICKET_TOKEN_REGEX, '[REDACTED_TICKET]')
     .trim();
   if (!cleaned) return fallback;
   return cleaned.length > 220 ? `${cleaned.slice(0, 220)}…` : cleaned;

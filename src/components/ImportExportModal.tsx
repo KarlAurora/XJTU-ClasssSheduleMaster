@@ -26,7 +26,11 @@ import {
   sanitizeSnapshotForSharing,
   validateCatalogSnapshot,
 } from '@shared/exporters';
-import { sanitizeWorkspaceData, type PersistedWorkspace } from '../lib/storage';
+import {
+  sanitizeWorkspaceData,
+  sanitizeWorkspaceForSharing,
+  type PersistedWorkspace,
+} from '../lib/storage';
 
 const MAX_IMPORT_FILE_BYTES = 20 * 1024 * 1024; // 20 MB 安全上限
 
@@ -150,10 +154,7 @@ export function ImportExportModal({
 
   const handleExportWorkspace = () => {
     const payload: PersistedWorkspace = anonymizeWorkspace
-      ? {
-          ...workspace,
-          catalog: sanitizeSnapshotForSharing(workspace.catalog),
-        }
+      ? sanitizeWorkspaceForSharing(workspace)
       : workspace;
     downloadTextFile(
       `xjtu-schedule-backup-${new Date().toISOString().slice(0, 10)}.json`,
@@ -162,7 +163,7 @@ export function ImportExportModal({
     setFeedback({
       type: 'ok',
       text: anonymizeWorkspace
-        ? '已脱敏导出完整工作区存档（已隐藏学号、系统预选与个人行政班指纹，保留全部多套方案与培养计划）'
+        ? '已脱敏导出完整工作区存档（已隐藏学号、培养方案年级/模块及本班指纹，保留全部多套方案与培养计划）'
         : '已导出完整工作区存档（含所有多套模拟方案、跨选候选与培养计划）',
     });
   };

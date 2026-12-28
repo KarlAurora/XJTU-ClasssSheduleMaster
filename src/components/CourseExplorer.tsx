@@ -54,6 +54,7 @@ export interface SlotFilter {
 
 interface CourseExplorerProps {
   allCourses: CourseClass[];
+  catalogIdentity?: string;
   selectedClasses: CourseClass[];
   campuses: CampusInfo[];
   trainingPlanKeys: Set<string>;
@@ -118,6 +119,16 @@ interface FastCourseSlot {
   weekMask: number;
 }
 
+interface IndexedCourseEntry {
+  course: CourseClass;
+  nature: CourseNature;
+  searchText: string;
+  slots: FastCourseSlot[];
+}
+
+// WeakMap 单课索引缓存：单课容量刷新或性质修改时仅重算变更的 1 个对象，9,999 个未变对象 O(1) 零分配命中
+const indexedCourseCache = new WeakMap<CourseClass, IndexedCourseEntry>();
+
 function buildFastCourseSlots(cls: CourseClass): FastCourseSlot[] {
   const slots: FastCourseSlot[] = [];
   for (const s of cls.sessions) {
@@ -134,8 +145,45 @@ function buildFastCourseSlots(cls: CourseClass): FastCourseSlot[] {
   return slots;
 }
 
+function getOrIndexCourse(c: CourseClass): IndexedCourseEntry {
+  const cached = indexedCourseCache.get(c);
+  if (cached) return cached;
+  const nature = resolveCourseNature(c);
+  const peGroupLabel =
+    c.classType === 'TYKC' ? formatPeGroupName(c.courseNumber, c.courseName, c.sportName) : '';
+  const scopeLabel = c.planScope ? PLAN_SCOPE_META[c.planScope].label : '';
+  const searchText = [
+    c.courseName,
+    peGroupLabel,
+    c.sportName || '',
+    c.courseNumber,
+    c.teacherName,
+    c.teachingClassId,
+    c.departmentName || '',
+    c.teachingPlace,
+    c.courseTypeName,
+    COURSE_NATURE_META[nature].label,
+    c.classGroup || '',
+    c.planTermLabel || '',
+    c.planGroupName || '',
+    scopeLabel,
+    c.campusName,
+  ]
+    .join(' ')
+    .toLowerCase();
+  const entry: IndexedCourseEntry = {
+    course: c,
+    nature,
+    searchText,
+    slots: buildFastCourseSlots(c),
+  };
+  indexedCourseCache.set(c, entry);
+  return entry;
+}
+
 export const CourseExplorer = memo(function CourseExplorer({
   allCourses,
+  catalogIdentity = '',
   selectedClasses,
   campuses,
   trainingPlanKeys,
@@ -177,35 +225,9 @@ export const CourseExplorer = memo(function CourseExplorer({
     setPlanScopeFilter(explorerJump.crossYearOnly ? 'cross_year' : 'ALL');
   }, [explorerJump]);
 
-  // 预构建课程检索、性质与紧凑位掩码节次索引：仅在 allCourses 变化时运行一次
+  // 预构建课程检索、性质与紧凑位掩码节次索引（通过 WeakMap 复用未变更课程对象，单课变更 < 0.1ms）
   const indexedCourses = useMemo(
-    () =>
-      allCourses.map((c) => {
-        const nature = resolveCourseNature(c);
-        const peGroupLabel =
-          c.classType === 'TYKC' ? formatPeGroupName(c.courseNumber, c.courseName, c.sportName) : '';
-        const scopeLabel = c.planScope ? PLAN_SCOPE_META[c.planScope].label : '';
-        const searchText = [
-          c.courseName,
-          peGroupLabel,
-          c.sportName || '',
-          c.courseNumber,
-          c.teacherName,
-          c.teachingClassId,
-          c.departmentName || '',
-          c.teachingPlace,
-          c.courseTypeName,
-          COURSE_NATURE_META[nature].label,
-          c.classGroup || '',
-          c.planTermLabel || '',
-          c.planGroupName || '',
-          scopeLabel,
-          c.campusName,
-        ]
-          .join(' ')
-          .toLowerCase();
-        return { course: c, nature, searchText, slots: buildFastCourseSlots(c) };
-      }),
+    () => allCourses.map(getOrIndexCourse),
     [allCourses],
   );
 
@@ -214,13 +236,18 @@ export const CourseExplorer = memo(function CourseExplorer({
     [selectedClasses],
   );
 
-  // 预计算当前已选课表的 7×11 位掩码网格（及按 courseKey 豁免同门换班的扣除网格），令万级课程无冲突筛选 < 1ms 零分配
+  // 预计算当前已选课表的 7×11 位掩码网格、同门课映射与校区集合，令万级无冲突筛选及卡片渲染期秒级短路
   const selectedOccupancy = useMemo(() => {
     const totalGrid = new Int32Array(77);
     const selectedKeys = new Set<string>();
+    const selectedByCourseKey = new Map<string, string>();
+    const selectedCampusSet = new Set<string>();
     const perClassSlots = selectedClasses.map((cls) => {
       selectedKeys.add(cls.courseKey);
-      const slots = buildFastCourseSlots(cls);
+      selectedByCourseKey.set(cls.courseKey, cls.teachingClassId);
+      const campusKey = (cls.campusName || cls.campus || '').trim();
+      if (campusKey) selectedCampusSet.add(campusKey);
+      const slots = getOrIndexCourse(cls).slots;
       for (let i = 0; i < slots.length; i++) {
         totalGrid[slots[i].cellIdx] |= slots[i].weekMask;
       }
@@ -240,7 +267,7 @@ export const CourseExplorer = memo(function CourseExplorer({
       gridExcludingKey.set(excludedKey, subGrid);
     }
 
-    return { totalGrid, gridExcludingKey };
+    return { totalGrid, gridExcludingKey, selectedByCourseKey, selectedCampusSet };
   }, [selectedClasses]);
 
   // 点击课表空白格「空位反查」时，若当前停留在默认的「主修与方案内」，自动展开为「全部」以便查到通识/体育/跨选课
@@ -559,7 +586,7 @@ export const CourseExplorer = memo(function CourseExplorer({
     selectedOccupancy,
   ]);
 
-  // 筛选条件变化时重置渐进渲染窗口，避免一次性挂载上千课程组 DOM
+  // 筛选条件或目录批次变化时重置渐进渲染窗口；单课容量刷新/标注修改不重置滚动进度
   useEffect(() => {
     setVisibleCount(WINDOW_STEP);
   }, [
@@ -571,7 +598,7 @@ export const CourseExplorer = memo(function CourseExplorer({
     slotFilter,
     deferredKeyword,
     onlyConflictFree,
-    allCourses,
+    catalogIdentity,
   ]);
 
   // 切换选课池、专项或搜索条件时重置手动展开状态与大组分页上限，避免旧展开状态残留
@@ -1165,11 +1192,43 @@ export const CourseExplorer = memo(function CourseExplorer({
                   <div className="border-t border-slate-100 divide-y divide-slate-100 bg-slate-50/40">
                     {displayedClasses.map((cls) => {
                       const clsPoolMeta = COURSE_POOL_META[cls.classType];
-                      const evalRes = evaluateCandidateAgainstPlan(cls, selectedClasses, true);
-                      const isSelected = evalRes.isSelected;
-                      const isSwitchCandidate = !isSelected && Boolean(evalRes.sameCourseSelectedId);
-                      const hasConflict = !isSelected && evalRes.conflictsWith.length > 0;
-                      const hasCrossCampus = !isSelected && evalRes.crossCampusWith.length > 0;
+                      const isSelected = selectedIdSet.has(cls.teachingClassId);
+                      const sameCourseSelectedId = isSelected
+                        ? null
+                        : (selectedOccupancy.selectedByCourseKey.get(cls.courseKey) ?? null);
+                      const isSwitchCandidate = !isSelected && Boolean(sameCourseSelectedId);
+
+                      // O(1) 位掩码与校区快速短路：绝大多数无冲突同校区卡片直接跳过 evaluateCandidateAgainstPlan
+                      let conflictsWith: CourseClass[] = [];
+                      let crossCampusWith: ReturnType<
+                        typeof evaluateCandidateAgainstPlan
+                      >['crossCampusWith'] = [];
+                      if (!isSelected && selectedClasses.length > 0) {
+                        const candSlots = getOrIndexCourse(cls).slots;
+                        const checkGrid =
+                          selectedOccupancy.gridExcludingKey.get(cls.courseKey) ??
+                          selectedOccupancy.totalGrid;
+                        let hasBitOverlap = false;
+                        for (let i = 0; i < candSlots.length; i++) {
+                          if ((checkGrid[candSlots[i].cellIdx] & candSlots[i].weekMask) !== 0) {
+                            hasBitOverlap = true;
+                            break;
+                          }
+                        }
+                        const candCampus = (cls.campusName || cls.campus || '').trim();
+                        const mayCrossCampus =
+                          Boolean(candCampus) &&
+                          (selectedOccupancy.selectedCampusSet.size > 1 ||
+                            (selectedOccupancy.selectedCampusSet.size === 1 &&
+                              !selectedOccupancy.selectedCampusSet.has(candCampus)));
+                        if (hasBitOverlap || mayCrossCampus) {
+                          const evalRes = evaluateCandidateAgainstPlan(cls, selectedClasses, true);
+                          conflictsWith = evalRes.conflictsWith;
+                          crossCampusWith = evalRes.crossCampusWith;
+                        }
+                      }
+                      const hasConflict = !isSelected && conflictsWith.length > 0;
+                      const hasCrossCampus = !isSelected && crossCampusWith.length > 0;
                       const isFull =
                         typeof cls.capacity === 'number' &&
                         cls.capacity > 0 &&
@@ -1297,9 +1356,9 @@ export const CourseExplorer = memo(function CourseExplorer({
                                 <div className="inline-flex items-center gap-1 text-[10.5px] font-medium text-rose-600 bg-rose-50 px-1.5 py-0.5 rounded border border-rose-200">
                                   <AlertTriangle className="w-3 h-3 shrink-0" />
                                   <span>
-                                    与《{evalRes.conflictsWith[0].courseName}》
-                                    {evalRes.conflictsWith.length > 1
-                                      ? `等 ${evalRes.conflictsWith.length} 门课`
+                                    与《{conflictsWith[0].courseName}》
+                                    {conflictsWith.length > 1
+                                      ? `等 ${conflictsWith.length} 门课`
                                       : ''}
                                     时间冲突
                                   </span>
@@ -1309,9 +1368,9 @@ export const CourseExplorer = memo(function CourseExplorer({
                                 <div className="inline-flex items-center gap-1 text-[10.5px] font-medium text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">
                                   <AlertTriangle className="w-3 h-3 shrink-0" />
                                   <span>
-                                    与《{evalRes.crossCampusWith[0].classBName === cls.courseName
-                                      ? evalRes.crossCampusWith[0].classAName
-                                      : evalRes.crossCampusWith[0].classBName}
+                                    与《{crossCampusWith[0].classBName === cls.courseName
+                                      ? crossCampusWith[0].classAName
+                                      : crossCampusWith[0].classBName}
                                     》跨校区紧邻
                                   </span>
                                 </div>

@@ -77,6 +77,7 @@ const POOL_MERGE_PRIORITY: Record<Exclude<CoursePoolType, 'MANUAL'>, number> = {
 
 const REQUEST_PAGE_SIZE = 50;
 const MAX_FETCH_PAGES = 60;
+const POOL_CACHE_TTL_MS = 15 * 60 * 1000; // 15 分钟软 TTL，防止长驻进程长期滞留陈旧万级课程堆内存
 
 export interface StudentProfileHints {
   majorName?: string;
@@ -730,7 +731,7 @@ export class XkfwReadOnlyClient {
   private dictionaryMaps = new Map<string, Map<string, string>>();
   private batchTypeMap = new Map<string, string>();
   private batchNameMap = new Map<string, string>();
-  private poolCache = new Map<string, CourseClass[]>();
+  private poolCache = new Map<string, { courses: CourseClass[]; fetchedAt: number }>();
   private poolInFlight = new Map<string, { epoch: number; promise: Promise<CourseClass[]> }>();
   private studentProfile: StudentProfileHints = {};
   private syncInFlight = false;
@@ -769,6 +770,11 @@ export class XkfwReadOnlyClient {
   public getCampuses(): CampusInfo[] {
     this.ensureCacheEpoch();
     return this.campusList;
+  }
+
+  public getCurrentBatchName(): string {
+    this.ensureCacheEpoch();
+    return this.batchNameMap.get(this.cas.batchCode) || '';
   }
 
   private setCampusList(list: CampusInfo[]): void {
@@ -1013,7 +1019,15 @@ export class XkfwReadOnlyClient {
     const targetCampus = campus || this.cas.campus || '1';
     const cacheKey = `${this.cas.batchCode}:${classType}:${targetCampus}`;
 
-    let courses = !forceRefresh ? this.poolCache.get(cacheKey) : undefined;
+    const cachedEntry = !forceRefresh ? this.poolCache.get(cacheKey) : undefined;
+    let courses: CourseClass[] | undefined;
+    if (cachedEntry) {
+      if (Date.now() - cachedEntry.fetchedAt < POOL_CACHE_TTL_MS) {
+        courses = cachedEntry.courses;
+      } else {
+        this.poolCache.delete(cacheKey);
+      }
+    }
     if (!courses) {
       const existingFlight = this.poolInFlight.get(cacheKey);
       if (existingFlight && existingFlight.epoch === opEpoch) {
@@ -1033,11 +1047,17 @@ export class XkfwReadOnlyClient {
         this.poolInFlight.set(cacheKey, entry);
         courses = await promise;
         if (this.cas.currentEpoch === opEpoch) {
+          const now = Date.now();
+          for (const [k, v] of this.poolCache.entries()) {
+            if (now - v.fetchedAt >= POOL_CACHE_TTL_MS) {
+              this.poolCache.delete(k);
+            }
+          }
           if (this.poolCache.size >= 30 && !this.poolCache.has(cacheKey)) {
             const oldestKey = this.poolCache.keys().next().value;
             if (oldestKey !== undefined) this.poolCache.delete(oldestKey);
           }
-          this.poolCache.set(cacheKey, courses);
+          this.poolCache.set(cacheKey, { courses, fetchedAt: now });
         }
       }
     }

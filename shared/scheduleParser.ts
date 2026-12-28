@@ -29,12 +29,13 @@ const HTML_BR_REGEX = /<br\s*\/?>/gi;
 const HTML_TAG_REGEX = /<\/?[a-z][^>]*>/gi;
 
 // 单条周次子句核心：支持 1-16周、1-8,10-16周、1-15周(单/单周)、1-15周单、1-15(单)周、1-15(单)、第3周、单周/双周
-const WEEK_NUM_LIST = String.raw`\d{1,2}(?:\s*-\s*\d{1,2})?(?:\s*[,，、]\s*\d{1,2}(?:\s*-\s*\d{1,2})?)*`;
+// 上限限定逗号段数与子句数，彻底杜绝超长畸形数字串在 COMPOUND_WEEK 正则中的二次扫描放大
+const WEEK_NUM_LIST = String.raw`\d{1,2}(?:\s*-\s*\d{1,2})?(?:\s*[,，、]\s*\d{1,2}(?:\s*-\s*\d{1,2})?){0,24}`;
 const PARITY_PAREN = String.raw`[（(\[【]\s*[单双全]周?\s*[)）\]】]`;
 const PARITY_BARE = String.raw`(?:[单双全]周|[单双全](?=$|[\s,，、;；/|()（）\[\]【】{}]|星期|周|礼拜|第|\d))`;
 const WEEK_CLAUSE_CORE = String.raw`(?:(?:第\s*)?${WEEK_NUM_LIST}\s*(?:[单双全]周|(?:${PARITY_PAREN}\s*)?周(?:\s*(?:${PARITY_PAREN}|${PARITY_BARE}))?|${PARITY_PAREN})|[单双全]周)`;
 const WRAPPED_OR_BARE_WEEK_CLAUSE = String.raw`(?:[（(\[【{]\s*${WEEK_CLAUSE_CORE}\s*[)）\]】}]|${WEEK_CLAUSE_CORE})`;
-const COMPOUND_WEEK_SOURCE = String.raw`${WRAPPED_OR_BARE_WEEK_CLAUSE}(?:\s*[,，、]\s*${WRAPPED_OR_BARE_WEEK_CLAUSE})*`;
+const COMPOUND_WEEK_SOURCE = String.raw`${WRAPPED_OR_BARE_WEEK_CLAUSE}(?:\s*[,，、]\s*${WRAPPED_OR_BARE_WEEK_CLAUSE}){0,16}`;
 
 const WEEK_BOUNDARY_PREFIX = String.raw`(?:^|[\s,，;；/|()（）\[\]【】{}:：]|(?<=[\u4e00-\u9fff]))`;
 const COMPOUND_WEEK_FIND_REGEX = new RegExp(`(${COMPOUND_WEEK_SOURCE})`, 'g');

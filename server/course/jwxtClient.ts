@@ -68,6 +68,30 @@ const KCBCX_AJAX_HEADERS: Record<string, string> = {
   Referer: KCBCX_INDEX_URL,
 };
 
+const JWXT_PAGE_CONCURRENCY = 3;
+const PLAN_CACHE_TTL_MS = 15 * 60 * 1000; // 15 分钟软 TTL，兼顾命中率与长驻进程内存回收
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const cur = nextIdx++;
+        results[cur] = await worker(items[cur], cur);
+      }
+    }),
+  );
+  return results;
+}
+
 export const JWXT_CAMPUS_OPTIONS: CampusInfo[] = [
   { code: '1', name: '兴庆校区' },
   { code: '2', name: '雁塔校区' },
@@ -1241,7 +1265,10 @@ export class JwxtSchoolCourseClient {
   private cachedTerms: TermOption[] | null = null;
   private cachedDepartments: DepartmentOption[] | null = null;
   private cachedCurrentTerm = '';
-  private cachedTrainingPlansByCode = new Map<string, MajorProgramPlan>();
+  private cachedTrainingPlansByCode = new Map<
+    string,
+    { plan: MajorProgramPlan; fetchedAt: number }
+  >();
   private cachedAvailablePlans: TrainingPlanSummaryOption[] | null = null;
   private cachedPrimaryPlanCode = '';
   private syncInFlight = false;
@@ -1602,35 +1629,54 @@ export class JwxtSchoolCourseClient {
         wasTruncated = true;
       }
 
-      // 每次 3 路轻量并发拉取分页，兼顾速度与对教务系统友好
-      for (let p = 2; p <= totalPages && merged.size < capLimit; p += 3) {
-        if (this.cas.currentEpoch !== opEpoch) {
-          throw new Error('会话已重置，操作已取消');
-        }
-        const batchPages: number[] = [];
-        for (let k = p; k < p + 3 && k <= totalPages; k++) batchPages.push(k);
-        const settled = await Promise.allSettled(
-          batchPages.map(async (pg) => {
-            try {
-              return await this.queryCoursePageRaw(
-                { ...baseParams, page: pg },
-                opEpoch,
-                prebuiltQuerySetting,
-              );
-            } catch (firstErr) {
-              if (this.cas.currentEpoch !== opEpoch) throw firstErr;
-              // 单页偶发网络抖动时重试一次，避免长分页同步被单次瞬时失败整批中断
-              return await this.queryCoursePageRaw(
-                { ...baseParams, page: pg },
-                opEpoch,
-                prebuiltQuerySetting,
-              );
+      // 采用 3 路滑动窗口并发池拉取剩余分页，彻底消除固定 3 页栅栏中的单页抖动队头阻塞
+      if (totalPages >= 2 && merged.size < capLimit) {
+        const remainingPages = Array.from({ length: totalPages - 1 }, (_, i) => i + 2);
+        let nextIdx = 0;
+        let fatalError: unknown = null;
+        const pageResults = new Array<CourseClass[] | undefined>(remainingPages.length);
+        const workerCount = Math.min(JWXT_PAGE_CONCURRENCY, remainingPages.length);
+
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (nextIdx < remainingPages.length && !fatalError) {
+              if (this.cas.currentEpoch !== opEpoch) {
+                fatalError = new Error('会话已重置，操作已取消');
+                return;
+              }
+              const idx = nextIdx++;
+              const pg = remainingPages[idx];
+              try {
+                let res: SchoolCourseSearchResult;
+                try {
+                  res = await this.queryCoursePageRaw(
+                    { ...baseParams, page: pg },
+                    opEpoch,
+                    prebuiltQuerySetting,
+                  );
+                } catch (firstErr) {
+                  if (this.cas.currentEpoch !== opEpoch) throw firstErr;
+                  // 单页偶发网络抖动时重试一次，避免长分页同步被单次瞬时失败整批中断
+                  res = await this.queryCoursePageRaw(
+                    { ...baseParams, page: pg },
+                    opEpoch,
+                    prebuiltQuerySetting,
+                  );
+                }
+                pageResults[idx] = res.courses;
+              } catch (err) {
+                if (!fatalError) fatalError = err;
+                return;
+              }
             }
           }),
         );
-        for (const s of settled) {
-          if (s.status !== 'fulfilled') throw s.reason;
-          for (const c of s.value.courses) {
+
+        if (fatalError) throw fatalError;
+        for (const list of pageResults) {
+          if (!list) continue;
+          for (const c of list) {
+            if (merged.size >= capLimit) break;
             if (!merged.has(c.teachingClassId)) {
               merged.set(c.teachingClassId, c);
             }
@@ -1823,10 +1869,18 @@ export class JwxtSchoolCourseClient {
 
     const all = [...first.rows];
     const totalPages = Math.min(10, Math.ceil(first.totalSize / pageSize));
-    for (let p = 2; p <= totalPages && all.length < first.totalSize; p++) {
-      const next = await fetchPage(p, pageSize);
-      if (next.rows.length === 0) break;
-      all.push(...next.rows);
+    if (totalPages >= 2) {
+      const pageNums = Array.from({ length: totalPages - 1 }, (_, i) => i + 2);
+      const restPages = await mapWithConcurrency(
+        pageNums,
+        JWXT_PAGE_CONCURRENCY,
+        async (p) => (await fetchPage(p, pageSize)).rows,
+      );
+      for (const rows of restPages) {
+        if (rows.length === 0) break;
+        all.push(...rows);
+        if (all.length >= first.totalSize) break;
+      }
     }
     return all;
   }
@@ -1848,11 +1902,15 @@ export class JwxtSchoolCourseClient {
 
     if (!opts?.forceRefresh) {
       const targetKey = requestedCode || this.cachedPrimaryPlanCode;
-      if (targetKey && this.cachedTrainingPlansByCode.has(targetKey)) {
-        return {
-          plan: this.cachedTrainingPlansByCode.get(targetKey)!,
-          availablePlans: this.cachedAvailablePlans ?? [],
-        };
+      const cached = targetKey ? this.cachedTrainingPlansByCode.get(targetKey) : undefined;
+      if (cached) {
+        if (Date.now() - cached.fetchedAt < PLAN_CACHE_TTL_MS) {
+          return {
+            plan: cached.plan,
+            availablePlans: this.cachedAvailablePlans ?? [],
+          };
+        }
+        this.cachedTrainingPlansByCode.delete(targetKey);
       }
     }
 
@@ -1992,7 +2050,10 @@ export class JwxtSchoolCourseClient {
     const normalized = normalizeJwxtTrainingPlan(selectedRow, groupRows, courseRows);
     if (this.cas.currentEpoch === opEpoch) {
       this.cachedAvailablePlans = availablePlans;
-      this.cachedTrainingPlansByCode.set(normalized.planCode, normalized);
+      this.cachedTrainingPlansByCode.set(normalized.planCode, {
+        plan: normalized,
+        fetchedAt: Date.now(),
+      });
       if (!requestedCode || !this.cachedPrimaryPlanCode) {
         this.cachedPrimaryPlanCode = normalized.planCode;
       }

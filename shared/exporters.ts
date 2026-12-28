@@ -55,6 +55,8 @@ const VALID_PLAN_SCOPES = new Set<PlanScopeType>([
 const MAX_SNAPSHOT_COURSES = 20000;
 const MAX_SESSIONS_PER_COURSE = 24;
 const MAX_PROGRAM_PLAN_COURSES = 1000;
+const MAX_SNAPSHOT_REPARSES = 500; // 单次导入快照最多触发二次时间重解析条数，防止恶意构造 2 万条畸形串阻塞主线程
+const POSSIBLE_SCHEDULE_DAY_REGEX = /(?:星期|礼拜|周\s*[一二三四五六日天七1-7])/;
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -259,7 +261,56 @@ export function exportToCourseGeniusConfig(
 }
 
 /**
- * 脱敏导出课程池快照：移除学号、个人已选列表、预置标记以及因本人行政班自动推导产生的指纹文案，安全分享给同学。
+ * 单条课程脱敏：移除系统已选标记以及由个人培养方案 / 行政班自动推导产生的年级、专业模块与本班指纹。
+ */
+export function sanitizeCourseForSharing(c: CourseClass): CourseClass {
+  let sanitizedTypeName = c.courseTypeName;
+  if (
+    sanitizedTypeName === '方案内跨选（面向本班）' ||
+    sanitizedTypeName.startsWith('方案内跨选 · ')
+  ) {
+    sanitizedTypeName = '方案内跨选';
+  } else if (sanitizedTypeName.startsWith('培养方案本学期')) {
+    sanitizedTypeName = '主修推荐';
+  }
+
+  let sanitizedRemark = c.remark;
+  if (
+    sanitizedRemark &&
+    /(?:面向本行政班|命中培养方案|计划修读：|模块：)/.test(sanitizedRemark)
+  ) {
+    const parts = sanitizedRemark.split(' · ');
+    const kept: string[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (/计划修读：/.test(part)) {
+        if (i + 1 < parts.length && /^\d{4}-\d{4}-[123]$/.test(parts[i + 1].trim())) {
+          i++;
+        }
+        continue;
+      }
+      if (/(?:面向本行政班|命中培养方案|模块：)/.test(part)) {
+        continue;
+      }
+      kept.push(part);
+    }
+    sanitizedRemark = kept.join(' · ').trim() || undefined;
+  }
+
+  return {
+    ...c,
+    courseTypeName: sanitizedTypeName,
+    remark: sanitizedRemark,
+    isPreselected: false,
+    planScope: undefined,
+    planTermLabel: undefined,
+    planGroupName: undefined,
+    plannedSemester: undefined,
+  };
+}
+
+/**
+ * 脱敏导出课程池快照：移除学号、个人已选列表、个人培养方案以及因本人行政班/培养方案自动推导产生的年级与专业指纹，安全分享给同学。
  */
 export function sanitizeSnapshotForSharing(snapshot: CatalogSnapshot): CatalogSnapshot {
   return {
@@ -267,25 +318,7 @@ export function sanitizeSnapshotForSharing(snapshot: CatalogSnapshot): CatalogSn
     studentCode: undefined,
     selectedIds: [],
     programPlan: undefined,
-    courses: snapshot.courses.map((c) => {
-      const sanitizedTypeName =
-        c.courseTypeName === '方案内跨选（面向本班）' ? '方案内跨选' : c.courseTypeName;
-      let sanitizedRemark = c.remark;
-      if (sanitizedRemark && (sanitizedRemark.includes('面向本行政班') || sanitizedRemark.includes('命中培养方案'))) {
-        sanitizedRemark =
-          sanitizedRemark
-            .split(' · ')
-            .filter((part) => !part.includes('面向本行政班') && !part.includes('命中培养方案'))
-            .join(' · ')
-            .trim() || undefined;
-      }
-      return {
-        ...c,
-        courseTypeName: sanitizedTypeName,
-        remark: sanitizedRemark,
-        isPreselected: false,
-      };
-    }),
+    courses: snapshot.courses.map(sanitizeCourseForSharing),
   };
 }
 
@@ -335,7 +368,15 @@ export function sanitizeTeachingSession(raw: unknown): TeachingSession | null {
   };
 }
 
-export function sanitizeCourseClass(raw: unknown): CourseClass | null {
+export interface SanitizeCourseOptions {
+  allowReparse?: boolean;
+  onReparseAttempt?: () => void;
+}
+
+export function sanitizeCourseClass(
+  raw: unknown,
+  options?: SanitizeCourseOptions,
+): CourseClass | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
 
@@ -398,11 +439,20 @@ export function sanitizeCourseClass(raw: unknown): CourseClass | null {
   const rawTeachingPlace = asSafeStr(obj.teachingPlace, 200);
   const rawClassTime = asSafeStr(obj.classTime, 240);
 
-  // 对历史缓存中未能解析的斜杠分隔时间串（如 "1-4周/星期三/第5节-第8节/教师/测量室"）自动触发二次解析修复
+  // 对历史缓存中未能解析的斜杠分隔时间串（如 "1-4周/星期三/第5节-第8节/教师/测量室"）按需触发二次解析修复；
+  // 仅当文本确实含星期特征且未超限流预算时执行，跳过 "时间待定" 与纯地点文本以防主线程阻塞。
   let resolvedSessions = sessions;
   let teachingPlace = rawTeachingPlace || formatLocationsSummary(sessions);
   let classTime = rawClassTime || formatSessionsSummary(sessions);
-  if (resolvedSessions.length === 0 && (rawSchedule || rawClassTime || rawTeachingPlace)) {
+  const allowReparse = options?.allowReparse !== false;
+  if (
+    allowReparse &&
+    resolvedSessions.length === 0 &&
+    (POSSIBLE_SCHEDULE_DAY_REGEX.test(rawSchedule || '') ||
+      POSSIBLE_SCHEDULE_DAY_REGEX.test(rawClassTime) ||
+      POSSIBLE_SCHEDULE_DAY_REGEX.test(rawTeachingPlace))
+  ) {
+    options?.onReparseAttempt?.();
     const reparsed = extractCourseSchedule({
       teachingPlace: rawSchedule || rawTeachingPlace,
       timeText: rawClassTime,
@@ -526,8 +576,14 @@ export function validateCatalogSnapshot(raw: unknown): CatalogSnapshot {
 
   const courses: CourseClass[] = [];
   const seenIds = new Set<string>();
+  let reparseCount = 0;
   for (const item of obj.courses) {
-    const clean = sanitizeCourseClass(item);
+    const clean = sanitizeCourseClass(item, {
+      allowReparse: reparseCount < MAX_SNAPSHOT_REPARSES,
+      onReparseAttempt: () => {
+        reparseCount++;
+      },
+    });
     if (!clean || seenIds.has(clean.teachingClassId)) continue;
     seenIds.add(clean.teachingClassId);
     courses.push(clean);

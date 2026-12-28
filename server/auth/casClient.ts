@@ -1,5 +1,9 @@
 import { HttpSessionClient } from '../http/cookieJar.js';
-import { assertSafeXjtuUrl, sanitizeErrorMessage } from '../security.js';
+import {
+  assertSafeXjtuUrl,
+  isAllowedAttestHost,
+  sanitizeErrorMessage,
+} from '../security.js';
 import { encryptCasPassword, getDeviceFingerprint } from './crypto.js';
 
 export const XKFW_BASE_URL = 'https://xkfw.xjtu.edu.cn';
@@ -19,6 +23,7 @@ export interface MFAInfo {
   secureEmail?: string;
   flow: MFAFlow;
   trustAgent: string;
+  verifyFailCount?: number;
 }
 
 export interface AccountChoice {
@@ -132,6 +137,8 @@ export function extractEmployeeNoFromChain(redirectChain: string[]): string {
 const PENDING_CREDENTIAL_TTL_MS = 5 * 60 * 1000; // 待完成 MFA/验证码 凭据最长保留 5 分钟
 const ALIVE_CACHE_TTL_MS = 25 * 1000; // 存活探测短期缓存 25 秒，避免高频冗余 RTT
 const MFA_SEND_COOLDOWN_MS = 55 * 1000; // 服务端强制 MFA 发送冷却间隔 55 秒
+const MAX_MFA_VERIFY_FAILURES = 5; // 单次 MFA gid 连续校验失败上限，超限立即销毁临时凭据
+const PUBKEY_TTL_MS = 30 * 60 * 1000; // CAS RSA 公钥缓存上限 30 分钟，防止上游轮换密钥后使用陈旧公钥
 
 /**
  * 西安交通大学 CAS + xkfw.xjtu.edu.cn + jwxt.xjtu.edu.cn 统一会话管理器。
@@ -162,7 +169,9 @@ export class XjtuCasSession {
   public fpVisitorId = getDeviceFingerprint();
 
   private pubKeyPem = '';
+  private pubKeyFetchedAt = 0;
   private failCount = 0;
+  private authQueue: Promise<unknown> = Promise.resolve();
 
   // 验证码重试会话缓存（避免刷新 CAS execution）
   private captchaCASURL = '';
@@ -198,6 +207,15 @@ export class XjtuCasSession {
     this.jwxtAliveInFlight = null;
     this.jwxtSsoInFlight = null;
     this.reloginInFlight = null;
+  }
+
+  private runExclusiveAuthOp<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.authQueue.then(fn, fn);
+    this.authQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   public get currentEpoch(): number {
@@ -246,6 +264,8 @@ export class XjtuCasSession {
     this.lastXkfwAliveAt = 0;
     this.lastJwxtAliveAt = 0;
     this.mfaLastSentAt = 0;
+    this.pubKeyPem = '';
+    this.pubKeyFetchedAt = 0;
     this.clearTransientFlows();
   }
 
@@ -570,7 +590,16 @@ export class XjtuCasSession {
     return promise;
   }
 
-  public async login(
+  public login(
+    account: string,
+    password: string,
+    captcha = '',
+    target: LoginTarget = 'xkfw',
+  ): Promise<LoginOutcome> {
+    return this.runExclusiveAuthOp(() => this.loginInternal(account, password, captcha, target));
+  }
+
+  private async loginInternal(
     account: string,
     password: string,
     captcha = '',
@@ -617,7 +646,7 @@ export class XjtuCasSession {
         casURL = this.captchaCASURL;
         execution = this.captchaExecution;
         fpID = this.captchaFpID || getDeviceFingerprint();
-        if (!this.pubKeyPem) {
+        if (!this.hasFreshPublicKey()) {
           await this.fetchPublicKey();
         }
         this.assertEpoch(opEpoch);
@@ -727,7 +756,13 @@ export class XjtuCasSession {
     return resp.bodyBuffer;
   }
 
-  public async initMFA(
+  public initMFA(
+    method: 'securephone' | 'secureemail',
+  ): Promise<{ target: string; type: string }> {
+    return this.runExclusiveAuthOp(() => this.initMFAInternal(method));
+  }
+
+  private async initMFAInternal(
     method: 'securephone' | 'secureemail',
   ): Promise<{ target: string; type: string }> {
     const opEpoch = this.epoch;
@@ -754,22 +789,27 @@ export class XjtuCasSession {
     }
 
     const rawAttest = (j.data.attestServerUrl || `${CAS_BASE_URL}/attest`).replace(/\/+$/, '');
-    // 防 SSRF 与路径污染：校验远端返回的 attestServerUrl 必须为纯净西交官方 HTTPS 基址（无 query/hash）
+    // 防 SSRF、凭据附带与路径污染：严格校验远端 attestServerUrl 仅允许 login/attest 主机且无 query/hash/凭据
     const parsedAttest = new URL(rawAttest);
     assertSafeXjtuUrl(parsedAttest, 'GET');
-    if (parsedAttest.search || parsedAttest.hash) {
+    if (!isAllowedAttestHost(parsedAttest.hostname)) {
+      throw new Error(`安全拦截：MFA 认证服务地址主机不受信任 (${parsedAttest.hostname})`);
+    }
+    if (parsedAttest.search || parsedAttest.hash || parsedAttest.username || parsedAttest.password) {
       throw new Error('安全拦截：MFA 认证服务地址包含非法查询或片段参数');
     }
+    const normalizedAttestBase = `${parsedAttest.origin}${parsedAttest.pathname.replace(/\/+$/, '')}`;
 
     this.currentMFA = {
       type: method,
       state: mfaState,
       gid: j.data.gid,
-      attestServerUrl: rawAttest,
+      attestServerUrl: normalizedAttestBase,
       securePhone: j.data.securePhone,
       secureEmail: j.data.secureEmail,
       flow,
       trustAgent: 'true',
+      verifyFailCount: 0,
     };
 
     return {
@@ -778,7 +818,11 @@ export class XjtuCasSession {
     };
   }
 
-  public async sendMFACode(retriesLeft = 1, isInternalRetry = false): Promise<void> {
+  public sendMFACode(retriesLeft = 1, isInternalRetry = false): Promise<void> {
+    return this.runExclusiveAuthOp(() => this.sendMFACodeInternal(retriesLeft, isInternalRetry));
+  }
+
+  private async sendMFACodeInternal(retriesLeft = 1, isInternalRetry = false): Promise<void> {
     if (!this.currentMFA || !this.currentMFA.gid) {
       throw new Error('MFA 尚未初始化');
     }
@@ -801,8 +845,8 @@ export class XjtuCasSession {
       if (j.data?.result === 'expired' && retriesLeft > 0) {
         await new Promise((r) => setTimeout(r, 500));
         this.assertEpoch(opEpoch);
-        await this.initMFA(this.currentMFA.type as 'securephone' | 'secureemail');
-        await this.sendMFACode(retriesLeft - 1, true);
+        await this.initMFAInternal(this.currentMFA.type as 'securephone' | 'secureemail');
+        await this.sendMFACodeInternal(retriesLeft - 1, true);
         return;
       }
       throw new Error('发送验证码失败，请稍后重试');
@@ -810,7 +854,11 @@ export class XjtuCasSession {
     this.mfaLastSentAt = Date.now();
   }
 
-  public async verifyMFACode(code: string): Promise<LoginOutcome> {
+  public verifyMFACode(code: string): Promise<LoginOutcome> {
+    return this.runExclusiveAuthOp(() => this.verifyMFACodeInternal(code));
+  }
+
+  private async verifyMFACodeInternal(code: string): Promise<LoginOutcome> {
     if (!this.currentMFA || !this.currentMFA.gid) {
       return { error: 'MFA 尚未初始化，请重新开始验证' };
     }
@@ -839,6 +887,14 @@ export class XjtuCasSession {
     // 关键坑点（见 CAS-LOGIN-GUIDE.md）：status 可能是数字 2 或字符串 "2"
     const statusOK = j.data?.status === 2 || j.data?.status === '2';
     if (j.code !== 0 || !statusOK) {
+      const nextFails = (this.currentMFA.verifyFailCount ?? 0) + 1;
+      this.currentMFA.verifyFailCount = nextFails;
+      if (nextFails >= MAX_MFA_VERIFY_FAILURES) {
+        this.currentMFA = null;
+        this.pendingMFAState = '';
+        this.clearPendingPassword();
+        return { error: '验证码连续错误次数过多，已清除本次验证状态，请重新登录验证' };
+      }
       return { error: '验证码错误' };
     }
 
@@ -867,14 +923,29 @@ export class XjtuCasSession {
     }
   }
 
-  public async chooseAccount(accountType: 'undergraduate' | 'postgraduate'): Promise<LoginOutcome> {
+  public chooseAccount(
+    accountType: 'undergraduate' | 'postgraduate',
+    choiceLabel?: string,
+  ): Promise<LoginOutcome> {
+    return this.runExclusiveAuthOp(() => this.chooseAccountInternal(accountType, choiceLabel));
+  }
+
+  private async chooseAccountInternal(
+    accountType: 'undergraduate' | 'postgraduate',
+    choiceLabel?: string,
+  ): Promise<LoginOutcome> {
     if (this.accountChoices.length === 0 || !this.accountChoiceExecution) {
       return { error: '没有待处理的账户身份选择' };
     }
     const opEpoch = this.epoch;
+    const trimmedLabel = (choiceLabel || '').trim();
     const keyword = accountType === 'undergraduate' ? '本科' : '研究';
     const picked =
-      this.accountChoices.find((c) => c.name.includes(keyword)) ?? this.accountChoices[0];
+      (trimmedLabel
+        ? this.accountChoices.find((c) => c.label === trimmedLabel)
+        : undefined) ??
+      this.accountChoices.find((c) => c.name.includes(keyword)) ??
+      this.accountChoices[0];
 
     let resp;
     try {
@@ -908,7 +979,7 @@ export class XjtuCasSession {
     const alertMsg = extractAlertMessage(resp.bodyText);
     if (alertMsg) {
       this.clearPendingPassword();
-      return { error: `账户身份选择失败：${alertMsg}` };
+      return { error: `账户身份选择失败：${sanitizeErrorMessage(alertMsg, '请重试')}` };
     }
 
     // 账户身份选择提交后，高敏感应用可能紧接着触发 Safety Verify
@@ -920,12 +991,17 @@ export class XjtuCasSession {
     return await this.finalizeLogin(resp.redirectChain, this.loginTarget, opEpoch);
   }
 
+  private hasFreshPublicKey(): boolean {
+    return Boolean(this.pubKeyPem && Date.now() - this.pubKeyFetchedAt < PUBKEY_TTL_MS);
+  }
+
   private async fetchPublicKey(): Promise<void> {
     const resp = await this.http.request(`${CAS_BASE_URL}/cas/jwt/publicKey`, { method: 'GET' });
     if (resp.status !== 200 || !resp.bodyText.trim()) {
       throw new Error('获取 CAS RSA 公钥失败');
     }
     this.pubKeyPem = resp.bodyText.trim();
+    this.pubKeyFetchedAt = Date.now();
   }
 
   private async detectMFA(
@@ -1024,7 +1100,7 @@ export class XjtuCasSession {
     const captchaLikely = this.failCount >= 3 || Boolean(captcha) || !alertMsg;
     if (isCASPage && captchaLikely) {
       this.failCount++;
-      let reason = alertMsg;
+      let reason = alertMsg ? sanitizeErrorMessage(alertMsg, '验证码错误，请重试') : '';
       if (reason.includes('reCAPTCHA')) {
         reason = '验证码错误，请重试';
       } else if (!reason && captcha) {
@@ -1036,7 +1112,7 @@ export class XjtuCasSession {
     if (alertMsg) {
       this.failCount++;
       this.clearPendingPassword();
-      return { error: `登录失败：${alertMsg}` };
+      return { error: `登录失败：${sanitizeErrorMessage(alertMsg, '认证未通过')}` };
     }
 
     return await this.finalizeLogin(resp.redirectChain, this.loginTarget, opEpoch);
@@ -1069,7 +1145,7 @@ export class XjtuCasSession {
       return await this.finalizeLogin(initResp.redirectChain, this.loginTarget, opEpoch);
     }
 
-    if (!this.pubKeyPem) {
+    if (!this.hasFreshPublicKey()) {
       await this.fetchPublicKey();
     }
     this.assertEpoch(opEpoch);
@@ -1115,7 +1191,7 @@ export class XjtuCasSession {
     const alertMsg = extractAlertMessage(resp.bodyText);
     if (alertMsg) {
       this.clearPendingPassword();
-      return { error: `二次安全认证失败：${alertMsg}` };
+      return { error: `二次安全认证失败：${sanitizeErrorMessage(alertMsg, '请重试')}` };
     }
 
     const choices = extractAccountChoices(resp.bodyText);

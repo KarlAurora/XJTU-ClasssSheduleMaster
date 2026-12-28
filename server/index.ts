@@ -149,6 +149,10 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
     const result = await cas.login(account, password, captcha, target);
+    if ('error' in result && result.error) {
+      res.json({ ...result, error: sanitizeErrorMessage(result.error, '登录失败，请重试') });
+      return;
+    }
     res.json(result);
   });
 
@@ -191,8 +195,11 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
     const result = await cas.verifyMFACode(code);
-    if ('error' in result) {
-      res.status(400).json(result);
+    if ('error' in result && result.error) {
+      res.status(400).json({
+        ...result,
+        error: sanitizeErrorMessage(result.error, '验证码校验失败'),
+      });
       return;
     }
     res.json(result);
@@ -202,9 +209,13 @@ export function createApp(options: CreateAppOptions = {}) {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const accountType =
       body.accountType === 'postgraduate' ? 'postgraduate' : 'undergraduate';
-    const result = await cas.chooseAccount(accountType);
-    if ('error' in result) {
-      res.status(400).json(result);
+    const choiceLabel = asBoundedString(body.choiceLabel, 80) || undefined;
+    const result = await cas.chooseAccount(accountType, choiceLabel);
+    if ('error' in result && result.error) {
+      res.status(400).json({
+        ...result,
+        error: sanitizeErrorMessage(result.error, '账户身份选择失败'),
+      });
       return;
     }
     res.json(result);
@@ -322,6 +333,92 @@ export function createApp(options: CreateAppOptions = {}) {
 
     try {
       const syncWarnings: string[] = [];
+
+      // 跨主机流水线并行：xkfw.xjtu.edu.cn 与 jwxt.xjtu.edu.cn 属于独立上游集群，
+      // 在同步选课系统五大池的同时，并行执行教务 SSO、元数据、个人培养方案与（学期已明确时的）全校开课抓取。
+      type JwxtPrewarmResult =
+        | { status: 'not_ready'; needsSafetyVerify: boolean }
+        | { status: 'error'; err: unknown }
+        | {
+            status: 'ready';
+            meta: Awaited<ReturnType<typeof jwxt.getMetadata>>;
+            planOutcome:
+              | { ok: true; res: Awaited<ReturnType<typeof jwxt.fetchTrainingPlan>> }
+              | { ok: false; err: unknown };
+            earlyTermCode: string;
+            earlyJwxtCampuses: string[];
+            earlyJwxtCoursesPromise: Promise<
+              Awaited<ReturnType<typeof jwxt.fetchCatalogCourses>>
+            > | null;
+          };
+
+      const preKnownBatchCode = cas.batchCode || '';
+      const preKnownBatchName = xkfw.getCurrentBatchName();
+      const preKnownCampuses = xkfw.getCampuses();
+      const preKnownStudentProfile = xkfw.getStudentProfile();
+      const preKnownCampusMap = new Map(preKnownCampuses.map((c) => [c.code, c.name]));
+      const preTargetCampusCodes =
+        campuses && campuses.length > 0
+          ? campuses
+          : [cas.campus || preKnownCampuses[0]?.code || '1'];
+      const preJwxtCampuses = preTargetCampusCodes
+        .map((code) => mapCampusToJwxtCode(code, preKnownCampusMap.get(code) || ''))
+        .filter(Boolean);
+
+      const jwxtPrewarmPromise: Promise<JwxtPrewarmResult> | null = includeJwxt
+        ? (async (): Promise<JwxtPrewarmResult> => {
+            try {
+              const sso = await cas.ensureJwxtSso();
+              if (!sso.ready) {
+                return { status: 'not_ready', needsSafetyVerify: sso.needsSafetyVerify };
+              }
+              const [meta, planOutcome] = await Promise.all([
+                jwxt.getMetadata(),
+                jwxt
+                  .fetchTrainingPlan({ studentProfile: preKnownStudentProfile })
+                  .then((res) => ({ ok: true as const, res }))
+                  .catch((err) => ({ ok: false as const, err })),
+              ]);
+
+              let earlyTermCode = '';
+              if (requestedTermCode) {
+                earlyTermCode = requestedTermCode;
+              } else {
+                const earlyDirect = extractBatchTermCodes(preKnownBatchName, preKnownBatchCode);
+                if (earlyDirect.length > 0) {
+                  earlyTermCode = inferTermCodeFromBatch(
+                    preKnownBatchName,
+                    preKnownBatchCode,
+                    meta.terms,
+                    '',
+                  );
+                }
+              }
+
+              const earlyJwxtCoursesPromise = earlyTermCode
+                ? jwxt.fetchCatalogCourses({
+                    termCode: earlyTermCode,
+                    campusCodes: preJwxtCampuses,
+                    departmentCodes: jwxtDepartments,
+                  })
+                : null;
+              // 防止并发分支早于主协程 await 时产生 unhandledRejection
+              earlyJwxtCoursesPromise?.catch(() => undefined);
+
+              return {
+                status: 'ready',
+                meta,
+                planOutcome,
+                earlyTermCode,
+                earlyJwxtCampuses: preJwxtCampuses,
+                earlyJwxtCoursesPromise,
+              };
+            } catch (err) {
+              return { status: 'error', err };
+            }
+          })()
+        : null;
+
       const snapshot = await xkfw.syncCatalog(campuses, pools, syncWarnings);
       let jwxtIncluded = false;
       let jwxtNeedsSafetyVerify = false;
@@ -341,11 +438,18 @@ export function createApp(options: CreateAppOptions = {}) {
         enrichedCount: 0,
       };
 
-      if (includeJwxt) {
-        const sso = await cas.ensureJwxtSso();
-        if (sso.ready) {
+      if (jwxtPrewarmPromise) {
+        const prewarm = await jwxtPrewarmPromise;
+        if (prewarm.status === 'not_ready') {
+          jwxtNeedsSafetyVerify = prewarm.needsSafetyVerify;
+        } else if (prewarm.status === 'error') {
+          jwxtWarning = sanitizeErrorMessage(
+            prewarm.err,
+            '合并教务全校课表失败，已保留选课系统数据',
+          );
+        } else {
           try {
-            const meta = await jwxt.getMetadata();
+            const { meta, planOutcome } = prewarm;
             const studentProfile = xkfw.getStudentProfile();
             const directTermCandidates = extractBatchTermCodes(
               snapshot.batchName || snapshot.termLabel,
@@ -355,11 +459,6 @@ export function createApp(options: CreateAppOptions = {}) {
             if (courseTermCandidate && !directTermCandidates.includes(courseTermCandidate)) {
               directTermCandidates.push(courseTermCandidate);
             }
-
-            let prefetchedPlanOutcome:
-              | { ok: true; res: Awaited<ReturnType<typeof jwxt.fetchTrainingPlan>> }
-              | { ok: false; err: unknown }
-              | null = null;
 
             if (requestedTermCode) {
               jwxtTermCode = requestedTermCode;
@@ -372,14 +471,8 @@ export function createApp(options: CreateAppOptions = {}) {
                 snapshot.courses,
               );
             } else {
-              // 轮次名、批次号与教学班号均不含学年学期时，优先读取培养方案并按本轮 TJKC 众数反推选课对应学期，避免误落回当前在读学期
-              prefetchedPlanOutcome = await jwxt
-                .fetchTrainingPlan({ studentProfile })
-                .then((res) => ({ ok: true as const, res }))
-                .catch((err) => ({ ok: false as const, err }));
-              const prefetchedPlan = prefetchedPlanOutcome.ok
-                ? prefetchedPlanOutcome.res.plan
-                : null;
+              // 轮次名、批次号与教学班号均不含学年学期时，用已并行预取的培养方案按本轮 TJKC 众数反推目标学期
+              const prefetchedPlan = planOutcome.ok ? planOutcome.res.plan : null;
               const tjkcTerm = inferTargetTermCodeFromTjkc(snapshot.courses, prefetchedPlan);
               const termCodeSet = new Set(meta.terms.map((t) => t.code));
               if (tjkcTerm) {
@@ -400,23 +493,23 @@ export function createApp(options: CreateAppOptions = {}) {
                 .map((code) => mapCampusToJwxtCode(code, campusNameByCode.get(code) || ''))
                 .filter(Boolean);
 
+              const canReuseEarlyCourses =
+                Boolean(prewarm.earlyJwxtCoursesPromise) &&
+                prewarm.earlyTermCode === jwxtTermCode &&
+                prewarm.earlyJwxtCampuses.join(',') === jwxtCampuses.join(',');
+
               const hasUnscheduledPreselected = snapshot.courses.some(
                 (c) => c.isPreselected && c.sessions.length === 0,
               );
 
-              // 并行拉取：全校开课表 + 个人完整专业培养方案（用于跨学年方案内跨选） + （按需）未排课元数据补全
-              const [jwxtCourses, planOutcome, unscheduledHints] = await Promise.all([
-                jwxt.fetchCatalogCourses({
-                  termCode: jwxtTermCode,
-                  campusCodes: jwxtCampuses,
-                  departmentCodes: jwxtDepartments,
-                }),
-                prefetchedPlanOutcome
-                  ? Promise.resolve(prefetchedPlanOutcome)
-                  : jwxt
-                      .fetchTrainingPlan({ studentProfile })
-                      .then((res) => ({ ok: true as const, res }))
-                      .catch((err) => ({ ok: false as const, err })),
+              const [jwxtCourses, unscheduledHints] = await Promise.all([
+                canReuseEarlyCourses
+                  ? prewarm.earlyJwxtCoursesPromise!
+                  : jwxt.fetchCatalogCourses({
+                      termCode: jwxtTermCode,
+                      campusCodes: jwxtCampuses,
+                      departmentCodes: jwxtDepartments,
+                    }),
                 hasUnscheduledPreselected
                   ? jwxt.fetchUnscheduledSelectedCourses(jwxtTermCode)
                   : Promise.resolve([]),
@@ -465,8 +558,6 @@ export function createApp(options: CreateAppOptions = {}) {
           } catch (jwxtErr) {
             jwxtWarning = sanitizeErrorMessage(jwxtErr, '合并教务全校课表失败，已保留选课系统数据');
           }
-        } else if (sso.needsSafetyVerify) {
-          jwxtNeedsSafetyVerify = true;
         }
       }
 
@@ -651,6 +742,10 @@ export function createApp(options: CreateAppOptions = {}) {
           immutable: true,
         }),
       );
+      // 缺失的构建分块严格返回 404，防止回退 200 text/html 导致懒加载弹窗报 MIME 错误崩溃
+      app.use('/assets', (_req, res) => {
+        res.status(404).type('text/plain').send('Asset not found');
+      });
     }
     app.use(
       express.static(distDir, {
@@ -661,7 +756,11 @@ export function createApp(options: CreateAppOptions = {}) {
         },
       }),
     );
-    app.get(/^(?!\/api(?:\/|$)).*/i, (_req, res) => {
+    app.get(/^(?!\/api(?:\/|$)).*/i, (req, res) => {
+      if (/\.(?:js|mjs|cjs|css|map|png|jpg|jpeg|svg|ico|webp|woff2?|ttf|json)$/i.test(req.path)) {
+        res.status(404).type('text/plain').send('Not found');
+        return;
+      }
       res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });

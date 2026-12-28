@@ -66,6 +66,14 @@ function detectHostTarget() {
   return 'win-x64';
 }
 
+const SEMVER_REGEX = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+function assertSemver(label, value) {
+  if (!SEMVER_REGEX.test(value)) {
+    throw new Error(`Invalid ${label} "${value}": expected SemVer like 24.12.0`);
+  }
+}
+
 function parseArgs(argv) {
   const opts = {
     targets: [],
@@ -121,6 +129,10 @@ function parseArgs(argv) {
       throw new Error(`Unsupported target "${t}". Valid targets: ${Object.keys(TARGETS).join(', ')}`);
     }
   }
+  assertSemver('--node-version', opts.nodeVersion);
+  if (opts.versionTag) {
+    assertSemver('--version', opts.versionTag);
+  }
   return opts;
 }
 
@@ -147,8 +159,8 @@ function runCommand(cmd, args, cwd = PROJECT_ROOT) {
   }
 }
 
-async function downloadFile(url, destPath) {
-  const resp = await fetch(url);
+async function downloadFile(url, destPath, timeoutMs = 120_000) {
+  const resp = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status} while downloading ${url}`);
   }
@@ -434,6 +446,7 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
   const version = opts.versionTag || pkg.version || '1.0.0';
+  assertSemver('package version', version);
 
   const distDir = path.join(PROJECT_ROOT, 'dist');
   if (!opts.skipWebBuild || !fs.existsSync(path.join(distDir, 'index.html'))) {

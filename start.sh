@@ -92,8 +92,27 @@ if [[ "$REBUILD" -eq 0 ]] && check_health "$PORT"; then
   exit 0
 fi
 
-if [[ "$REBUILD" -eq 1 ]] || [[ ! -f "dist/index.html" ]] || [[ ! -f "dist-server/server/index.js" ]]; then
-  echo "[INFO] 正在构建 WebUI 与本地只读服务..."
+needs_build() {
+  if [[ "$REBUILD" -eq 1 ]] || [[ ! -f "dist/index.html" ]] || [[ ! -f "dist-server/server/index.js" ]]; then
+    return 0
+  fi
+  local oldest="dist/index.html"
+  if [[ "dist-server/server/index.js" -ot "$oldest" ]]; then
+    oldest="dist-server/server/index.js"
+  fi
+  if [[ -n "$(find src shared server -type f -newer "$oldest" -print -quit 2>/dev/null || true)" ]]; then
+    return 0
+  fi
+  for cfg in index.html package.json vite.config.ts tsconfig.json tsconfig.server.json; do
+    if [[ -f "$cfg" ]] && [[ "$cfg" -nt "$oldest" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if needs_build; then
+  echo "[INFO] 检测到首次运行或源码更新，正在构建 WebUI 与本地只读服务..."
   "$PKG_MGR" run build
 fi
 

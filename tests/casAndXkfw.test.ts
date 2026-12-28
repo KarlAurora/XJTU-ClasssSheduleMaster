@@ -81,7 +81,7 @@ describe('CookieJar', () => {
       const client = new HttpSessionClient();
       const t0 = performance.now();
       await expect(
-        client.request('https://xkfw.xjtu.edu.cn/xsxkapp/test-stall', {
+        client.request('https://xkfw.xjtu.edu.cn/xsxkapp/sys/xsxkapp/publicinfo/dictionary.do', {
           timeoutMs: 80,
           totalTimeoutMs: 200,
         }),
@@ -104,7 +104,7 @@ describe('CookieJar', () => {
       }) as typeof fetch;
 
       client.setDefaultHeader('Token', 'secret-xkfw-token');
-      await client.request('https://jwxt.xjtu.edu.cn/jwapp/sys/kcbcx/test', {
+      await client.request('https://jwxt.xjtu.edu.cn/jwapp/sys/kcbcx/*default/index.do', {
         headers: {
           Referer: 'https://jwxt.xjtu.edu.cn/jwapp/sys/kcbcx/index.do',
           'X-Requested-With': 'XMLHttpRequest',

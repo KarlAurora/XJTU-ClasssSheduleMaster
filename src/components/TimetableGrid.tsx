@@ -139,11 +139,9 @@ export const TimetableGrid = memo(function TimetableGrid({
     return ids;
   }, [classes, hoverClass]);
 
-  // 按每天构建排布好的课程块（含重叠列宽拆分 + 幽灵预览块）
-  const blocksByDay = useMemo(() => {
+  // 1) 基础周课表布局（仅依赖已选课程与视图周次，悬停预览期间零重算）
+  const baseBlocksByDay = useMemo(() => {
     const result = new Map<number, RenderBlock[]>();
-    const isHoverAlreadySelected =
-      hoverClass && classes.some((c) => c.teachingClassId === hoverClass.teachingClassId);
 
     for (let day = 1; day <= dayCount; day++) {
       const rawItems: Array<{
@@ -175,34 +173,102 @@ export const TimetableGrid = memo(function TimetableGrid({
         }
       }
 
-      if (hoverClass && !isHoverAlreadySelected) {
-        for (let idx = 0; idx < hoverClass.sessions.length; idx++) {
-          const s = hoverClass.sessions[idx];
+      const tempPlaced = layoutDayScheduleBlocks(rawItems);
+      const laidOut: RenderBlock[] = tempPlaced.map((item) => {
+        const isConflicted = analysis.conflicts.some(
+          (cf) =>
+            (cf.classAId === item.cls.teachingClassId ||
+              cf.classBId === item.cls.teachingClassId) &&
+            cf.dayOfWeek === day &&
+            (selectedWeek === 'all' || cf.overlapWeeks.includes(selectedWeek)) &&
+            cf.overlapPeriods.some((p) => p >= item.startPeriod && p <= item.endPeriod),
+        );
+        const sharesSlotWithOtherReal = tempPlaced.some(
+          (o) =>
+            o.key !== item.key &&
+            !(o.endPeriod < item.startPeriod || o.startPeriod > item.endPeriod),
+        );
+        return {
+          ...item,
+          dayOfWeek: day,
+          isConflicted,
+          isNonOverlappingShare: sharesSlotWithOtherReal && !isConflicted,
+        };
+      });
+
+      result.set(day, laidOut);
+    }
+
+    return result;
+  }, [classes, dayCount, selectedWeek, analysis.conflicts]);
+
+  // 2) 悬停预览增量叠加：仅重排 hoverClass 实际涉及的 1~2 天，其余日期直接复用 baseBlocksByDay 缓存引用
+  const blocksByDay = useMemo(() => {
+    if (!hoverClass) return baseBlocksByDay;
+    const isHoverAlreadySelected = classes.some(
+      (c) => c.teachingClassId === hoverClass.teachingClassId,
+    );
+    if (isHoverAlreadySelected) return baseBlocksByDay;
+
+    const affectedDays = new Set<number>();
+    for (const s of hoverClass.sessions) {
+      if (s.dayOfWeek < 1 || s.dayOfWeek > dayCount) continue;
+      if (selectedWeek !== 'all' && !s.weeks.includes(selectedWeek)) continue;
+      affectedDays.add(s.dayOfWeek);
+    }
+    if (affectedDays.size === 0) return baseBlocksByDay;
+
+    const result = new Map(baseBlocksByDay);
+
+    for (const day of affectedDays) {
+      const rawItems: Array<{
+        key: string;
+        cls: CourseClass;
+        startPeriod: number;
+        endPeriod: number;
+        weeks: number[];
+        weekText: string;
+        location: string;
+        isGhost: boolean;
+      }> = [];
+
+      for (const cls of classes) {
+        for (let idx = 0; idx < cls.sessions.length; idx++) {
+          const s = cls.sessions[idx];
           if (s.dayOfWeek !== day) continue;
           if (selectedWeek !== 'all' && !s.weeks.includes(selectedWeek)) continue;
           rawItems.push({
-            key: `ghost-${hoverClass.teachingClassId}-${idx}`,
-            cls: hoverClass,
+            key: `${cls.teachingClassId}-${idx}`,
+            cls,
             startPeriod: s.startPeriod,
             endPeriod: s.endPeriod,
             weeks: s.weeks,
             weekText: s.weekText,
             location: s.location,
-            isGhost: true,
+            isGhost: false,
           });
         }
       }
 
-      // 连通冲突簇扫描线布局：确保链式交叠的课程块共享一致列宽，零横向遮挡
+      for (let idx = 0; idx < hoverClass.sessions.length; idx++) {
+        const s = hoverClass.sessions[idx];
+        if (s.dayOfWeek !== day) continue;
+        if (selectedWeek !== 'all' && !s.weeks.includes(selectedWeek)) continue;
+        rawItems.push({
+          key: `ghost-${hoverClass.teachingClassId}-${idx}`,
+          cls: hoverClass,
+          startPeriod: s.startPeriod,
+          endPeriod: s.endPeriod,
+          weeks: s.weeks,
+          weekText: s.weekText,
+          location: s.location,
+          isGhost: true,
+        });
+      }
+
       const tempPlaced = layoutDayScheduleBlocks(rawItems);
-
       const laidOut: RenderBlock[] = tempPlaced.map((item) => {
-        const overlappingInPeriods = tempPlaced.filter(
-          (o) => !(o.endPeriod < item.startPeriod || o.startPeriod > item.endPeriod),
-        );
         const effectiveWeeks = selectedWeek === 'all' ? item.weeks : [selectedWeek];
-
-        // 精确按节次与当前视图周次判断是否真的存在冲突（修复单周视图误标红问题）
         let isConflicted = false;
         if (!item.isGhost) {
           const hasRealSessionConflict = analysis.conflicts.some(
@@ -214,9 +280,8 @@ export const TimetableGrid = memo(function TimetableGrid({
               cf.overlapPeriods.some((p) => p >= item.startPeriod && p <= item.endPeriod),
           );
           const hasHoverSessionConflict =
-            Boolean(hoverClass) &&
             hoverConflictingIds.has(item.cls.teachingClassId) &&
-            hoverClass!.sessions.some((hs) =>
+            hoverClass.sessions.some((hs) =>
               Boolean(
                 checkSessionOverlap(
                   {
@@ -257,16 +322,18 @@ export const TimetableGrid = memo(function TimetableGrid({
 
         const sharesSlotWithOtherReal =
           !item.isGhost &&
-          overlappingInPeriods.some(
-            (o) => !o.isGhost && o.key !== item.key,
+          tempPlaced.some(
+            (o) =>
+              !o.isGhost &&
+              o.key !== item.key &&
+              !(o.endPeriod < item.startPeriod || o.startPeriod > item.endPeriod),
           );
-        const isNonOverlappingShare = sharesSlotWithOtherReal && !isConflicted;
 
         return {
           ...item,
           dayOfWeek: day,
           isConflicted,
-          isNonOverlappingShare,
+          isNonOverlappingShare: sharesSlotWithOtherReal && !isConflicted,
         };
       });
 
@@ -274,7 +341,7 @@ export const TimetableGrid = memo(function TimetableGrid({
     }
 
     return result;
-  }, [classes, hoverClass, dayCount, selectedWeek, analysis.conflicts, hoverConflictingIds]);
+  }, [baseBlocksByDay, classes, hoverClass, dayCount, selectedWeek, analysis.conflicts, hoverConflictingIds]);
 
   const conflictCount = analysis.conflicts.length;
   const crossCampusCount = analysis.crossCampusWarnings.length;

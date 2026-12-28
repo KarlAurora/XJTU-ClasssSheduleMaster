@@ -160,10 +160,10 @@ export const xkfwApi = {
       body: JSON.stringify({ code }),
     }),
 
-  chooseAccount: (accountType: 'undergraduate' | 'postgraduate') =>
+  chooseAccount: (accountType: 'undergraduate' | 'postgraduate', choiceLabel?: string) =>
     requestJson<LoginResponse>('/api/auth/account/choose', {
       method: 'POST',
-      body: JSON.stringify({ accountType }),
+      body: JSON.stringify({ accountType, ...(choiceLabel ? { choiceLabel } : {}) }),
     }),
 
   session: () => requestJson<SessionStatusResponse>('/api/auth/session'),

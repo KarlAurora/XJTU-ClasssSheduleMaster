@@ -114,7 +114,7 @@ function Test-BuildRequired {
     }
   }
 
-  foreach ($f in @('index.html', 'package.json', 'vite.config.ts')) {
+  foreach ($f in @('index.html', 'package.json', 'vite.config.ts', 'tsconfig.json', 'tsconfig.server.json')) {
     $fp = Join-Path $ProjectRoot $f
     if ((Test-Path $fp) -and ((Get-Item $fp).LastWriteTimeUtc -gt $oldestBuild)) {
       return $true

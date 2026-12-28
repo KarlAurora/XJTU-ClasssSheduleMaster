@@ -185,8 +185,8 @@ export default function App() {
   useEffect(() => {
     const flushOnHide = () => {
       if (!storageHydratedRef.current) return;
+      // 卸载期仅执行毫秒级同步热刷盘（localStorage），不启动会被浏览器中断且破坏 BFCache 的异步 IDB 事务
       flushHotUserToLocalStorage(workspaceRef.current, saveRefsRef.current);
-      void saveWorkspaceAsync(workspaceRef.current, saveRefsRef.current);
     };
     window.addEventListener('pagehide', flushOnHide);
     return () => window.removeEventListener('pagehide', flushOnHide);
@@ -1165,10 +1165,17 @@ export default function App() {
     setLeftTab('explorer');
   }, []);
 
-  const handleInspectCourse = useCallback((cls: CourseClass, autoEditSchedule = false) => {
-    setInspectAutoEditSchedule(autoEditSchedule);
+  const handleInspectCourseDetail = useCallback((cls: CourseClass) => {
+    setInspectAutoEditSchedule(false);
     setInspectClass(cls);
   }, []);
+
+  const handleEditCourseSchedule = useCallback((cls: CourseClass) => {
+    setInspectAutoEditSchedule(true);
+    setInspectClass(cls);
+  }, []);
+
+  const catalogIdentity = `${workspace.catalog.source}|${workspace.catalog.batchCode || ''}|${workspace.catalog.exportedAt}`;
 
   const handleAutoScheduleFromPlan = useCallback((keys: string[]) => {
     setAutoScheduleInitialKeys(keys);
@@ -1259,6 +1266,7 @@ export default function App() {
             {leftTab === 'explorer' && (
               <CourseExplorer
                 allCourses={allCourses}
+                catalogIdentity={catalogIdentity}
                 selectedClasses={activeClasses}
                 campuses={workspace.catalog.campuses}
                 trainingPlanKeys={trainingPlanKeys}
@@ -1273,7 +1281,7 @@ export default function App() {
                 onToggleCourseClass={handleToggleCourseClass}
                 onToggleTrainingPlan={handleToggleTrainingPlan}
                 onHoverClass={setHoverClass}
-                onInspectClass={(cls) => handleInspectCourse(cls, false)}
+                onInspectClass={handleInspectCourseDetail}
                 onRefreshCapacity={handleRefreshCapacity}
                 onOpenSchoolCourseSearch={handleOpenSchoolSearch}
                 onSyncTrainingPlan={handleSyncTrainingPlan}
@@ -1310,8 +1318,8 @@ export default function App() {
                 onToggleLock={handleToggleLock}
                 onSetVolunteerRank={handleSetVolunteerRank}
                 onRemoveClass={handleRemoveClass}
-                onInspectClass={(cls) => handleInspectCourse(cls, false)}
-                onEditClassSchedule={(cls) => handleInspectCourse(cls, true)}
+                onInspectClass={handleInspectCourseDetail}
+                onEditClassSchedule={handleEditCourseSchedule}
                 onHoverClass={setHoverClass}
                 onClearUnlocked={handleClearUnlocked}
               />
@@ -1335,8 +1343,8 @@ export default function App() {
             onToggleWeekend={handleToggleWeekend}
             activeSlotFilter={slotFilter}
             onClickEmptySlot={handleClickEmptySlot}
-            onClickCourseBlock={(cls) => handleInspectCourse(cls, false)}
-            onEditCourseSchedule={(cls) => handleInspectCourse(cls, true)}
+            onClickCourseBlock={handleInspectCourseDetail}
+            onEditCourseSchedule={handleEditCourseSchedule}
             onExportPng={handleExportPng}
           />
         </section>

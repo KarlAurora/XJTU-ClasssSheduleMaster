@@ -14,6 +14,8 @@ import { applyProgramPlanToCourses, resolveSelectionTermCode } from '@shared/pro
 import { createDemoSnapshot, deriveTrainingPlanFromCatalog } from '@shared/demoData';
 import {
   sanitizeCourseClass,
+  sanitizeCourseForSharing,
+  sanitizeSnapshotForSharing,
   sanitizeTeachingSession,
   validateCatalogSnapshot,
 } from '@shared/exporters';
@@ -38,6 +40,8 @@ const IDB_KEY_CROSS = 'cross';
 const LOCAL_STORAGE_CATALOG_COURSE_LIMIT = 1500;
 const LOCAL_STORAGE_CROSS_COURSE_LIMIT = 500;
 const MAX_CROSS_SELECT_COURSES = 25000;
+const MAX_CROSS_REPARSES = 500;
+const TRUSTED_IDB_SCHEMA_VERSION = 3;
 
 interface StoredUserHotPayload {
   version: number;
@@ -45,6 +49,8 @@ interface StoredUserHotPayload {
   catalogKey?: string;
   /** Identifies the exact committed catalog and cross-selection snapshot. */
   coldRevision?: string;
+  /** 内部 IndexedDB 清洗版本号：同版本自恢复可跳过万级冷数据的重复全量正则清洗 */
+  schemaSanitizedVersion?: number;
   catalogStoredInIdb?: boolean;
   crossStoredInIdb?: boolean;
   manualCourses: CourseClass[];
@@ -66,13 +72,22 @@ function buildCatalogKey(catalog: CatalogSnapshot): string {
 
 function buildUserHotPayload(
   ws: PersistedWorkspace,
-  opts: { savedAt: number; catalogStoredInIdb: boolean; crossStoredInIdb: boolean; coldRevision?: string },
+  opts: {
+    savedAt: number;
+    catalogStoredInIdb: boolean;
+    crossStoredInIdb: boolean;
+    coldRevision?: string;
+    schemaSanitizedVersion?: number;
+  },
 ): StoredUserHotPayload {
   return {
     version: ws.version,
     savedAt: opts.savedAt,
     catalogKey: buildCatalogKey(ws.catalog),
     coldRevision: opts.coldRevision,
+    ...(opts.schemaSanitizedVersion !== undefined
+      ? { schemaSanitizedVersion: opts.schemaSanitizedVersion }
+      : {}),
     catalogStoredInIdb: opts.catalogStoredInIdb,
     crossStoredInIdb: opts.crossStoredInIdb,
     manualCourses: ws.manualCourses,
@@ -366,8 +381,14 @@ export function sanitizeWorkspaceData(raw: unknown): PersistedWorkspace {
   if (Array.isArray(obj.crossSelectCourses)) {
     const seenCrossIds = new Set<string>();
     const bounded = obj.crossSelectCourses.slice(0, MAX_CROSS_SELECT_COURSES);
+    let crossReparseCount = 0;
     for (const rawItem of bounded) {
-      const clean = sanitizeCourseClass(rawItem);
+      const clean = sanitizeCourseClass(rawItem, {
+        allowReparse: crossReparseCount < MAX_CROSS_REPARSES,
+        onReparseAttempt: () => {
+          crossReparseCount++;
+        },
+      });
       if (!clean || seenCrossIds.has(clean.teachingClassId)) continue;
       seenCrossIds.add(clean.teachingClassId);
       crossSelectCourses.push(clean);
@@ -441,7 +462,7 @@ export function sanitizeWorkspaceData(raw: unknown): PersistedWorkspace {
   const manualCourses = Array.isArray(obj.manualCourses)
     ? obj.manualCourses
         .slice(0, 500)
-        .map(sanitizeCourseClass)
+        .map((item) => sanitizeCourseClass(item))
         .filter((c): c is CourseClass => Boolean(c))
     : [];
 
@@ -585,6 +606,70 @@ export function sanitizeWorkspaceData(raw: unknown): PersistedWorkspace {
     showWeekend: Boolean(obj.showWeekend),
     termStartMonday: termStart,
   };
+}
+
+/**
+ * 脱敏导出完整工作区备份：同步清理主目录 (catalog) 与跨选候选池 (crossSelectCourses) 中的学号、
+ * 系统已选标记、个人完整培养方案及年级/专业模块/本班指纹，同时保留全部多套模拟方案与个人设置。
+ */
+export function sanitizeWorkspaceForSharing(ws: PersistedWorkspace): PersistedWorkspace {
+  return {
+    ...ws,
+    catalog: sanitizeSnapshotForSharing(ws.catalog),
+    crossSelectCourses: ws.crossSelectCourses.map(sanitizeCourseForSharing),
+  };
+}
+
+/**
+ * 针对已由本机同版本校验落盘的 IndexedDB 冷数据，执行轻量快速水合：
+ * 仅深度校验体积小巧的热数据 (plans/overrides/trainingPlan)，跳过对万级冷课程的 20 万次重复正则清洗。
+ */
+function tryHydrateTrustedIdbWorkspace(
+  activeHot: Partial<StoredUserHotPayload>,
+  idbCatalog: CatalogSnapshot,
+  idbCross: CourseClass[],
+): PersistedWorkspace | null {
+  if (
+    !idbCatalog ||
+    typeof idbCatalog !== 'object' ||
+    !Array.isArray(idbCatalog.courses) ||
+    !Array.isArray(idbCatalog.campuses) ||
+    !Array.isArray(idbCatalog.selectedIds) ||
+    !Array.isArray(idbCross)
+  ) {
+    return null;
+  }
+  const hasBadTjkc = (list: CourseClass[]) =>
+    list.some(
+      (c) =>
+        c?.classType === 'TJKC' &&
+        (c.planScope === 'advance' || c.planScope === 'retake' || c.planScope === 'cross_term'),
+    );
+  if (hasBadTjkc(idbCatalog.courses) || hasBadTjkc(idbCross)) {
+    return null;
+  }
+
+  try {
+    // 借用 sanitizeWorkspaceData 严格校验全部热字段，传入空壳目录以实现 O(1) 零正则跳过万级冷数据
+    const sanitizedHot = sanitizeWorkspaceData({
+      ...activeHot,
+      catalog: {
+        ...idbCatalog,
+        courses: [],
+      },
+      crossSelectCourses: [],
+    });
+    return {
+      ...sanitizedHot,
+      catalog: {
+        ...sanitizedHot.catalog,
+        courses: idbCatalog.courses,
+      },
+      crossSelectCourses: idbCross,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function createDefaultWorkspace(catalogInput?: CatalogSnapshot): PersistedWorkspace {
@@ -883,11 +968,21 @@ export async function loadWorkspaceAsync(refs?: WorkspaceSaveRefs): Promise<Pers
 
         const activeHot = useLsHot ? lsUser! : idbUser;
         lastSavedAt = Math.max(lastSavedAt, activeHot.savedAt ?? 0);
-        const restored = sanitizeWorkspaceData({
-          ...activeHot,
-          catalog: idbCatalog,
-          crossSelectCourses: idbCross,
-        });
+        const fastRestored =
+          idbUser.schemaSanitizedVersion === TRUSTED_IDB_SCHEMA_VERSION
+            ? tryHydrateTrustedIdbWorkspace(
+                activeHot,
+                idbCatalog,
+                idbCross as CourseClass[],
+              )
+            : null;
+        const restored =
+          fastRestored ??
+          sanitizeWorkspaceData({
+            ...activeHot,
+            catalog: idbCatalog,
+            crossSelectCourses: idbCross,
+          });
         if (refs) {
           refs.catalog = restored.catalog;
           refs.crossSelectCourses = restored.crossSelectCourses;
@@ -1102,6 +1197,7 @@ async function persistWorkspace(
     catalogStoredInIdb: catalogNeedsIdb,
     crossStoredInIdb: crossNeedsIdb,
     coldRevision,
+    schemaSanitizedVersion: TRUSTED_IDB_SCHEMA_VERSION,
   });
 
   const entries: Array<[string, unknown]> = [[IDB_KEY_USER, hotPayload]];

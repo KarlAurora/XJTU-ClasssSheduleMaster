@@ -1,6 +1,7 @@
 import {
   assertSafeXjtuUrl,
-  hasControlChars,
+  hasCookieControlChars,
+  isRestrictedCasCookieName,
   isSafeCookieDomain,
 } from '../security.js';
 
@@ -42,9 +43,16 @@ export class CookieJar {
     if (eqIdx <= 0) return;
     const name = parts[0].slice(0, eqIdx).trim();
     const value = parts[0].slice(eqIdx + 1).trim();
-    if (!name || hasControlChars(name) || hasControlChars(value)) return;
+    if (!name || hasCookieControlChars(name) || hasCookieControlChars(value)) return;
 
-    let domain = requestUrl.hostname.toLowerCase();
+    const reqHost = requestUrl.hostname.toLowerCase();
+    const restrictedCasCookie = isRestrictedCasCookieName(name);
+    // 防跨子域 Cookie Tossing：CASTGC/TGC 等 CAS 根认证票据仅允许 login.xjtu.edu.cn 设置
+    if (restrictedCasCookie && reqHost !== 'login.xjtu.edu.cn') {
+      return;
+    }
+
+    let domain = reqHost;
     let hostOnly = true;
     let path = defaultPath(requestUrl.pathname);
     let secure = false;
@@ -60,14 +68,18 @@ export class CookieJar {
 
       if (attrName === 'domain' && attrVal) {
         const cleaned = attrVal.replace(/^\./, '').toLowerCase();
-        if (isSafeCookieDomain(requestUrl.hostname.toLowerCase(), cleaned)) {
+        if (restrictedCasCookie && cleaned !== 'login.xjtu.edu.cn') {
+          // 拒绝将 CAS 根认证票据扩大至父域 .xjtu.edu.cn
+          return;
+        }
+        if (isSafeCookieDomain(reqHost, cleaned)) {
           domain = cleaned;
-          hostOnly = false;
+          hostOnly = restrictedCasCookie ? true : false;
         } else {
           // 非法或过宽的 Domain 属性，按 RFC 6265 丢弃该 Cookie
           return;
         }
-      } else if (attrName === 'path' && attrVal.startsWith('/') && !hasControlChars(attrVal)) {
+      } else if (attrName === 'path' && attrVal.startsWith('/') && !hasCookieControlChars(attrVal)) {
         path = attrVal;
       } else if (attrName === 'secure') {
         secure = true;
@@ -135,8 +147,13 @@ export class CookieJar {
       matched.push(c);
     }
 
-    // RFC 6265: longer path first
-    matched.sort((a, b) => b.path.length - a.path.length);
+    // RFC 6265: longer path first; tie-break host-only cookies ahead of domain cookies
+    matched.sort(
+      (a, b) =>
+        b.path.length - a.path.length ||
+        Number(b.hostOnly) - Number(a.hostOnly) ||
+        b.domain.length - a.domain.length,
+    );
     return matched.map((c) => `${c.name}=${c.value}`).join('; ');
   }
 }
@@ -417,13 +434,19 @@ export class HttpSessionClient {
 
         // 在同一超时定时器与 activeControllers 保护域内完成响应体流式读取，杜绝 Slowloris/断流永久挂死
         const bodyBuffer = await readBodyWithLimit(resp, maxBytes, signal);
+        let decodedText: string | undefined;
         return {
           status: resp.status,
           finalUrl: currentUrl.toString(),
           redirectChain,
           headers: resp.headers,
           bodyBuffer,
-          bodyText: bodyBuffer.toString('utf8'),
+          get bodyText() {
+            if (decodedText === undefined) {
+              decodedText = bodyBuffer.toString('utf8');
+            }
+            return decodedText;
+          },
         };
       } finally {
         clearTimeout(timer);
