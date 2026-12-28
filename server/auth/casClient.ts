@@ -399,10 +399,25 @@ export class XjtuCasSession {
     });
   }
 
+  private hasAnyAuthState(): boolean {
+    return Boolean(
+      this.jwxtLoggedIn ||
+        this.token ||
+        this.studentCode ||
+        this.account ||
+        this.http.jar.size() > 0,
+    );
+  }
+
   /**
    * 探测本科教务系统会话是否仍有效（默认复用 25s 存活缓存）。
    */
   public async isJwxtAlive(forceCheck = false): Promise<boolean> {
+    if (!this.hasAnyAuthState()) {
+      this.jwxtLoggedIn = false;
+      this.lastJwxtAliveAt = 0;
+      return false;
+    }
     if (!forceCheck && this.jwxtLoggedIn && Date.now() - this.lastJwxtAliveAt < ALIVE_CACHE_TTL_MS) {
       return true;
     }
@@ -456,6 +471,9 @@ export class XjtuCasSession {
     ready: boolean;
     needsSafetyVerify: boolean;
   }> {
+    if (!this.hasAnyAuthState()) {
+      return { ready: false, needsSafetyVerify: false };
+    }
     if (await this.isJwxtAlive(forceCheck)) {
       this.jwxtNeedsSafetyVerify = false;
       return { ready: true, needsSafetyVerify: false };
