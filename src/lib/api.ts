@@ -62,7 +62,7 @@ export interface UnifiedSyncResponse {
   syncWarnings?: string[];
 }
 
-export interface TrainingPlanOptionItem {
+interface TrainingPlanOptionItem {
   planCode: string;
   planName: string;
   routeCode?: string;
@@ -73,12 +73,12 @@ export interface TrainingPlanOptionItem {
   requiredCredits?: number;
 }
 
-export interface JwxtTrainingPlanResponse {
+interface JwxtTrainingPlanResponse {
   plan: MajorProgramPlan | null;
   availablePlans: TrainingPlanOptionItem[];
 }
 
-export interface JwxtMetadataResponse {
+interface JwxtMetadataResponse {
   currentTerm: string;
   terms: TermOption[];
   departments: DepartmentOption[];
@@ -99,22 +99,17 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const data = (await resp.json().catch(() => ({}))) as T & { error?: string };
-  if (!resp.ok && data?.error) {
-    throw new Error(data.error);
-  }
+  const payload = (await resp.json().catch(() => ({}))) as T & { error?: string };
   if (!resp.ok) {
-    throw new Error(`请求失败 (HTTP ${resp.status})`);
+    throw new Error(payload?.error || `请求失败 (HTTP ${resp.status})`);
   }
-  return data;
+  return payload;
 }
 
-export const xkfwApi = {
-  health: () =>
-    requestJson<{ ok: boolean; session: { loggedIn: boolean; jwxtLoggedIn: boolean } }>(
-      '/api/health',
-    ),
-
+/**
+ * 本地只读代理服务前端 HTTP API 客户端（统一携带防 CSRF 自定义请求头）。
+ */
+export const plannerApi = {
   login: (
     account: string,
     password: string,
@@ -127,7 +122,7 @@ export const xkfwApi = {
     }),
 
   /**
-   * 携带自定义客户端请求头拉取图形验证码并转换为本地 Blob URL（调用方需负责 URL.revokeObjectURL）
+   * 拉取图形验证码并转换为本地 Blob URL（调用方负责 URL.revokeObjectURL）。
    */
   fetchCaptchaBlobUrl: async (): Promise<string> => {
     const resp = await fetch(`/api/auth/captcha?t=${Date.now()}`, {
@@ -136,25 +131,24 @@ export const xkfwApi = {
       cache: 'no-store',
     });
     if (!resp.ok) {
-      const data = (await resp.json().catch(() => ({}))) as { error?: string };
-      throw new Error(data.error || `获取验证码失败 (HTTP ${resp.status})`);
+      const payload = (await resp.json().catch(() => ({}))) as { error?: string };
+      throw new Error(payload.error || `获取验证码失败 (HTTP ${resp.status})`);
     }
-    const blob = await resp.blob();
-    return URL.createObjectURL(blob);
+    return URL.createObjectURL(await resp.blob());
   },
 
-  mfaInit: (method: 'securephone' | 'secureemail') =>
+  initMfa: (method: 'securephone' | 'secureemail') =>
     requestJson<{ target: string; type: string }>('/api/auth/mfa/init', {
       method: 'POST',
       body: JSON.stringify({ method }),
     }),
 
-  mfaSend: () =>
+  sendMfaCode: () =>
     requestJson<{ status: string }>('/api/auth/mfa/send', {
       method: 'POST',
     }),
 
-  mfaVerify: (code: string) =>
+  verifyMfaCode: (code: string) =>
     requestJson<LoginResponse>('/api/auth/mfa/verify', {
       method: 'POST',
       body: JSON.stringify({ code }),
@@ -166,7 +160,7 @@ export const xkfwApi = {
       body: JSON.stringify({ accountType, ...(choiceLabel ? { choiceLabel } : {}) }),
     }),
 
-  session: () => requestJson<SessionStatusResponse>('/api/auth/session'),
+  getSessionStatus: () => requestJson<SessionStatusResponse>('/api/auth/session'),
 
   logout: () => requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
 
@@ -209,20 +203,15 @@ export const xkfwApi = {
       `/api/xkfw/capacity/${encodeURIComponent(teachingClassId)}`,
     ),
 
-  jwxtStatus: () =>
-    requestJson<{ ready: boolean; needsSafetyVerify: boolean; studentCode: string }>(
-      '/api/jwxt/status',
-    ),
-
-  jwxtEnsureSso: () =>
+  ensureJwxtSso: () =>
     requestJson<{ ready: boolean; needsSafetyVerify: boolean; studentCode: string }>(
       '/api/jwxt/sso',
       { method: 'POST' },
     ),
 
-  jwxtMeta: () => requestJson<JwxtMetadataResponse>('/api/jwxt/meta'),
+  fetchJwxtMetadata: () => requestJson<JwxtMetadataResponse>('/api/jwxt/meta'),
 
-  jwxtTrainingPlan: (options?: { planCode?: string; refresh?: boolean }) => {
+  fetchJwxtTrainingPlan: (options?: { planCode?: string; refresh?: boolean }) => {
     const params = new URLSearchParams();
     if (options?.planCode) params.set('planCode', options.planCode);
     if (options?.refresh) params.set('refresh', '1');
@@ -232,7 +221,7 @@ export const xkfwApi = {
     );
   },
 
-  jwxtSyncStandalone: (options: {
+  syncJwxtStandalone: (options: {
     termCode?: string;
     campuses?: string[];
     departments?: string[];
@@ -242,7 +231,7 @@ export const xkfwApi = {
       body: JSON.stringify(options),
     }),
 
-  jwxtSearchCourses: (params: SchoolCourseSearchParams) =>
+  searchJwxtCourses: (params: SchoolCourseSearchParams) =>
     requestJson<SchoolCourseSearchResult>('/api/jwxt/courses/search', {
       method: 'POST',
       body: JSON.stringify(params),

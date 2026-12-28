@@ -1,19 +1,16 @@
 import { useEffect, useState } from 'react';
 import {
-  AlertTriangle,
   ArrowRightLeft,
   Bookmark,
   BookmarkCheck,
   Briefcase,
   Building2,
   CalendarPlus,
-  Check,
   Clock,
   Flag,
   GraduationCap,
   Lock,
   MapPin,
-  Plus,
   RefreshCw,
   RotateCcw,
   Tag,
@@ -23,6 +20,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { VOLUNTEER_RANK_OPTIONS } from '@shared/constants';
 import {
   COURSE_NATURE_META,
   COURSE_POOL_META,
@@ -31,35 +29,45 @@ import {
   type CoursePoolType,
   type PlanSelection,
   type ScheduleOverride,
-  type TeachingSession,
 } from '@shared/types';
-import {
-  isPracticeOrInternshipCourse,
-  resolveCourseNature,
-} from '@shared/courseClassification';
+import { isPracticeOrInternshipCourse, resolveCourseNature } from '@shared/courseClassification';
 import { PLAN_SCOPE_META } from '@shared/programPlan';
-import { evaluateCandidateAgainstPlan } from '@shared/conflictEngine';
 import {
-  DAY_LABELS,
-  dayLabel,
+  formatDayLabel,
   formatLocationsSummary,
   formatWeeks,
   mergeAndSortSessions,
-  parseWeekString,
 } from '@shared/scheduleParser';
+import {
+  buildSessionsFromDrafts,
+  SessionSlotsEditor,
+  type SessionSlotDraft,
+} from './shared/SessionSlotsEditor';
+import { SiblingClassesList } from './shared/SiblingClassesList';
+
+const EDITABLE_POOLS: readonly CoursePoolType[] = ['TJKC', 'FANKC', 'FAWKC', 'XGXK', 'TYKC'];
+
+const EDITABLE_NATURES: readonly CourseNature[] = [
+  'major_required',
+  'major_elective',
+  'general_core',
+  'general_elective',
+  'public_required',
+  'cross_elective',
+];
 
 interface CourseDetailModalProps {
-  course: CourseClass | null;
+  course: CourseClass;
   allCourses: CourseClass[];
   selectedClasses: CourseClass[];
   selectionMeta: PlanSelection | undefined;
-  inTrainingPlan: boolean;
+  isInTrainingPlan: boolean;
   isLiveConnected: boolean;
   isRemovableCrossCourse?: boolean;
   manualNatureOverride?: CourseNature;
   manualPoolOverride?: CoursePoolType;
   manualScheduleOverride?: ScheduleOverride;
-  initialEditingSchedule?: boolean;
+  shouldStartEditingSchedule?: boolean;
   onClose: () => void;
   onToggleClass: (cls: CourseClass) => void;
   onToggleLock: (teachingClassId: string) => void;
@@ -71,46 +79,50 @@ interface CourseDetailModalProps {
     courseKey: string,
     pool: CoursePoolType | null,
   ) => void;
-  onSetCourseSchedule?: (
-    teachingClassId: string,
-    override: ScheduleOverride | null,
-  ) => void;
+  onSetCourseSchedule?: (teachingClassId: string, override: ScheduleOverride | null) => void;
   onDeleteManualCourse?: (teachingClassId: string) => void;
   onDeleteCrossCourse?: (teachingClassId: string) => void;
   onRefreshCapacity: (teachingClassId: string) => Promise<void>;
 }
 
-interface DraftScheduleSlot {
-  dayOfWeek: number;
-  startPeriod: number;
-  endPeriod: number;
-  weekStr: string;
-  location: string;
+function buildInitialDraftSlots(
+  course: CourseClass,
+  manualScheduleOverride?: ScheduleOverride,
+): SessionSlotDraft[] {
+  const baseSessions = manualScheduleOverride?.sessions ?? course.sessions;
+  if (baseSessions.length > 0) {
+    return baseSessions.map((session) => ({
+      dayOfWeek: session.dayOfWeek,
+      startPeriod: session.startPeriod,
+      endPeriod: session.endPeriod,
+      weekInput: session.weekText || formatWeeks(session.weeks),
+      location: session.location || '',
+    }));
+  }
+  const hasWeekHint = /\d/.test(course.classTime) && course.classTime.includes('周');
+  return [
+    {
+      dayOfWeek: 1,
+      startPeriod: 1,
+      endPeriod: 2,
+      weekInput: hasWeekHint ? course.classTime : '1-16周',
+      location: course.teachingPlace || '',
+    },
+  ];
 }
-
-const EDITABLE_POOLS: CoursePoolType[] = ['TJKC', 'FANKC', 'FAWKC', 'XGXK', 'TYKC'];
-
-const EDITABLE_NATURES: CourseNature[] = [
-  'major_required',
-  'major_elective',
-  'general_core',
-  'general_elective',
-  'public_required',
-  'cross_elective',
-];
 
 export function CourseDetailModal({
   course,
   allCourses,
   selectedClasses,
   selectionMeta,
-  inTrainingPlan,
+  isInTrainingPlan,
   isLiveConnected,
   isRemovableCrossCourse = false,
   manualNatureOverride,
   manualPoolOverride,
   manualScheduleOverride,
-  initialEditingSchedule = false,
+  shouldStartEditingSchedule = false,
   onClose,
   onToggleClass,
   onToggleLock,
@@ -123,112 +135,50 @@ export function CourseDetailModal({
   onDeleteCrossCourse,
   onRefreshCapacity,
 }: CourseDetailModalProps) {
-  const [refreshing, setRefreshing] = useState(false);
-  const [editingSchedule, setEditingSchedule] = useState(initialEditingSchedule);
-  const [draftSlots, setDraftSlots] = useState<DraftScheduleSlot[]>(() => {
-    const base = manualScheduleOverride?.sessions ?? course?.sessions ?? [];
-    if (base.length > 0) {
-      return base.map((s) => ({
-        dayOfWeek: s.dayOfWeek,
-        startPeriod: s.startPeriod,
-        endPeriod: s.endPeriod,
-        weekStr: s.weekText || formatWeeks(s.weeks),
-        location: s.location || '',
-      }));
-    }
-    return [
-      {
-        dayOfWeek: 1,
-        startPeriod: 1,
-        endPeriod: 2,
-        weekStr:
-          course?.classTime && /\d/.test(course.classTime) && course.classTime.includes('周')
-            ? course.classTime
-            : '1-16周',
-        location: course?.teachingPlace || '',
-      },
-    ];
-  });
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isEditingSchedule, setIsEditingSchedule] = useState(shouldStartEditingSchedule);
+  const [draftSlots, setDraftSlots] = useState<SessionSlotDraft[]>(() =>
+    buildInitialDraftSlots(course, manualScheduleOverride),
+  );
 
   useEffect(() => {
-    setEditingSchedule(initialEditingSchedule);
-    const base = manualScheduleOverride?.sessions ?? course?.sessions ?? [];
-    if (base.length > 0) {
-      setDraftSlots(
-        base.map((s) => ({
-          dayOfWeek: s.dayOfWeek,
-          startPeriod: s.startPeriod,
-          endPeriod: s.endPeriod,
-          weekStr: s.weekText || formatWeeks(s.weeks),
-          location: s.location || '',
-        })),
-      );
-    } else {
-      setDraftSlots([
-        {
-          dayOfWeek: 1,
-          startPeriod: 1,
-          endPeriod: 2,
-          weekStr:
-            course?.classTime && /\d/.test(course.classTime) && course.classTime.includes('周')
-              ? course.classTime
-              : '1-16周',
-          location: course?.teachingPlace || '',
-        },
-      ]);
-    }
-  }, [course?.teachingClassId, initialEditingSchedule, manualScheduleOverride]);
-
-  if (!course) return null;
+    setIsEditingSchedule(shouldStartEditingSchedule);
+    setDraftSlots(buildInitialDraftSlots(course, manualScheduleOverride));
+  }, [course.teachingClassId, shouldStartEditingSchedule, manualScheduleOverride]);
 
   const isPractice = isPracticeOrInternshipCourse(course);
-
-  const handleSaveManualSchedule = () => {
-    if (!onSetCourseSchedule) return;
-    const built: TeachingSession[] = [];
-    for (const slot of draftSlots) {
-      const startP = Math.max(1, Math.min(11, Math.floor(slot.startPeriod)));
-      const endP = Math.max(startP, Math.min(11, Math.floor(slot.endPeriod)));
-      const weeks = parseWeekString(slot.weekStr);
-      built.push({
-        dayOfWeek: Math.max(1, Math.min(7, Math.floor(slot.dayOfWeek))),
-        startPeriod: startP,
-        endPeriod: endP,
-        weeks,
-        weekText: formatWeeks(weeks),
-        location: slot.location.trim(),
-      });
-    }
-    const merged = mergeAndSortSessions(built);
-    if (merged.length === 0) return;
-    onSetCourseSchedule(course.teachingClassId, {
-      sessions: merged,
-      teachingPlace: formatLocationsSummary(merged),
-    });
-    setEditingSchedule(false);
-  };
-
-  const meta = COURSE_POOL_META[course.classType];
+  const poolMeta = COURSE_POOL_META[course.classType];
   const resolvedNature = resolveCourseNature(course);
   const natureMeta = COURSE_NATURE_META[resolvedNature];
   const isSelected = Boolean(selectionMeta);
-  const siblings = allCourses.filter((c) => c.courseKey === course.courseKey);
+  const siblings = allCourses.filter((item) => item.courseKey === course.courseKey);
 
-  // 同门课中与当前班处于同一归属池的兄弟教学班（便于一键整门归为方案内跨选/跨专业跨选，同时不误改主修推荐班）
+  // 同门课中与当前班处于同一归属池的兄弟教学班（仅对跨选池批量调整，避免误改主修推荐班）
   const samePoolSiblingIds = siblings
-    .filter((s) => s.classType === course.classType)
-    .map((s) => s.teachingClassId);
+    .filter((sibling) => sibling.classType === course.classType)
+    .map((sibling) => sibling.teachingClassId);
   const poolEditTargets =
     course.classType === 'FANKC' || course.classType === 'FAWKC'
       ? samePoolSiblingIds
       : [course.teachingClassId];
 
+  const handleSaveManualSchedule = () => {
+    if (!onSetCourseSchedule) return;
+    const merged = mergeAndSortSessions(buildSessionsFromDrafts(draftSlots));
+    if (merged.length === 0) return;
+    onSetCourseSchedule(course.teachingClassId, {
+      sessions: merged,
+      teachingPlace: formatLocationsSummary(merged),
+    });
+    setIsEditingSchedule(false);
+  };
+
   const handleRefresh = async () => {
-    setRefreshing(true);
+    setIsRefreshing(true);
     try {
       await onRefreshCapacity(course.teachingClassId);
     } finally {
-      setRefreshing(false);
+      setIsRefreshing(false);
     }
   };
 
@@ -241,7 +191,6 @@ export function CourseDetailModal({
         className="w-full max-w-xl bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden max-h-[88vh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* 顶栏 */}
         <div className="px-5 py-4 border-b border-slate-100 flex items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 flex-wrap">
@@ -258,12 +207,12 @@ export function CourseDetailModal({
               <span
                 className="text-[11px] font-medium px-2 py-0.5 rounded"
                 style={{
-                  backgroundColor: meta.bgLight,
-                  color: meta.textDark,
-                  border: `1px solid ${meta.borderLight}`,
+                  backgroundColor: poolMeta.bgLight,
+                  color: poolMeta.textDark,
+                  border: `1px solid ${poolMeta.borderLight}`,
                 }}
               >
-                {meta.label}
+                {poolMeta.label}
               </span>
               {course.dataSource === 'jwxt' && course.classType !== 'TYKC' && (
                 <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
@@ -291,9 +240,7 @@ export function CourseDetailModal({
           </button>
         </div>
 
-        {/* 内容区 */}
         <div className="p-5 overflow-y-auto space-y-4">
-          {/* 基本信息网格 */}
           <div className="grid grid-cols-2 gap-3 text-xs bg-slate-50 rounded-xl p-3.5 border border-slate-100">
             <div className="flex items-center gap-2 text-slate-700">
               <User className="w-4 h-4 text-slate-400 shrink-0" />
@@ -335,15 +282,17 @@ export function CourseDetailModal({
                       : ''}
                   </div>
                 </div>
-                {isLiveConnected && course.classType !== 'MANUAL' && course.dataSource !== 'jwxt' && (
-                  <button
-                    onClick={handleRefresh}
-                    className="p-1 rounded-md text-blue-600 hover:bg-blue-50 cursor-pointer"
-                    title="实时刷新该教学班最新容量"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-                  </button>
-                )}
+                {isLiveConnected &&
+                  course.classType !== 'MANUAL' &&
+                  course.dataSource !== 'jwxt' && (
+                    <button
+                      onClick={handleRefresh}
+                      className="p-1 rounded-md text-blue-600 hover:bg-blue-50 cursor-pointer"
+                      title="实时刷新该教学班最新容量"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+                    </button>
+                  )}
               </div>
             </div>
             {course.classGroup && (
@@ -378,7 +327,6 @@ export function CourseDetailModal({
             )}
           </div>
 
-          {/* 选课归属池核对与手动切换（清晰区分 方案内跨选 vs 跨专业跨选） */}
           <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700">
@@ -393,26 +341,30 @@ export function CourseDetailModal({
               )}
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {EDITABLE_POOLS.map((pl) => {
-                const pm = COURSE_POOL_META[pl];
-                const active = course.classType === pl;
+              {EDITABLE_POOLS.map((pool) => {
+                const itemMeta = COURSE_POOL_META[pool];
+                const isActive = course.classType === pool;
                 return (
                   <button
-                    key={pl}
+                    key={pool}
                     type="button"
-                    onClick={() => onSetCoursePool(poolEditTargets, course.courseKey, pl)}
+                    onClick={() => onSetCoursePool(poolEditTargets, course.courseKey, pool)}
                     style={
-                      active
-                        ? { backgroundColor: pm.color, color: '#FFFFFF', borderColor: pm.color }
+                      isActive
+                        ? {
+                            backgroundColor: itemMeta.color,
+                            color: '#FFFFFF',
+                            borderColor: itemMeta.color,
+                          }
                         : {
-                            backgroundColor: pm.bgLight,
-                            color: pm.textDark,
-                            borderColor: pm.borderLight,
+                            backgroundColor: itemMeta.bgLight,
+                            color: itemMeta.textDark,
+                            borderColor: itemMeta.borderLight,
                           }
                     }
                     className="px-2 py-1 rounded-lg text-[11px] font-semibold border transition cursor-pointer hover:brightness-95"
                   >
-                    {pm.label}
+                    {itemMeta.label}
                   </button>
                 );
               })}
@@ -428,7 +380,6 @@ export function CourseDetailModal({
             </div>
           </div>
 
-          {/* 课程细分性质核对与手动标注（解决接口未提供细分性质或需按本专业培养方案校正的问题） */}
           <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700">
@@ -441,26 +392,30 @@ export function CourseDetailModal({
               </span>
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {EDITABLE_NATURES.map((nat) => {
-                const nm = COURSE_NATURE_META[nat];
-                const active = resolvedNature === nat;
+              {EDITABLE_NATURES.map((nature) => {
+                const itemMeta = COURSE_NATURE_META[nature];
+                const isActive = resolvedNature === nature;
                 return (
                   <button
-                    key={nat}
+                    key={nature}
                     type="button"
-                    onClick={() => onSetCourseNature(course.courseKey, nat)}
+                    onClick={() => onSetCourseNature(course.courseKey, nature)}
                     style={
-                      active
-                        ? { backgroundColor: nm.color, color: '#FFFFFF', borderColor: nm.color }
+                      isActive
+                        ? {
+                            backgroundColor: itemMeta.color,
+                            color: '#FFFFFF',
+                            borderColor: itemMeta.color,
+                          }
                         : {
-                            backgroundColor: nm.bgLight,
-                            color: nm.textDark,
-                            borderColor: nm.borderLight,
+                            backgroundColor: itemMeta.bgLight,
+                            color: itemMeta.textDark,
+                            borderColor: itemMeta.borderLight,
                           }
                     }
                     className="px-2 py-1 rounded-lg text-[11px] font-semibold border transition cursor-pointer hover:brightness-95"
                   >
-                    {nm.label}
+                    {itemMeta.label}
                   </button>
                 );
               })}
@@ -476,7 +431,6 @@ export function CourseDetailModal({
             </div>
           </div>
 
-          {/* 详细时间表（支持为专业实习等无排课节次课程手动补录时间，持久化且重同步不丢失） */}
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-1.5">
@@ -494,7 +448,7 @@ export function CourseDetailModal({
                       type="button"
                       onClick={() => {
                         onSetCourseSchedule(course.teachingClassId, null);
-                        setEditingSchedule(false);
+                        setIsEditingSchedule(false);
                       }}
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 transition cursor-pointer"
                     >
@@ -504,12 +458,12 @@ export function CourseDetailModal({
                   )}
                   <button
                     type="button"
-                    onClick={() => setEditingSchedule((v) => !v)}
+                    onClick={() => setIsEditingSchedule((prev) => !prev)}
                     className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition cursor-pointer"
                   >
                     <CalendarPlus className="w-3 h-3" />
                     <span>
-                      {editingSchedule
+                      {isEditingSchedule
                         ? '收起编辑'
                         : course.sessions.length === 0
                           ? '手动补录时间'
@@ -544,163 +498,49 @@ export function CourseDetailModal({
               </div>
             ) : (
               <div className="space-y-1.5">
-                {course.sessions.map((s, idx) => (
+                {course.sessions.map((session, idx) => (
                   <div
                     key={idx}
                     className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white border border-slate-200 text-xs"
                   >
                     <span className="font-semibold text-slate-800">
-                      {dayLabel(s.dayOfWeek)} 第{s.startPeriod}-{s.endPeriod}节
+                      {formatDayLabel(session.dayOfWeek)} 第{session.startPeriod}-
+                      {session.endPeriod}节
                     </span>
                     <span className="text-blue-700 bg-blue-50 px-2 py-0.5 rounded font-medium">
-                      {s.weekText}
+                      {session.weekText}
                     </span>
                     <span className="text-slate-600 truncate max-w-[180px]">
-                      {s.location || '教室待定'}
+                      {session.location || '教室待定'}
                     </span>
                   </div>
                 ))}
               </div>
             )}
 
-            {editingSchedule && onSetCourseSchedule && (
+            {isEditingSchedule && onSetCourseSchedule && (
               <div className="p-3 rounded-xl bg-indigo-50/50 border border-indigo-200 space-y-2.5 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-indigo-900">
-                    手动补录上课时段（仅本地生效，重同步不丢失）
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setDraftSlots((prev) => [
-                        ...prev,
-                        {
-                          dayOfWeek: 1,
-                          startPeriod: 5,
-                          endPeriod: 6,
-                          weekStr: prev[0]?.weekStr || '1-16周',
-                          location: prev[0]?.location || '',
-                        },
-                      ])
-                    }
-                    className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-indigo-700 hover:underline cursor-pointer"
-                  >
-                    <Plus className="w-3 h-3" />
-                    <span>加一时段</span>
-                  </button>
-                </div>
-
-                <div className="space-y-1.5">
-                  {draftSlots.map((slot, idx) => (
-                    <div
-                      key={idx}
-                      className="grid grid-cols-12 gap-1.5 items-center bg-white p-2 rounded-lg border border-indigo-100"
-                    >
-                      <select
-                        value={slot.dayOfWeek}
-                        onChange={(e) =>
-                          setDraftSlots((prev) =>
-                            prev.map((s, i) =>
-                              i === idx ? { ...s, dayOfWeek: Number(e.target.value) } : s,
-                            ),
-                          )
-                        }
-                        className="col-span-3 px-1.5 py-1 text-[11px] border border-slate-200 rounded bg-white outline-none"
-                      >
-                        {DAY_LABELS.map((lbl, dIdx) => (
-                          <option key={dIdx} value={dIdx + 1}>
-                            {lbl}
-                          </option>
-                        ))}
-                      </select>
-
-                      <div className="col-span-3 flex items-center gap-1">
-                        <input
-                          type="number"
-                          min={1}
-                          max={11}
-                          value={slot.startPeriod}
-                          onChange={(e) => {
-                            const v = Math.max(1, Math.min(11, Number(e.target.value) || 1));
-                            setDraftSlots((prev) =>
-                              prev.map((s, i) =>
-                                i === idx
-                                  ? { ...s, startPeriod: v, endPeriod: Math.max(v, s.endPeriod) }
-                                  : s,
-                              ),
-                            );
-                          }}
-                          className="w-full px-1 py-1 text-[11px] text-center border border-slate-200 rounded tabular-nums outline-none"
-                          title="开始节次"
-                        />
-                        <span className="text-slate-400">-</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={11}
-                          value={slot.endPeriod}
-                          onChange={(e) => {
-                            const v = Math.max(1, Math.min(11, Number(e.target.value) || 1));
-                            setDraftSlots((prev) =>
-                              prev.map((s, i) =>
-                                i === idx
-                                  ? { ...s, endPeriod: Math.max(s.startPeriod, v) }
-                                  : s,
-                              ),
-                            );
-                          }}
-                          className="w-full px-1 py-1 text-[11px] text-center border border-slate-200 rounded tabular-nums outline-none"
-                          title="结束节次"
-                        />
-                      </div>
-
-                      <input
-                        type="text"
-                        value={slot.weekStr}
-                        onChange={(e) =>
-                          setDraftSlots((prev) =>
-                            prev.map((s, i) =>
-                              i === idx ? { ...s, weekStr: e.target.value } : s,
-                            ),
-                          )
-                        }
-                        placeholder="如 17-18周"
-                        className="col-span-3 px-1.5 py-1 text-[11px] border border-slate-200 rounded outline-none"
-                      />
-
-                      <input
-                        type="text"
-                        value={slot.location}
-                        onChange={(e) =>
-                          setDraftSlots((prev) =>
-                            prev.map((s, i) =>
-                              i === idx ? { ...s, location: e.target.value } : s,
-                            ),
-                          )
-                        }
-                        placeholder="地点(选填)"
-                        className="col-span-2 px-1.5 py-1 text-[11px] border border-slate-200 rounded outline-none"
-                      />
-
-                      <button
-                        type="button"
-                        disabled={draftSlots.length <= 1}
-                        onClick={() =>
-                          setDraftSlots((prev) => prev.filter((_, i) => i !== idx))
-                        }
-                        className="col-span-1 flex justify-center text-slate-400 hover:text-rose-600 disabled:opacity-30 cursor-pointer"
-                        title="删除此时段"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
+                <SessionSlotsEditor
+                  variant="compact"
+                  slots={draftSlots}
+                  onChange={setDraftSlots}
+                  title="手动补录上课时段（仅本地生效，重同步不丢失）"
+                  addButtonLabel="加一时段"
+                  weekPlaceholder="如 17-18周"
+                  locationPlaceholder="地点(选填)"
+                  defaultNewSlot={() => ({
+                    dayOfWeek: 1,
+                    startPeriod: 5,
+                    endPeriod: 6,
+                    weekInput: draftSlots[0]?.weekInput || '1-16周',
+                    location: draftSlots[0]?.location || '',
+                  })}
+                />
 
                 <div className="flex items-center justify-end gap-2">
                   <button
                     type="button"
-                    onClick={() => setEditingSchedule(false)}
+                    onClick={() => setIsEditingSchedule(false)}
                     className="px-2.5 py-1 rounded-lg text-[11px] font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 cursor-pointer"
                   >
                     取消
@@ -728,7 +568,6 @@ export function CourseDetailModal({
             )}
           </div>
 
-          {/* 当前已选配置：锁定 + 预选志愿 */}
           {isSelected && (
             <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-blue-50/70 border border-blue-200/80 text-xs flex-wrap">
               <div className="flex items-center gap-2">
@@ -739,13 +578,11 @@ export function CourseDetailModal({
                   onChange={(e) => onSetVolunteerRank(course.teachingClassId, e.target.value)}
                   className="bg-white border border-blue-200 rounded-md px-2 py-1 text-xs font-medium text-slate-800 outline-none cursor-pointer"
                 >
-                  <option value="">不标注</option>
-                  <option value="1">第一志愿</option>
-                  <option value="2">第二志愿</option>
-                  <option value="3">第三志愿</option>
-                  <option value="4">第四志愿</option>
-                  <option value="5">第五志愿</option>
-                  <option value="backup">捡漏备选</option>
+                  {VOLUNTEER_RANK_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.value === '' ? '不标注' : option.label}
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -772,114 +609,29 @@ export function CourseDetailModal({
             </div>
           )}
 
-          {/* 同门课其他平行教学班快速切换 */}
           {siblings.length > 1 && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-slate-700">
-                  同门课全部教学班（共 {siblings.length} 个 · 点击一键换班）
-                </span>
-              </div>
-              <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-                {siblings.map((sib) => {
-                  const sibPoolMeta = COURSE_POOL_META[sib.classType];
-                  const evalRes = evaluateCandidateAgainstPlan(sib, selectedClasses, true);
-                  const currentPicked = evalRes.isSelected;
-                  const hasConflict = !currentPicked && evalRes.conflictsWith.length > 0;
-                  return (
-                    <div
-                      key={sib.teachingClassId}
-                      className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 text-xs ${
-                        currentPicked
-                          ? 'bg-blue-50 border-blue-300'
-                          : hasConflict
-                            ? 'bg-rose-50/40 border-rose-200'
-                            : 'bg-white border-slate-200'
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="font-semibold text-slate-900">
-                            {sib.teacherName || '待定'}
-                          </span>
-                          <span
-                            className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded border"
-                            style={{
-                              backgroundColor: sibPoolMeta.bgLight,
-                              color: sibPoolMeta.textDark,
-                              borderColor: sibPoolMeta.borderLight,
-                            }}
-                          >
-                            {sibPoolMeta.shortLabel}
-                          </span>
-                          {sib.sportName && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-700">
-                              {sib.sportName}
-                            </span>
-                          )}
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
-                            {sib.campusName}
-                          </span>
-                          {typeof sib.capacity === 'number' && sib.capacity > 0 && (
-                            <span className="text-[10px] text-slate-500 tabular-nums">
-                              {sib.selectedCount ?? 0}/{sib.capacity}
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-slate-600 mt-0.5 truncate">
-                          {sib.classTime}
-                          {sib.teachingPlace ? ` · ${sib.teachingPlace}` : ''}
-                        </div>
-                        {sib.classGroup && (
-                          <div className="text-[10.5px] text-slate-400 mt-0.5 truncate">
-                            面向：{sib.classGroup}
-                          </div>
-                        )}
-                        {hasConflict && (
-                          <div className="text-[10.5px] text-rose-600 mt-0.5 inline-flex items-center gap-1">
-                            <AlertTriangle className="w-3 h-3" />
-                            <span>与《{evalRes.conflictsWith[0].courseName}》冲突</span>
-                          </div>
-                        )}
-                      </div>
-
-                      {currentPicked ? (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 text-white text-[11px] font-semibold shrink-0">
-                          <Check className="w-3 h-3" />
-                          当前班
-                        </span>
-                      ) : (
-                        <button
-                          onClick={() => {
-                            onToggleClass(sib);
-                            onClose();
-                          }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 text-[11px] font-semibold shrink-0 cursor-pointer"
-                        >
-                          <ArrowRightLeft className="w-3 h-3" />
-                          <span>切换到此班</span>
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+            <SiblingClassesList
+              siblings={siblings}
+              selectedClasses={selectedClasses}
+              onSwitchClass={(sibling) => {
+                onToggleClass(sibling);
+                onClose();
+              }}
+            />
           )}
         </div>
 
-        {/* 底部操作栏 */}
         <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <button
               onClick={() => onToggleTrainingPlan(course)}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
-                inTrainingPlan
+                isInTrainingPlan
                   ? 'bg-amber-50 text-amber-800 border-amber-200'
                   : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
               }`}
             >
-              {inTrainingPlan ? (
+              {isInTrainingPlan ? (
                 <>
                   <BookmarkCheck className="w-3.5 h-3.5" />
                   <span>已在培养计划清单</span>

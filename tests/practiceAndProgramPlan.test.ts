@@ -4,18 +4,18 @@ import {
   isPracticeOrInternshipCourse,
   isUnscheduledCourse,
 } from '../shared/courseClassification.js';
-import { deriveTrainingPlanFromCatalog } from '../shared/demoData.js';
+import {
+  applyProgramPlanToCourses,
+  classifyPlanScope,
+  deriveTrainingPlanFromCatalog,
+  inferTargetTermCodeFromTjkc,
+  resolveSelectionTermCode,
+} from '../shared/programPlan.js';
 import {
   sanitizeCourseClass,
   sanitizeSnapshotForSharing,
   validateCatalogSnapshot,
 } from '../shared/exporters.js';
-import {
-  applyProgramPlanToCourses,
-  classifyPlanScope,
-  inferTargetTermCodeFromTjkc,
-  resolveSelectionTermCode,
-} from '../shared/programPlan.js';
 import {
   extractBatchTermCodes,
   extractTermCodeFromCourses,
@@ -23,17 +23,17 @@ import {
 } from '../shared/termCode.js';
 import type { CourseClass, MajorProgramPlan } from '../shared/types.js';
 import { XjtuCasSession } from '../server/auth/casClient.js';
+import { JwxtSchoolCourseClient } from '../server/course/jwxtClient.js';
 import {
-  JwxtSchoolCourseClient,
-  mergeXkfwAndJwxtCourses,
   normalizeJwxtSchoolCourseRows,
   normalizeJwxtTrainingPlan,
   normalizeJwxtUnscheduledRows,
-} from '../server/course/jwxtClient.js';
+} from '../server/course/jwxtNormalizer.js';
+import { mergeXkfwAndJwxtCourses } from '../server/course/catalogMerger.js';
 import {
   normalizeSelectedRecords,
   normalizeXkfwRecords,
-} from '../server/course/xkfwClient.js';
+} from '../server/course/xkfwNormalizer.js';
 import { createApp } from '../server/index.js';
 import {
   applyCatalogSync,

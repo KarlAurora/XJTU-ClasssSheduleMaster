@@ -4,14 +4,11 @@ import type {
   CourseDataSource,
   CourseNature,
   CoursePoolType,
-  TrainingPlanEntry,
 } from './types.js';
 import {
   buildNormalizedCourseKey,
   classifyCourseNature,
   formatPeCourseName,
-  formatPeGroupName,
-  resolveCourseNature,
 } from './courseClassification.js';
 import {
   formatLocationsSummary,
@@ -781,62 +778,9 @@ const DEMO_SCHOOL_SEEDS: DemoSeed[] = [
   },
 ];
 
+/**
+ * 创建演示模式下的全校开课候选列表（模拟 jwxt.xjtu.edu.cn 全校课表检索结果）。
+ */
 export function createDemoSchoolCourses(): CourseClass[] {
   return DEMO_SCHOOL_SEEDS.map(buildDemoClass);
-}
-
-/**
- * 根据课程目录自动推导默认的培养计划清单（主修推荐 + 方案内 + 体育）
- * 优先根据 courseNature 精准判断必修/选修，而非一刀切按池区分；
- * 对于仅来自教务全校课表的跨年级体育课（未出现在学生个人选课池中），不自动塞入必排计划。
- */
-export function deriveTrainingPlanFromCatalog(courses: CourseClass[]): TrainingPlanEntry[] {
-  const nonJwxtPeKeys = new Set<string>();
-  for (const c of courses) {
-    if (c.classType === 'TYKC' && (c.dataSource !== 'jwxt' || c.isPreselected)) {
-      nonJwxtPeKeys.add(c.courseKey);
-    }
-  }
-
-  const seen = new Map<string, TrainingPlanEntry>();
-  for (const c of courses) {
-    if (c.classType !== 'TJKC' && c.classType !== 'FANKC' && c.classType !== 'TYKC') {
-      continue;
-    }
-    if (c.classType === 'TYKC' && !nonJwxtPeKeys.has(c.courseKey)) {
-      continue;
-    }
-    // 跨学年/跨学期从全校课表匹配进来的专业培养方案课，留给用户在「方案内跨选」中自主挑修，不自动塞进本学期必排清单
-    if (
-      c.classType === 'FANKC' &&
-      c.dataSource === 'jwxt' &&
-      !c.isPreselected &&
-      (c.planScope === 'advance' ||
-        c.planScope === 'retake' ||
-        c.planScope === 'cross_term' ||
-        c.planScope === 'in_plan')
-    ) {
-      continue;
-    }
-    if (seen.has(c.courseKey)) continue;
-    const nature = resolveCourseNature(c);
-    const isRequired =
-      nature === 'major_required' ||
-      nature === 'public_required' ||
-      (nature === 'unknown' && (c.classType === 'TJKC' || c.classType === 'TYKC'));
-
-    seen.set(c.courseKey, {
-      courseKey: c.courseKey,
-      courseNumber: c.courseNumber,
-      courseName:
-        c.classType === 'TYKC'
-          ? formatPeGroupName(c.courseNumber, c.courseName, c.sportName) || c.courseName
-          : c.courseName,
-      credit: c.credit,
-      category: c.classType,
-      courseNature: nature,
-      required: isRequired,
-    });
-  }
-  return Array.from(seen.values());
 }

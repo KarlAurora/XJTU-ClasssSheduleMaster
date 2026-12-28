@@ -19,11 +19,41 @@ import {
   type SchedulerResult,
   type SchedulerSolution,
 } from '@shared/types';
-import { formatPeGroupName, resolveCourseNature } from '@shared/courseClassification';
+import {
+  collectInPlanPeCourseKeys,
+  formatPeGroupName,
+  resolveCourseNature,
+} from '@shared/courseClassification';
 import type { SchedulerRequest, SchedulerResponse } from '../lib/scheduler.worker';
 
+const DEFAULT_SCHEDULER_PREFERENCES: SchedulerPreferences = {
+  avoidEarlyMorning: true,
+  avoidEvening: false,
+  minimizeCrossCampus: true,
+  preferCompactDays: true,
+  avoidFullClasses: false,
+  preferredCampus: '',
+  maxResults: 6,
+};
+
+type BooleanPreferenceKey = keyof Pick<
+  SchedulerPreferences,
+  | 'avoidEarlyMorning'
+  | 'avoidEvening'
+  | 'minimizeCrossCampus'
+  | 'preferCompactDays'
+  | 'avoidFullClasses'
+>;
+
+const PREFERENCE_TOGGLE_ITEMS: ReadonlyArray<{ key: BooleanPreferenceKey; label: string }> = [
+  { key: 'avoidEarlyMorning', label: '尽量避开早八（第 1-2 节）' },
+  { key: 'avoidEvening', label: '尽量避开晚课（第 9-11 节）' },
+  { key: 'minimizeCrossCampus', label: '尽量避免同日跨校区紧邻' },
+  { key: 'preferCompactDays', label: '尽量集中排课，留出整天空闲' },
+  { key: 'avoidFullClasses', label: '尽量避开当前已满的教学班' },
+];
+
 interface AutoSchedulerModalProps {
-  open: boolean;
   allCourses: CourseClass[];
   lockedClasses: CourseClass[];
   campuses: CampusInfo[];
@@ -33,8 +63,27 @@ interface AutoSchedulerModalProps {
   onSaveAsNewPlan: (name: string, classes: CourseClass[]) => void;
 }
 
+function buildInitialSelectedCourseKeys(
+  initialCourseKeys: string[],
+  lockedKeys: ReadonlySet<string>,
+  groups: readonly CourseGroup[],
+  inStudentPlanPeKeys: ReadonlySet<string>,
+): Set<string> {
+  const initialSet = new Set(initialCourseKeys.filter((key) => !lockedKeys.has(key)));
+  if (initialSet.size > 0) return initialSet;
+
+  for (const group of groups) {
+    if (
+      group.classType === 'TJKC' ||
+      (group.classType === 'TYKC' && inStudentPlanPeKeys.has(group.courseKey))
+    ) {
+      initialSet.add(group.courseKey);
+    }
+  }
+  return initialSet;
+}
+
 export function AutoSchedulerModal({
-  open,
   allCourses,
   lockedClasses,
   campuses,
@@ -43,104 +92,70 @@ export function AutoSchedulerModal({
   onApplyToCurrent,
   onSaveAsNewPlan,
 }: AutoSchedulerModalProps) {
-  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
-  const [prefs, setPrefs] = useState<SchedulerPreferences>({
-    avoidEarlyMorning: true,
-    avoidEvening: false,
-    minimizeCrossCampus: true,
-    preferCompactDays: true,
-    avoidFullClasses: false,
-    preferredCampus: '',
-    maxResults: 6,
-  });
+  const lockedKeys = useMemo(
+    () => new Set(lockedClasses.map((course) => course.courseKey)),
+    [lockedClasses],
+  );
+  const lockedIdSet = useMemo(
+    () => new Set(lockedClasses.map((course) => course.teachingClassId)),
+    [lockedClasses],
+  );
+  const inStudentPlanPeKeys = useMemo(() => collectInPlanPeCourseKeys(allCourses), [allCourses]);
+
+  const groups = useMemo(() => {
+    const groupMap = new Map<string, CourseGroup>();
+    for (const course of allCourses) {
+      if (lockedKeys.has(course.courseKey)) continue;
+      const existing = groupMap.get(course.courseKey);
+      if (existing) {
+        existing.classes.push(course);
+        continue;
+      }
+      groupMap.set(course.courseKey, {
+        courseKey: course.courseKey,
+        courseNumber: course.courseNumber,
+        courseName:
+          course.classType === 'TYKC'
+            ? formatPeGroupName(course.courseNumber, course.courseName, course.sportName) ||
+              course.courseName
+            : course.courseName,
+        credit: course.credit,
+        classType: course.classType,
+        courseTypeName: course.courseTypeName,
+        courseNature: resolveCourseNature(course),
+        departmentName: course.departmentName || '',
+        classes: [course],
+      });
+    }
+    return Array.from(groupMap.values());
+  }, [allCourses, lockedKeys]);
+
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() =>
+    buildInitialSelectedCourseKeys(initialCourseKeys, lockedKeys, groups, inStudentPlanPeKeys),
+  );
+  const [preferences, setPreferences] = useState<SchedulerPreferences>(
+    DEFAULT_SCHEDULER_PREFERENCES,
+  );
   const [result, setResult] = useState<SchedulerResult | null>(null);
-  const [solving, setSolving] = useState(false);
+  const [isSolving, setIsSolving] = useState(false);
   const [solveError, setSolveError] = useState('');
   const workerRef = useRef<Worker | null>(null);
 
-  const lockedKeys = useMemo(
-    () => new Set(lockedClasses.map((c) => c.courseKey)),
-    [lockedClasses],
-  );
-
-  // 记录本轮非纯教务来源的体育课程键，避免自动全选教务全校课表的跨年级 体育1~体育4
-  const inStudentPlanPeKeys = useMemo(() => {
-    const set = new Set<string>();
-    for (const c of allCourses) {
-      if (c.classType === 'TYKC' && (c.dataSource !== 'jwxt' || c.isPreselected)) {
-        set.add(c.courseKey);
-      }
-    }
-    return set;
-  }, [allCourses]);
-
-  // 所有可供排课器自动挑班的课程组
-  const groups = useMemo(() => {
-    const map = new Map<string, CourseGroup>();
-    for (const c of allCourses) {
-      if (lockedKeys.has(c.courseKey)) continue;
-      const existing = map.get(c.courseKey);
-      if (existing) {
-        existing.classes.push(c);
-      } else {
-        map.set(c.courseKey, {
-          courseKey: c.courseKey,
-          courseNumber: c.courseNumber,
-          courseName:
-            c.classType === 'TYKC'
-              ? formatPeGroupName(c.courseNumber, c.courseName, c.sportName) || c.courseName
-              : c.courseName,
-          credit: c.credit,
-          classType: c.classType,
-          courseTypeName: c.courseTypeName,
-          courseNature: resolveCourseNature(c),
-          departmentName: c.departmentName || '',
-          classes: [c],
-        });
-      }
-    }
-    return Array.from(map.values());
-  }, [allCourses, lockedKeys]);
-
-  useEffect(() => {
-    if (!open) return;
-    const init = new Set(initialCourseKeys.filter((k) => !lockedKeys.has(k)));
-    if (init.size === 0) {
-      for (const g of groups) {
-        if (
-          g.classType === 'TJKC' ||
-          (g.classType === 'TYKC' && inStudentPlanPeKeys.has(g.courseKey))
-        ) {
-          init.add(g.courseKey);
-        }
-      }
-    }
-    setSelectedKeys(init);
-    setResult(null);
-    setSolving(false);
-  }, [open, initialCourseKeys, lockedKeys, groups, inStudentPlanPeKeys]);
-
-  // Terminate a running search when the modal closes or its inputs change,
-  // while keeping previously computed recommendations visible until re-run or modal reopen.
+  // Terminate any active worker when inputs change or modal unmounts, preserving previous results until re-run.
   useEffect(() => {
     if (workerRef.current) {
       workerRef.current.terminate();
       workerRef.current = null;
     }
-    setSolving(false);
+    setIsSolving(false);
     setSolveError('');
-    if (!open) {
-      setResult(null);
-    }
     return () => {
       workerRef.current?.terminate();
       workerRef.current = null;
     };
-  }, [open, groups, lockedClasses, selectedKeys, prefs]);
+  }, [groups, lockedClasses, selectedKeys, preferences]);
 
-  if (!open) return null;
-
-  const toggleKey = (key: string) => {
+  const toggleCourseKey = (key: string) => {
     setSelectedKeys((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
@@ -151,8 +166,8 @@ export function AutoSchedulerModal({
 
   const handleSolve = () => {
     if (workerRef.current) return;
-    const targetGroups = groups.filter((g) => selectedKeys.has(g.courseKey));
-    setSolving(true);
+    const targetGroups = groups.filter((group) => selectedKeys.has(group.courseKey));
+    setIsSolving(true);
     setResult(null);
     setSolveError('');
     try {
@@ -160,58 +175,62 @@ export function AutoSchedulerModal({
         type: 'module',
       });
       workerRef.current = worker;
-      const finish = () => {
+      const finishWorker = () => {
         worker.terminate();
         if (workerRef.current !== worker) return false;
         workerRef.current = null;
-        setSolving(false);
+        setIsSolving(false);
         return true;
       };
       worker.onmessage = ({ data }: MessageEvent<SchedulerResponse>) => {
-        if (!finish()) return;
+        if (!finishWorker()) return;
         if ('result' in data) setResult(data.result);
         else setSolveError(data.error);
       };
       worker.onerror = () => {
-        if (finish()) setSolveError('排课计算失败，请重试');
+        if (finishWorker()) setSolveError('排课计算失败，请重试');
       };
       worker.onmessageerror = () => {
-        if (finish()) setSolveError('无法读取排课结果，请重试');
+        if (finishWorker()) setSolveError('无法读取排课结果，请重试');
       };
-      worker.postMessage({ lockedClasses, targetGroups, prefs } satisfies SchedulerRequest);
+      worker.postMessage({
+        lockedClasses,
+        targetGroups,
+        prefs: preferences,
+      } satisfies SchedulerRequest);
     } catch (err) {
       workerRef.current?.terminate();
       workerRef.current = null;
-      setSolving(false);
+      setIsSolving(false);
       setSolveError(err instanceof Error ? err.message : '无法启动排课计算');
     }
   };
 
-  const renderSolutionCard = (sol: SchedulerSolution, idx: number) => {
+  const renderSolutionCard = (solution: SchedulerSolution, index: number) => {
     const totalCredits =
-      Math.round(sol.classes.reduce((acc, c) => acc + c.credit, 0) * 100) / 100;
+      Math.round(solution.classes.reduce((sum, course) => sum + course.credit, 0) * 100) / 100;
     return (
       <div
-        key={sol.id}
+        key={solution.id}
         className="p-3.5 rounded-xl border border-slate-200 bg-white hover:border-indigo-300 transition space-y-2.5"
       >
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2">
             <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white text-[11px] font-bold">
-              推荐 #{idx + 1}
+              推荐 #{index + 1}
             </span>
             <span className="text-xs font-bold text-slate-800 tabular-nums">
-              综合评分 {sol.score}
+              综合评分 {solution.score}
             </span>
             <span className="text-xs text-slate-500 tabular-nums">
-              · {sol.classes.length} 门 / {totalCredits} 学分
+              · {solution.classes.length} 门 / {totalCredits} 学分
             </span>
           </div>
 
           <div className="flex items-center gap-1.5">
             <button
               onClick={() => {
-                onApplyToCurrent(sol.classes);
+                onApplyToCurrent(solution.classes);
                 onClose();
               }}
               className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition cursor-pointer"
@@ -220,7 +239,7 @@ export function AutoSchedulerModal({
             </button>
             <button
               onClick={() => {
-                onSaveAsNewPlan(`智能推荐 #${idx + 1}`, sol.classes);
+                onSaveAsNewPlan(`智能推荐 #${index + 1}`, solution.classes);
                 onClose();
               }}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition cursor-pointer"
@@ -231,59 +250,57 @@ export function AutoSchedulerModal({
           </div>
         </div>
 
-        {/* 指标徽章 */}
         <div className="flex flex-wrap gap-1.5 text-[11px]">
           <span
             className={`px-2 py-0.5 rounded-md font-medium tabular-nums ${
-              sol.metrics.earlyMorningCount === 0
+              solution.metrics.earlyMorningCount === 0
                 ? 'bg-emerald-50 text-emerald-700'
                 : 'bg-slate-100 text-slate-600'
             }`}
           >
-            早八 {sol.metrics.earlyMorningCount} 次
+            早八 {solution.metrics.earlyMorningCount} 次
           </span>
           <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 font-medium tabular-nums">
-            晚课 {sol.metrics.eveningCount} 次
+            晚课 {solution.metrics.eveningCount} 次
           </span>
           <span
             className={`px-2 py-0.5 rounded-md font-medium tabular-nums ${
-              sol.metrics.crossCampusCount === 0
+              solution.metrics.crossCampusCount === 0
                 ? 'bg-emerald-50 text-emerald-700'
                 : 'bg-amber-50 text-amber-800'
             }`}
           >
-            跨校区紧邻 {sol.metrics.crossCampusCount} 次
+            跨校区紧邻 {solution.metrics.crossCampusCount} 次
           </span>
           <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 font-medium tabular-nums">
-            每周上课 {sol.metrics.activeDays} 天
+            每周上课 {solution.metrics.activeDays} 天
           </span>
-          {sol.metrics.fullClassCount > 0 && (
+          {solution.metrics.fullClassCount > 0 && (
             <span className="px-2 py-0.5 rounded-md bg-rose-50 text-rose-700 font-medium tabular-nums">
-              含 {sol.metrics.fullClassCount} 个已满班
+              含 {solution.metrics.fullClassCount} 个已满班
             </span>
           )}
         </div>
 
-        {/* 教学班组合清单 */}
         <div className="grid sm:grid-cols-2 gap-1.5 pt-1">
-          {sol.classes.map((c) => {
-            const meta = COURSE_POOL_META[c.classType];
-            const isLocked = lockedClasses.some((l) => l.teachingClassId === c.teachingClassId);
+          {solution.classes.map((course) => {
+            const poolMeta = COURSE_POOL_META[course.classType];
+            const isLocked = lockedIdSet.has(course.teachingClassId);
             return (
               <div
-                key={c.teachingClassId}
+                key={course.teachingClassId}
                 className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100 text-[11px]"
               >
                 <div className="flex items-center gap-1 font-semibold text-slate-800">
                   <span
                     className="w-2 h-2 rounded-full shrink-0"
-                    style={{ backgroundColor: meta.color }}
+                    style={{ backgroundColor: poolMeta.color }}
                   />
-                  <span className="truncate">{c.courseName}</span>
+                  <span className="truncate">{course.courseName}</span>
                   {isLocked && <Lock className="w-2.5 h-2.5 text-amber-600 shrink-0" />}
                 </div>
                 <div className="text-slate-500 truncate mt-0.5">
-                  {c.teacherName} · {c.classTime}
+                  {course.teacherName} · {course.classTime}
                 </div>
               </div>
             );
@@ -323,7 +340,6 @@ export function AutoSchedulerModal({
         </div>
 
         <div className="flex-1 min-h-0 grid md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-slate-200 overflow-hidden">
-          {/* 左侧：课程选择 + 偏好配置 */}
           <div className="md:col-span-5 p-4 overflow-y-auto space-y-4 bg-slate-50/50">
             {lockedClasses.length > 0 && (
               <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 space-y-1">
@@ -332,7 +348,7 @@ export function AutoSchedulerModal({
                   <span>已固定保留 {lockedClasses.length} 门锁定课程</span>
                 </div>
                 <div className="text-[11px] text-amber-800">
-                  {lockedClasses.map((c) => `${c.courseName}(${c.teacherName})`).join('、')}
+                  {lockedClasses.map((course) => `${course.courseName}(${course.teacherName})`).join('、')}
                 </div>
               </div>
             )}
@@ -351,16 +367,16 @@ export function AutoSchedulerModal({
               </div>
 
               <div className="space-y-1 max-h-60 overflow-y-auto pr-1">
-                {groups.map((g) => {
-                  const checked = selectedKeys.has(g.courseKey);
-                  const meta = COURSE_POOL_META[g.classType];
+                {groups.map((group) => {
+                  const isChecked = selectedKeys.has(group.courseKey);
+                  const poolMeta = COURSE_POOL_META[group.classType];
                   return (
                     <button
-                      key={g.courseKey}
+                      key={group.courseKey}
                       type="button"
-                      onClick={() => toggleKey(g.courseKey)}
+                      onClick={() => toggleCourseKey(group.courseKey)}
                       className={`w-full px-2.5 py-2 rounded-lg border text-left transition flex items-center justify-between gap-2 cursor-pointer ${
-                        checked
+                        isChecked
                           ? 'bg-indigo-50/80 border-indigo-300'
                           : 'bg-white border-slate-200 hover:border-slate-300'
                       }`}
@@ -368,20 +384,20 @@ export function AutoSchedulerModal({
                       <div className="min-w-0 flex items-center gap-2">
                         <span
                           className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
-                            checked
+                            isChecked
                               ? 'bg-indigo-600 border-indigo-600 text-white'
                               : 'border-slate-300 bg-white'
                           }`}
                         >
-                          {checked && <Check className="w-3 h-3" />}
+                          {isChecked && <Check className="w-3 h-3" />}
                         </span>
                         <div className="min-w-0">
                           <div className="text-xs font-semibold text-slate-900 truncate">
-                            {g.courseName}
+                            {group.courseName}
                           </div>
                           <div className="text-[10.5px] text-slate-500">
-                            {COURSE_NATURE_META[g.courseNature].shortLabel} · {meta.shortLabel} ·{' '}
-                            {g.credit}分 · {g.classes.length}个班
+                            {COURSE_NATURE_META[group.courseNature].shortLabel} · {poolMeta.shortLabel} ·{' '}
+                            {group.credit}分 · {group.classes.length}个班
                           </div>
                         </div>
                       </div>
@@ -391,55 +407,40 @@ export function AutoSchedulerModal({
               </div>
             </div>
 
-            {/* 排课偏好 */}
             <div className="space-y-2 pt-2 border-t border-slate-200">
               <div className="text-xs font-bold text-slate-800">排课评分偏好</div>
               <div className="space-y-1.5 text-xs">
-                {[
-                  { key: 'avoidEarlyMorning', label: '尽量避开早八（第 1-2 节）' },
-                  { key: 'avoidEvening', label: '尽量避开晚课（第 9-11 节）' },
-                  { key: 'minimizeCrossCampus', label: '尽量避免同日跨校区紧邻' },
-                  { key: 'preferCompactDays', label: '尽量集中排课，留出整天空闲' },
-                  { key: 'avoidFullClasses', label: '尽量避开当前已满的教学班' },
-                ].map((item) => {
-                  const k = item.key as keyof Pick<
-                    SchedulerPreferences,
-                    | 'avoidEarlyMorning'
-                    | 'avoidEvening'
-                    | 'minimizeCrossCampus'
-                    | 'preferCompactDays'
-                    | 'avoidFullClasses'
-                  >;
-                  return (
-                    <label
-                      key={item.key}
-                      className="flex items-center gap-2 text-slate-700 cursor-pointer select-none"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={prefs[k]}
-                        onChange={(e) => setPrefs((p) => ({ ...p, [k]: e.target.checked }))}
-                        className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-                      />
-                      <span>{item.label}</span>
-                    </label>
-                  );
-                })}
+                {PREFERENCE_TOGGLE_ITEMS.map((item) => (
+                  <label
+                    key={item.key}
+                    className="flex items-center gap-2 text-slate-700 cursor-pointer select-none"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={preferences[item.key]}
+                      onChange={(e) =>
+                        setPreferences((prev) => ({ ...prev, [item.key]: e.target.checked }))
+                      }
+                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <span>{item.label}</span>
+                  </label>
+                ))}
 
                 {campuses.length > 1 && (
                   <div className="flex items-center justify-between pt-1">
                     <span className="text-slate-600">优先校区</span>
                     <select
-                      value={prefs.preferredCampus || ''}
+                      value={preferences.preferredCampus || ''}
                       onChange={(e) =>
-                        setPrefs((p) => ({ ...p, preferredCampus: e.target.value }))
+                        setPreferences((prev) => ({ ...prev, preferredCampus: e.target.value }))
                       }
                       className="px-2 py-1 text-xs bg-white border border-slate-200 rounded-lg outline-none"
                     >
                       <option value="">不限校区</option>
-                      {campuses.map((cp) => (
-                        <option key={cp.code} value={cp.code}>
-                          {cp.name}
+                      {campuses.map((campus) => (
+                        <option key={campus.code} value={campus.code}>
+                          {campus.name}
                         </option>
                       ))}
                     </select>
@@ -450,10 +451,10 @@ export function AutoSchedulerModal({
 
             <button
               onClick={handleSolve}
-              disabled={solving || (selectedKeys.size === 0 && lockedClasses.length === 0)}
+              disabled={isSolving || (selectedKeys.size === 0 && lockedClasses.length === 0)}
               className="w-full py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 disabled:opacity-50 text-white text-sm font-semibold shadow-sm transition flex items-center justify-center gap-2 cursor-pointer"
             >
-              {solving ? (
+              {isSolving ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
                   <span>正在搜索最优无冲突组合...</span>
@@ -467,10 +468,11 @@ export function AutoSchedulerModal({
             </button>
           </div>
 
-          {/* 右侧：求解结果 */}
           <div className="md:col-span-7 p-4 overflow-y-auto bg-white">
             {solveError ? (
-              <div role="alert" className="p-4 text-sm text-rose-700">{solveError}</div>
+              <div role="alert" className="p-4 text-sm text-rose-700">
+                {solveError}
+              </div>
             ) : !result ? (
               <div className="h-full flex flex-col items-center justify-center text-center px-6 py-12">
                 <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-500 flex items-center justify-center mb-3">
@@ -520,7 +522,7 @@ export function AutoSchedulerModal({
                     {result.solutions.length}：
                   </span>
                 </div>
-                {result.solutions.map((sol, idx) => renderSolutionCard(sol, idx))}
+                {result.solutions.map((solution, idx) => renderSolutionCard(solution, idx))}
               </div>
             )}
           </div>

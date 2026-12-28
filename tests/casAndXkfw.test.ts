@@ -3,20 +3,20 @@ import { describe, expect, it } from 'vitest';
 import { CookieJar, HttpSessionClient } from '../server/http/cookieJar';
 import { encryptCasPassword, getDeviceFingerprint } from '../server/auth/crypto';
 import {
-  codeIsOK,
   extractAccountChoices,
   extractAlertMessage,
   extractEmployeeNoFromChain,
   extractExecution,
   isSafetyVerifyPage,
+  isSuccessCode,
+  XjtuCasSession,
 } from '../server/auth/casClient';
+import { XkfwReadOnlyClient } from '../server/course/xkfwClient';
 import {
   extractXkfwPagePayload,
   normalizeSelectedRecords,
   normalizeXkfwRecords,
-  XkfwReadOnlyClient,
-} from '../server/course/xkfwClient';
-import { XjtuCasSession } from '../server/auth/casClient';
+} from '../server/course/xkfwNormalizer';
 
 describe('CookieJar', () => {
   it('scopes cookies across subdomains, respects paths, and handles deletion', () => {
@@ -184,9 +184,9 @@ describe('CAS HTML parsers', () => {
       ]),
     ).toBe('2233710045');
 
-    expect(codeIsOK(0)).toBe(true);
-    expect(codeIsOK('1')).toBe(true);
-    expect(codeIsOK('302')).toBe(false);
+    expect(isSuccessCode(0)).toBe(true);
+    expect(isSuccessCode('1')).toBe(true);
+    expect(isSuccessCode('302')).toBe(false);
   });
 });
 
@@ -458,7 +458,7 @@ describe('xkfw response normalizers', () => {
     };
 
     const client = new XkfwReadOnlyClient(cas);
-    const list = await client.queryPool('TYKC', '1', '', true);
+    const list = await client.queryPool('TYKC', '1', true);
     expect(list).toHaveLength(5);
     expect(list.map((c) => c.sportName)).toEqual(['羽毛球', '游泳', '网球', '篮球', '太极拳']);
     expect(list.every((c) => c.classType === 'TYKC' && c.courseKey === 'PHED1004::TYKC')).toBe(true);
@@ -572,7 +572,7 @@ describe('xkfw response normalizers', () => {
     };
 
     const client = new XkfwReadOnlyClient(cas);
-    const list = await client.queryPool('TYKC', '1', '', true);
+    const list = await client.queryPool('TYKC', '1', true);
     expect(list).toHaveLength(0);
   });
 

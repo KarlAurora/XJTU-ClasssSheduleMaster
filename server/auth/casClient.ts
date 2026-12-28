@@ -1,32 +1,42 @@
 import { HttpSessionClient } from '../http/cookieJar.js';
-import {
-  assertSafeXjtuUrl,
-  isAllowedAttestHost,
-  sanitizeErrorMessage,
-} from '../security.js';
+import { EpochSingleflight } from '../http/singleflight.js';
+import { assertSafeXjtuUrl, isAllowedAttestHost } from '../security.js';
 import { encryptCasPassword, getDeviceFingerprint } from './crypto.js';
 
 export const XKFW_BASE_URL = 'https://xkfw.xjtu.edu.cn';
 export const JWXT_BASE_URL = 'https://jwxt.xjtu.edu.cn';
-export const JWXT_HOME_URL = `${JWXT_BASE_URL}/jwapp/sys/homeapp/index.do`;
-export const CAS_BASE_URL = 'https://login.xjtu.edu.cn';
+const JWXT_HOME_URL = `${JWXT_BASE_URL}/jwapp/sys/homeapp/index.do`;
+const CAS_BASE_URL = 'https://login.xjtu.edu.cn';
+
+const PENDING_CREDENTIAL_TTL_MS = 5 * 60 * 1000;
+const ALIVE_CACHE_TTL_MS = 25 * 1000;
+const MFA_SEND_COOLDOWN_MS = 55 * 1000;
+const MAX_MFA_VERIFY_FAILURES = 5;
+const PUBKEY_TTL_MS = 30 * 60 * 1000;
+const CAPTCHA_TRIGGER_FAIL_THRESHOLD = 3;
+const CAPTCHA_MAX_BYTES = 512 * 1024;
+const ALERT_SLICE_LENGTH = 800;
+const ACCOUNT_CHOICE_MIN_REMAINING_LEN = 40;
+const MFA_EXPIRED_RETRY_DELAY_MS = 500;
+const JWXT_ALIVE_TIMEOUT_MS = 10_000;
+const JWXT_SSO_TIMEOUT_MS = 15_000;
 
 export type LoginTarget = 'xkfw' | 'jwxt';
-export type MFAFlow = 'mfa' | 'sec';
+type MfaFlow = 'mfa' | 'sec';
 
-export interface MFAInfo {
-  type: string; // 'securephone' | 'secureemail'
+interface MfaInfo {
+  type: 'securephone' | 'secureemail';
   state: string;
   gid: string;
   attestServerUrl: string;
   securePhone?: string;
   secureEmail?: string;
-  flow: MFAFlow;
+  flow: MfaFlow;
   trustAgent: string;
   verifyFailCount?: number;
 }
 
-export interface AccountChoice {
+interface AccountChoice {
   name: string;
   label: string;
 }
@@ -45,7 +55,7 @@ export type LoginOutcome =
   | { account_choice_required: true; choices: AccountChoice[] }
   | { error: string };
 
-export interface SessionSnapshot {
+interface SessionSnapshot {
   loggedIn: boolean;
   jwxtLoggedIn: boolean;
   jwxtNeedsSafetyVerify: boolean;
@@ -56,30 +66,34 @@ export interface SessionSnapshot {
   hasToken: boolean;
 }
 
-// ── HTML & Response Parsing Helpers (exported for unit tests) ──
-
-export function extractInputValue(html: string, name: string): string {
+function extractInputValue(html: string, name: string): string {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re1 = new RegExp(`name=["']${escaped}["'][^>]*?value=["']([^"']*)["']`, 'i');
-  const m1 = html.match(re1);
-  if (m1) return m1[1];
-  const re2 = new RegExp(`value=["']([^"']*)["'][^>]*?name=["']${escaped}["']`, 'i');
-  const m2 = html.match(re2);
-  return m2 ? m2[1] : '';
+  const nameFirst = html.match(new RegExp(`name=["']${escaped}["'][^>]*?value=["']([^"']*)["']`, 'i'));
+  if (nameFirst) return nameFirst[1];
+  const valueFirst = html.match(new RegExp(`value=["']([^"']*)["'][^>]*?name=["']${escaped}["']`, 'i'));
+  return valueFirst ? valueFirst[1] : '';
 }
 
+/**
+ * 从 CAS 登录或二次认证页面 HTML 中提取隐藏表单字段 `execution`。
+ */
 export function extractExecution(html: string): string {
   return extractInputValue(html, 'execution');
 }
 
+/**
+ * 从 CAS 错误响应页面 HTML 中提取 `el-alert` 组件的提示标题。
+ */
 export function extractAlertMessage(html: string): string {
   const idx = html.indexOf('el-alert');
   if (idx < 0) return '';
-  const slice = html.slice(idx, idx + 800);
-  const m = slice.match(/title=["']([^"']+)["']/i);
-  return m ? m[1].trim() : '';
+  const match = html.slice(idx, idx + ALERT_SLICE_LENGTH).match(/title=["']([^"']+)["']/i);
+  return match ? match[1].trim() : '';
 }
 
+/**
+ * 判断响应 HTML 是否为西交 CAS 高敏感应用的 Safety Verify 二次安全认证页。
+ */
 export function isSafetyVerifyPage(html: string): boolean {
   return (
     html.includes('secState') &&
@@ -92,6 +106,9 @@ export function isSafetyVerifyPage(html: string): boolean {
   );
 }
 
+/**
+ * 从多学籍身份选择页面 HTML 提取可选的本科/研究生身份列表。
+ */
 export function extractAccountChoices(html: string): AccountChoice[] | null {
   if (!html.includes('account-wrap')) return null;
   const choices: AccountChoice[] = [];
@@ -106,46 +123,44 @@ export function extractAccountChoices(html: string): AccountChoice[] | null {
     const labelMatch = cursor.match(/label=["']([^"']+)["']/i);
     if (!nameMatch || !labelMatch) break;
 
-    choices.push({
-      name: nameMatch[1].trim(),
-      label: labelMatch[1].trim(),
-    });
-
+    choices.push({ name: nameMatch[1].trim(), label: labelMatch[1].trim() });
     const advance = Math.max(
       (nameMatch.index ?? 0) + nameMatch[0].length,
       (labelMatch.index ?? 0) + labelMatch[0].length,
     );
     cursor = cursor.slice(advance);
-    if (cursor.length < 40) break;
+    if (cursor.length < ACCOUNT_CHOICE_MIN_REMAINING_LEN) break;
   }
 
   return choices.length > 0 ? choices : null;
 }
 
-export function codeIsOK(code: unknown): boolean {
+/**
+ * 判断选课系统接口返回的业务状态码是否表示成功（兼容 0/1 与字符串 '0'/'1'）。
+ */
+export function isSuccessCode(code: unknown): boolean {
   return code === 0 || code === 1 || code === '0' || code === '1';
 }
 
+/**
+ * 从重定向链 URL 查询参数中提取学号/工号 `employeeNo`。
+ */
 export function extractEmployeeNoFromChain(redirectChain: string[]): string {
-  for (const u of redirectChain) {
-    const m = u.match(/[?&]employeeNo=([^&#]+)/);
-    if (m && m[1]) return decodeURIComponent(m[1]);
+  for (const url of redirectChain) {
+    const match = url.match(/[?&]employeeNo=([^&#]+)/);
+    if (match?.[1]) return decodeURIComponent(match[1]);
   }
   return '';
 }
 
-const PENDING_CREDENTIAL_TTL_MS = 5 * 60 * 1000; // 待完成 MFA/验证码 凭据最长保留 5 分钟
-const ALIVE_CACHE_TTL_MS = 25 * 1000; // 存活探测短期缓存 25 秒，避免高频冗余 RTT
-const MFA_SEND_COOLDOWN_MS = 55 * 1000; // 服务端强制 MFA 发送冷却间隔 55 秒
-const MAX_MFA_VERIFY_FAILURES = 5; // 单次 MFA gid 连续校验失败上限，超限立即销毁临时凭据
-const PUBKEY_TTL_MS = 30 * 60 * 1000; // CAS RSA 公钥缓存上限 30 分钟，防止上游轮换密钥后使用陈旧公钥
+function getErrorDetail(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 /**
  * 西安交通大学 CAS + xkfw.xjtu.edu.cn + jwxt.xjtu.edu.cn 统一会话管理器。
- * 安全设计：
- * - 明文密码绝不落盘、绝不常驻内存：仅在未完成的 MFA / 验证码流转期暂存（最长 5 分钟并由主动定时器清零），登录完成或失败后立即清零。
- * - 引入会话代际号 (epoch) 与飞行请求中断机制，彻底杜绝登出后并发请求回写 Token 的会话复活竞态。
- * - 登录成功后凭 CAS TGC Cookie 自动完成 xkfw <-> jwxt 跨站 SSO，并完整支持 jwxt Safety Verify 二次安全认证。
+ * 明文密码仅在未完成的 MFA 流程中短暂驻留内存（最长 5 分钟并由定时器清零），登录完成或失败后立即清零；
+ * 通过会话代际号 (epoch) 与在飞请求中断杜绝登出后竞态回写。
  */
 export class XjtuCasSession {
   public readonly http = new HttpSessionClient();
@@ -173,13 +188,11 @@ export class XjtuCasSession {
   private failCount = 0;
   private authQueue: Promise<unknown> = Promise.resolve();
 
-  // 验证码重试会话缓存（避免刷新 CAS execution）
   private captchaCASURL = '';
   private captchaExecution = '';
   private captchaFpID = '';
 
-  // MFA / Safety Verify 状态
-  private currentMFA: MFAInfo | null = null;
+  private currentMFA: MfaInfo | null = null;
   private pendingMFAState = '';
   private safetyVerifyURL = '';
   private safetyVerifyExecution = '';
@@ -189,24 +202,22 @@ export class XjtuCasSession {
   private safetyVerifyTarget: LoginTarget = 'xkfw';
   private jwxtNeedsSafetyVerify = false;
 
-  // 账户身份选择状态
   private accountChoiceExecution = '';
   private accountChoices: AccountChoice[] = [];
 
-  // Singleflight 并发去重槽（绑定会话 epoch，防止并发请求触发多次探测或 register.do 互顶 Token）
-  private xkfwAliveInFlight: { epoch: number; promise: Promise<boolean> } | null = null;
-  private jwxtAliveInFlight: { epoch: number; promise: Promise<boolean> } | null = null;
-  private jwxtSsoInFlight: {
-    epoch: number;
-    promise: Promise<{ ready: boolean; needsSafetyVerify: boolean }>;
-  } | null = null;
-  private reloginInFlight: { epoch: number; promise: Promise<boolean> } | null = null;
+  private readonly xkfwAliveFlight = new EpochSingleflight<boolean>();
+  private readonly jwxtAliveFlight = new EpochSingleflight<boolean>();
+  private readonly jwxtSsoFlight = new EpochSingleflight<{
+    ready: boolean;
+    needsSafetyVerify: boolean;
+  }>();
+  private readonly reloginFlight = new EpochSingleflight<boolean>();
 
   private clearInFlightLocks(): void {
-    this.xkfwAliveInFlight = null;
-    this.jwxtAliveInFlight = null;
-    this.jwxtSsoInFlight = null;
-    this.reloginInFlight = null;
+    this.xkfwAliveFlight.clear();
+    this.jwxtAliveFlight.clear();
+    this.jwxtSsoFlight.clear();
+    this.reloginFlight.clear();
   }
 
   private runExclusiveAuthOp<T>(fn: () => Promise<T>): Promise<T> {
@@ -354,64 +365,49 @@ export class XjtuCasSession {
     this.captchaFpID = '';
   }
 
+  /**
+   * 探测选课系统会话是否仍有效（默认复用 25s 存活缓存）。
+   */
   public async isSessionAlive(forceCheck = false): Promise<boolean> {
     if (!this.token) return false;
     if (!forceCheck && Date.now() - this.lastXkfwAliveAt < ALIVE_CACHE_TTL_MS) {
       return true;
     }
     const opEpoch = this.epoch;
-    if (this.xkfwAliveInFlight && this.xkfwAliveInFlight.epoch === opEpoch) {
-      return this.xkfwAliveInFlight.promise;
-    }
-
-    let entry: { epoch: number; promise: Promise<boolean> } | null = null;
-    const promise = (async () => {
+    return this.xkfwAliveFlight.run(opEpoch, async () => {
       try {
         const url = `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/publicinfo/dictionary.do?timestamp=${Date.now()}`;
-        const resp = await this.http.request(url, {
-          headers: { Token: this.token },
-        });
+        const resp = await this.http.request(url, { headers: { Token: this.token } });
         if (this.epoch !== opEpoch) return false;
-        if (resp.finalUrl.includes('login.xjtu.edu.cn') || resp.finalUrl.includes('/cas/')) {
+
+        const isRedirectedToCas =
+          resp.finalUrl.includes('login.xjtu.edu.cn') || resp.finalUrl.includes('/cas/');
+        if (isRedirectedToCas || resp.status !== 200) {
           this.lastXkfwAliveAt = 0;
           return false;
         }
-        if (resp.status !== 200) {
-          this.lastXkfwAliveAt = 0;
-          return false;
-        }
-        const j = JSON.parse(resp.bodyText) as {
+        const dictionaryPayload = JSON.parse(resp.bodyText) as {
           data?: { dictionaryList?: { XQ?: Array<{ code: string }> } };
         };
-        const ok = Boolean(j?.data?.dictionaryList?.XQ && j.data.dictionaryList.XQ.length > 0);
-        this.lastXkfwAliveAt = ok ? Date.now() : 0;
-        return ok;
+        const isAlive = Boolean(dictionaryPayload?.data?.dictionaryList?.XQ?.length);
+        this.lastXkfwAliveAt = isAlive ? Date.now() : 0;
+        return isAlive;
       } catch {
         if (this.epoch === opEpoch) this.lastXkfwAliveAt = 0;
         return false;
-      } finally {
-        if (this.xkfwAliveInFlight === entry) {
-          this.xkfwAliveInFlight = null;
-        }
       }
-    })();
-
-    entry = { epoch: opEpoch, promise };
-    this.xkfwAliveInFlight = entry;
-    return promise;
+    });
   }
 
+  /**
+   * 探测本科教务系统会话是否仍有效（默认复用 25s 存活缓存）。
+   */
   public async isJwxtAlive(forceCheck = false): Promise<boolean> {
     if (!forceCheck && this.jwxtLoggedIn && Date.now() - this.lastJwxtAliveAt < ALIVE_CACHE_TTL_MS) {
       return true;
     }
     const opEpoch = this.epoch;
-    if (this.jwxtAliveInFlight && this.jwxtAliveInFlight.epoch === opEpoch) {
-      return this.jwxtAliveInFlight.promise;
-    }
-
-    let entry: { epoch: number; promise: Promise<boolean> } | null = null;
-    const promise = (async () => {
+    return this.jwxtAliveFlight.run(opEpoch, async () => {
       try {
         const resp = await this.http.request(
           `${JWXT_BASE_URL}/jwapp/sys/homeapp/api/home/currentUser.do`,
@@ -420,7 +416,7 @@ export class XjtuCasSession {
             headers: {
               Referer: `${JWXT_BASE_URL}/jwapp/sys/homeapp/home/index.html?av=&contextPath=/jwapp`,
             },
-            timeoutMs: 10000,
+            timeoutMs: JWXT_ALIVE_TIMEOUT_MS,
           },
         );
         if (this.epoch !== opEpoch) return false;
@@ -429,40 +425,32 @@ export class XjtuCasSession {
           this.lastJwxtAliveAt = 0;
           return false;
         }
-        const j = JSON.parse(resp.bodyText) as {
+        const currentUserPayload = JSON.parse(resp.bodyText) as {
           code?: string | number;
           datas?: { userId?: string; userName?: string };
         };
-        const ok =
-          (j.code === '0' || j.code === 0) && Boolean(j.datas && typeof j.datas === 'object');
-        this.jwxtLoggedIn = ok;
-        this.lastJwxtAliveAt = ok ? Date.now() : 0;
-        if (ok && !this.studentCode && j.datas?.userId) {
-          this.studentCode = String(j.datas.userId).trim();
+        const isAlive =
+          (currentUserPayload.code === '0' || currentUserPayload.code === 0) &&
+          Boolean(currentUserPayload.datas && typeof currentUserPayload.datas === 'object');
+        this.jwxtLoggedIn = isAlive;
+        this.lastJwxtAliveAt = isAlive ? Date.now() : 0;
+        if (isAlive && !this.studentCode && currentUserPayload.datas?.userId) {
+          this.studentCode = String(currentUserPayload.datas.userId).trim();
         }
-        return ok;
+        return isAlive;
       } catch {
         if (this.epoch === opEpoch) {
           this.jwxtLoggedIn = false;
           this.lastJwxtAliveAt = 0;
         }
         return false;
-      } finally {
-        if (this.jwxtAliveInFlight === entry) {
-          this.jwxtAliveInFlight = null;
-        }
       }
-    })();
-
-    entry = { epoch: opEpoch, promise };
-    this.jwxtAliveInFlight = entry;
-    return promise;
+    });
   }
 
   /**
-   * 尝试复用已有 CAS TGC Cookie 单点登录本科教务系统 (jwxt.xjtu.edu.cn)，无需用户再次输入密码。
-   * 注意：jwxt (client_id=1675) 为高敏感 OAuth 应用，即便已有 TGC 也可能触发 CAS Safety Verify；
-   * 此时捕获二次认证上下文并标记 jwxtNeedsSafetyVerify=true，前端可直接走免密短信/邮箱二验完成接通。
+   * 复用已有 CAS TGC Cookie 单点登录本科教务系统 (jwxt.xjtu.edu.cn)；
+   * 若触发 Safety Verify 二次安全验证，则捕获上下文供免密短信/邮箱二验。
    */
   public async ensureJwxtSso(forceCheck = false): Promise<{
     ready: boolean;
@@ -477,26 +465,16 @@ export class XjtuCasSession {
     }
 
     const opEpoch = this.epoch;
-    if (this.jwxtSsoInFlight && this.jwxtSsoInFlight.epoch === opEpoch) {
-      return this.jwxtSsoInFlight.promise;
-    }
-
-    let entry: {
-      epoch: number;
-      promise: Promise<{ ready: boolean; needsSafetyVerify: boolean }>;
-    } | null = null;
-    const promise = (async () => {
+    return this.jwxtSsoFlight.run(opEpoch, async () => {
       try {
         const resp = await this.http.request(JWXT_HOME_URL, {
           method: 'GET',
-          timeoutMs: 15000,
+          timeoutMs: JWXT_SSO_TIMEOUT_MS,
         });
-        if (this.epoch !== opEpoch) {
-          return { ready: false, needsSafetyVerify: false };
-        }
+        if (this.epoch !== opEpoch) return { ready: false, needsSafetyVerify: false };
 
-        const sv = this.captureSafetyVerify(resp.finalUrl, resp.bodyText, 'jwxt');
-        if (sv) {
+        const safetyVerify = this.captureSafetyVerify(resp.finalUrl, resp.bodyText, 'jwxt');
+        if (safetyVerify) {
           this.jwxtLoggedIn = false;
           this.lastJwxtAliveAt = 0;
           return { ready: false, needsSafetyVerify: true };
@@ -508,15 +486,14 @@ export class XjtuCasSession {
           return { ready: false, needsSafetyVerify: false };
         }
 
-        const alive = await this.isJwxtAlive(true);
-        if (this.epoch !== opEpoch) {
-          return { ready: false, needsSafetyVerify: false };
-        }
-        if (alive) {
+        const isAlive = await this.isJwxtAlive(true);
+        if (this.epoch !== opEpoch) return { ready: false, needsSafetyVerify: false };
+        if (isAlive) {
           this.jwxtNeedsSafetyVerify = false;
           return { ready: true, needsSafetyVerify: false };
         }
-        // 某些时段 currentUser.do 结构变化但已成功落地 jwxt 首页：按最终 URL 兜底
+
+        // 部分时段 currentUser.do 字段变更但已落地 jwxt 首页，按最终 URL 认定就绪
         if (resp.status === 200 && resp.finalUrl.startsWith(JWXT_BASE_URL)) {
           this.jwxtLoggedIn = true;
           this.jwxtNeedsSafetyVerify = false;
@@ -530,66 +507,49 @@ export class XjtuCasSession {
           this.lastJwxtAliveAt = 0;
         }
         return { ready: false, needsSafetyVerify: false };
-      } finally {
-        if (this.jwxtSsoInFlight === entry) {
-          this.jwxtSsoInFlight = null;
-        }
       }
-    })();
-
-    entry = { epoch: opEpoch, promise };
-    this.jwxtSsoInFlight = entry;
-    return promise;
+    });
   }
 
+  /**
+   * 选课会话失活时尝试免密续期（先尝试 register.do，再尝试 CAS TGC 静默 SSO）。
+   */
   public async reloginIfNeeded(): Promise<boolean> {
     const opEpoch = this.epoch;
-    if (this.reloginInFlight && this.reloginInFlight.epoch === opEpoch) {
-      return this.reloginInFlight.promise;
-    }
+    return this.reloginFlight.run(opEpoch, async () => {
+      if (await this.isSessionAlive(true)) return true;
+      if (this.epoch !== opEpoch) return false;
 
-    let entry: { epoch: number; promise: Promise<boolean> } | null = null;
-    const promise = (async () => {
       try {
-        if (await this.isSessionAlive(true)) return true;
+        await this.doRegister(this.studentCode || 'null', opEpoch);
         if (this.epoch !== opEpoch) return false;
-        // 1. 先尝试直接用现有 cookie 调用 register.do 续期
-        try {
-          await this.doRegister(this.studentCode || 'null', opEpoch);
+        if (await this.isSessionAlive(true)) return true;
+      } catch {
+        if (this.epoch !== opEpoch) return false;
+      }
+
+      try {
+        const ssoResp = await this.http.request(XKFW_BASE_URL, { method: 'GET' });
+        if (this.epoch !== opEpoch) return false;
+        if (
+          !ssoResp.finalUrl.includes('login.xjtu.edu.cn') &&
+          ssoResp.finalUrl.includes('xkfw.xjtu.edu.cn')
+        ) {
+          const employeeNo = extractEmployeeNoFromChain(ssoResp.redirectChain);
+          await this.doRegister(employeeNo, opEpoch);
           if (this.epoch !== opEpoch) return false;
           if (await this.isSessionAlive(true)) return true;
-        } catch {
-          if (this.epoch !== opEpoch) return false;
         }
-        // 2. 尝试通过 CAS TGC Cookie 静默 SSO 重建 xkfw 会话（不依赖内存明文密码）
-        try {
-          const ssoResp = await this.http.request(XKFW_BASE_URL, { method: 'GET' });
-          if (this.epoch !== opEpoch) return false;
-          if (
-            !ssoResp.finalUrl.includes('login.xjtu.edu.cn') &&
-            ssoResp.finalUrl.includes('xkfw.xjtu.edu.cn')
-          ) {
-            const emp = extractEmployeeNoFromChain(ssoResp.redirectChain);
-            await this.doRegister(emp, opEpoch);
-            if (this.epoch !== opEpoch) return false;
-            if (await this.isSessionAlive(true)) return true;
-          }
-        } catch {
-          // fall through
-        }
-        return false;
-      } finally {
-        if (this.reloginInFlight === entry) {
-          this.reloginInFlight = null;
-        }
+      } catch {
+        // 续期失败，交由调用方提示重新登录
       }
-    })();
-
-    entry = { epoch: opEpoch, promise };
-    this.reloginInFlight = entry;
-    return promise;
+      return false;
+    });
   }
 
+  /**
+   * 执行统一身份认证登录，支持图形验证码重试、MFA、Safety Verify 及多学籍选择流转。
+   */
   public login(
     account: string,
     password: string,
@@ -606,11 +566,8 @@ export class XjtuCasSession {
     target: LoginTarget = 'xkfw',
   ): Promise<LoginOutcome> {
     const trimmedAccount = account.trim();
-    const isCaptchaRetry = Boolean(
-      captcha && this.captchaCASURL && trimmedAccount === this.account,
-    );
+    const isCaptchaRetry = Boolean(captcha && this.captchaCASURL && trimmedAccount === this.account);
     if (!isCaptchaRetry) {
-      // 新登录会话：递增代际号并中止任何残留飞行请求，重置 cookie jar 与失败计数
       this.epoch++;
       this.clearInFlightLocks();
       this.http.reset();
@@ -629,17 +586,15 @@ export class XjtuCasSession {
     const opEpoch = this.epoch;
 
     this.account = trimmedAccount;
-    // 最小化内存暴露：默认不缓存明文密码，仅在 detectMFA 确认进入标准 MFA 流程时短暂暂存
     this.clearPendingPassword();
     this.loginTarget = target;
 
     const entryUrl = target === 'jwxt' ? JWXT_HOME_URL : XKFW_BASE_URL;
-
     let casURL = '';
     let execution = '';
     let mfaState = '';
     let fpID = '';
-    let encPwd = '';
+    let encryptedPassword = '';
 
     try {
       if (isCaptchaRetry) {
@@ -650,105 +605,103 @@ export class XjtuCasSession {
           await this.fetchPublicKey();
         }
         this.assertEpoch(opEpoch);
-        encPwd = encryptCasPassword(this.pubKeyPem, password);
+        encryptedPassword = encryptCasPassword(this.pubKeyPem, password);
 
-        const mfaDetect = await this.detectMFA(this.account, encPwd, fpID);
+        const mfaDetect = await this.detectMFA(this.account, encryptedPassword, fpID);
         this.assertEpoch(opEpoch);
         if (mfaDetect) {
           mfaState = mfaDetect.state;
           if (mfaDetect.need) {
-            this.setPendingPassword(password);
-            this.pendingMFAState = mfaState;
-            this.currentMFA = {
-              type: 'securephone',
-              state: mfaState,
-              gid: '',
-              attestServerUrl: '',
-              flow: 'mfa',
-              trustAgent: 'true',
-            };
-            this.clearSafetyVerify();
-            return { mfa_required: true, state: mfaState, isSafetyVerify: false };
+            return this.beginStandardMfaFlow(password, mfaState);
           }
         }
       } else {
         fpID = getDeviceFingerprint();
         this.fpVisitorId = fpID;
 
-        // Step 1: GET entryUrl -> 重定向至 CAS 登录页（写入 CAS Session Cookie）
         const initResp = await this.http.request(entryUrl, { method: 'GET' });
         this.assertEpoch(opEpoch);
         casURL = initResp.finalUrl;
 
-        // 入口跳转阶段就命中 Safety Verify（例如已有 TGC 访问高敏感 OAuth 应用）
-        const initSv = this.captureSafetyVerify(initResp.finalUrl, initResp.bodyText, target);
-        if (initSv) {
-          return initSv;
-        }
+        const initSafetyVerify = this.captureSafetyVerify(initResp.finalUrl, initResp.bodyText, target);
+        if (initSafetyVerify) return initSafetyVerify;
 
         execution = extractExecution(initResp.bodyText);
-
-        // 若已经因特殊网络环境直接完成 SSO
         if (!casURL.includes('login.xjtu.edu.cn')) {
           return await this.finalizeLogin(initResp.redirectChain, target, opEpoch);
         }
-
         if (!execution) {
           this.clearPendingPassword();
           return { error: '未能从西交 CAS 登录页提取 execution 参数，请检查校园网连接' };
         }
 
-        // Step 2: 获取 RSA 公钥并加密密码
         await this.fetchPublicKey();
         this.assertEpoch(opEpoch);
-        encPwd = encryptCasPassword(this.pubKeyPem, password);
+        encryptedPassword = encryptCasPassword(this.pubKeyPem, password);
 
-        // Step 3: 检测 MFA
-        const mfaDetect = await this.detectMFA(this.account, encPwd, fpID);
+        const mfaDetect = await this.detectMFA(this.account, encryptedPassword, fpID);
         this.assertEpoch(opEpoch);
         if (mfaDetect) {
           mfaState = mfaDetect.state;
           if (mfaDetect.need) {
-            this.setPendingPassword(password);
-            this.pendingMFAState = mfaState;
-            this.currentMFA = {
-              type: 'securephone',
-              state: mfaState,
-              gid: '',
-              attestServerUrl: '',
-              flow: 'mfa',
-              trustAgent: 'true',
-            };
-            this.clearSafetyVerify();
-            return { mfa_required: true, state: mfaState, isSafetyVerify: false };
+            return this.beginStandardMfaFlow(password, mfaState);
           }
         }
 
-        // 缓存当前 CAS 会话供验证码重试复用
         this.captchaCASURL = casURL;
         this.captchaExecution = execution;
         this.captchaFpID = fpID;
       }
 
-      // 预检：连续失败 >= 3 次且未传验证码时，不向 CAS 发 POST 以避免触发 reCAPTCHA
-      if (this.failCount >= 3 && !captcha) {
+      // 连续失败达阈值且未提供验证码时不提交 POST，避免触发 reCAPTCHA
+      if (this.failCount >= CAPTCHA_TRIGGER_FAIL_THRESHOLD && !captcha) {
         return { captcha_required: true };
       }
 
-      return await this.postCASForm(casURL, encPwd, execution, mfaState, fpID, captcha, '', opEpoch);
+      return await this.postCASForm(
+        casURL,
+        encryptedPassword,
+        execution,
+        mfaState,
+        fpID,
+        captcha,
+        '',
+        opEpoch,
+      );
     } catch (err) {
       if (this.epoch === opEpoch) {
         this.clearPendingPassword();
       }
-      return { error: `连接西交认证服务失败：${sanitizeErrorMessage(err)}` };
+      return { error: `连接西交认证服务失败：${getErrorDetail(err)}` };
     }
   }
 
+  private beginStandardMfaFlow(
+    password: string,
+    mfaState: string,
+  ): { mfa_required: true; state: string; isSafetyVerify: false } {
+    this.setPendingPassword(password);
+    this.pendingMFAState = mfaState;
+    this.currentMFA = {
+      type: 'securephone',
+      state: mfaState,
+      gid: '',
+      attestServerUrl: '',
+      flow: 'mfa',
+      trustAgent: 'true',
+    };
+    this.clearSafetyVerify();
+    return { mfa_required: true, state: mfaState, isSafetyVerify: false };
+  }
+
+  /**
+   * 拉取当前 CAS 会话对应的图形验证码图片二进制数据。
+   */
   public async getCaptchaImage(): Promise<Buffer> {
     const resp = await this.http.request(`${CAS_BASE_URL}/cas/captcha.jpg`, {
       method: 'GET',
       followRedirects: true,
-      maxBytes: 512 * 1024,
+      maxBytes: CAPTCHA_MAX_BYTES,
     });
     if (resp.status !== 200) {
       throw new Error(`获取验证码图片失败 (HTTP ${resp.status})`);
@@ -756,6 +709,9 @@ export class XjtuCasSession {
     return resp.bodyBuffer;
   }
 
+  /**
+   * 初始化手机短信或邮箱 MFA / Safety Verify 渠道并校验远端 attest 服务主机白名单。
+   */
   public initMFA(
     method: 'securephone' | 'secureemail',
   ): Promise<{ target: string; type: string }> {
@@ -770,11 +726,12 @@ export class XjtuCasSession {
     if (!mfaState) {
       throw new Error('没有可用的 MFA 状态，请先提交账号密码登录');
     }
-    const flow: MFAFlow = this.currentMFA?.flow === 'sec' ? 'sec' : 'mfa';
+    const flow: MfaFlow = this.currentMFA?.flow === 'sec' ? 'sec' : 'mfa';
     const url = `${CAS_BASE_URL}/cas/${flow}/initByType/${method}?state=${encodeURIComponent(mfaState)}`;
     const resp = await this.http.request(url, { method: 'GET' });
     this.assertEpoch(opEpoch);
-    const j = JSON.parse(resp.bodyText) as {
+
+    const initPayload = JSON.parse(resp.bodyText) as {
       code: number;
       data?: {
         gid?: string;
@@ -783,19 +740,20 @@ export class XjtuCasSession {
         secureEmail?: string;
       };
     };
-
-    if (j.code !== 0 || !j.data?.gid) {
-      throw new Error(`MFA 初始化失败 (code=${j.code})`);
+    if (initPayload.code !== 0 || !initPayload.data?.gid) {
+      throw new Error(`MFA 初始化失败 (code=${initPayload.code})`);
     }
 
-    const rawAttest = (j.data.attestServerUrl || `${CAS_BASE_URL}/attest`).replace(/\/+$/, '');
-    // 防 SSRF、凭据附带与路径污染：严格校验远端 attestServerUrl 仅允许 login/attest 主机且无 query/hash/凭据
+    const rawAttest = (initPayload.data.attestServerUrl || `${CAS_BASE_URL}/attest`).replace(
+      /\/+$/,
+      '',
+    );
     const parsedAttest = new URL(rawAttest);
     assertSafeXjtuUrl(parsedAttest, 'GET');
     if (!isAllowedAttestHost(parsedAttest.hostname)) {
       throw new Error(`安全拦截：MFA 认证服务地址主机不受信任 (${parsedAttest.hostname})`);
     }
-    if (parsedAttest.search || parsedAttest.hash || parsedAttest.username || parsedAttest.password) {
+    if (parsedAttest.search || parsedAttest.hash) {
       throw new Error('安全拦截：MFA 认证服务地址包含非法查询或片段参数');
     }
     const normalizedAttestBase = `${parsedAttest.origin}${parsedAttest.pathname.replace(/\/+$/, '')}`;
@@ -803,10 +761,10 @@ export class XjtuCasSession {
     this.currentMFA = {
       type: method,
       state: mfaState,
-      gid: j.data.gid,
+      gid: initPayload.data.gid,
       attestServerUrl: normalizedAttestBase,
-      securePhone: j.data.securePhone,
-      secureEmail: j.data.secureEmail,
+      securePhone: initPayload.data.securePhone,
+      secureEmail: initPayload.data.secureEmail,
       flow,
       trustAgent: 'true',
       verifyFailCount: 0,
@@ -814,16 +772,22 @@ export class XjtuCasSession {
 
     return {
       type: method,
-      target: method === 'securephone' ? j.data.securePhone || '' : j.data.secureEmail || '',
+      target:
+        method === 'securephone'
+          ? initPayload.data.securePhone || ''
+          : initPayload.data.secureEmail || '',
     };
   }
 
+  /**
+   * 触发发送手机或邮箱动态验证码（内置 55 秒冷却保护及 gid 过期自动重试）。
+   */
   public sendMFACode(retriesLeft = 1, isInternalRetry = false): Promise<void> {
     return this.runExclusiveAuthOp(() => this.sendMFACodeInternal(retriesLeft, isInternalRetry));
   }
 
   private async sendMFACodeInternal(retriesLeft = 1, isInternalRetry = false): Promise<void> {
-    if (!this.currentMFA || !this.currentMFA.gid) {
+    if (!this.currentMFA?.gid) {
       throw new Error('MFA 尚未初始化');
     }
     if (!isInternalRetry && this.mfaLastSentAt > 0) {
@@ -837,15 +801,16 @@ export class XjtuCasSession {
     const url = `${this.currentMFA.attestServerUrl}/api/guard/${this.currentMFA.type}/send`;
     const resp = await this.http.request(url, {
       method: 'POST',
-      json: { gid: this.currentMFA.gid }, // 关键：attest 接口必须使用 application/json
+      json: { gid: this.currentMFA.gid },
     });
     this.assertEpoch(opEpoch);
-    const j = JSON.parse(resp.bodyText) as { code?: number; data?: { result?: string } };
-    if (j.code !== 0) {
-      if (j.data?.result === 'expired' && retriesLeft > 0) {
-        await new Promise((r) => setTimeout(r, 500));
+
+    const sendPayload = JSON.parse(resp.bodyText) as { code?: number; data?: { result?: string } };
+    if (sendPayload.code !== 0) {
+      if (sendPayload.data?.result === 'expired' && retriesLeft > 0) {
+        await new Promise((resolve) => setTimeout(resolve, MFA_EXPIRED_RETRY_DELAY_MS));
         this.assertEpoch(opEpoch);
-        await this.initMFAInternal(this.currentMFA.type as 'securephone' | 'secureemail');
+        await this.initMFAInternal(this.currentMFA.type);
         await this.sendMFACodeInternal(retriesLeft - 1, true);
         return;
       }
@@ -854,12 +819,15 @@ export class XjtuCasSession {
     this.mfaLastSentAt = Date.now();
   }
 
+  /**
+   * 校验用户提交的动态验证码并继续完成登录或 Safety Verify 流程。
+   */
   public verifyMFACode(code: string): Promise<LoginOutcome> {
     return this.runExclusiveAuthOp(() => this.verifyMFACodeInternal(code));
   }
 
   private async verifyMFACodeInternal(code: string): Promise<LoginOutcome> {
-    if (!this.currentMFA || !this.currentMFA.gid) {
+    if (!this.currentMFA?.gid) {
       return { error: 'MFA 尚未初始化，请重新开始验证' };
     }
     const opEpoch = this.epoch;
@@ -871,22 +839,25 @@ export class XjtuCasSession {
         json: { gid: this.currentMFA.gid, code: code.trim() },
       });
     } catch (err) {
-      return { error: `校验动态验证码请求失败：${sanitizeErrorMessage(err)}` };
+      return { error: `校验动态验证码请求失败：${getErrorDetail(err)}` };
     }
     if (this.epoch !== opEpoch) {
       return { error: '会话已被重置，请重新登录' };
     }
 
-    let j: { code?: number; data?: { status?: number | string } };
+    let verifyPayload: { code?: number; data?: { status?: number | string } };
     try {
-      j = JSON.parse(resp.bodyText) as { code?: number; data?: { status?: number | string } };
+      verifyPayload = JSON.parse(resp.bodyText) as {
+        code?: number;
+        data?: { status?: number | string };
+      };
     } catch {
       return { error: '解析验证码校验响应失败' };
     }
 
-    // 关键坑点（见 CAS-LOGIN-GUIDE.md）：status 可能是数字 2 或字符串 "2"
-    const statusOK = j.data?.status === 2 || j.data?.status === '2';
-    if (j.code !== 0 || !statusOK) {
+    // 上游 attest 接口返回的 status 可能是数字 2 或字符串 "2"
+    const isStatusValid = verifyPayload.data?.status === 2 || verifyPayload.data?.status === '2';
+    if (verifyPayload.code !== 0 || !isStatusValid) {
       const nextFails = (this.currentMFA.verifyFailCount ?? 0) + 1;
       this.currentMFA.verifyFailCount = nextFails;
       if (nextFails >= MAX_MFA_VERIFY_FAILURES) {
@@ -900,29 +871,31 @@ export class XjtuCasSession {
 
     const verifiedMFA = this.currentMFA;
     verifiedMFA.trustAgent = 'true';
+    const clearCompletedMfa = () => {
+      if (this.epoch === opEpoch && this.currentMFA === verifiedMFA) {
+        this.currentMFA = null;
+        if (this.pendingMFAState === verifiedMFA.state) {
+          this.pendingMFAState = '';
+        }
+      }
+    };
 
     try {
-      const outcome = verifiedMFA.flow === 'sec'
-        ? await this.finishSafetyVerifyLogin(opEpoch)
-        : await this.completeMFALogin(opEpoch);
-      if (this.epoch === opEpoch && this.currentMFA === verifiedMFA) {
-        this.currentMFA = null;
-        if (this.pendingMFAState === verifiedMFA.state) {
-          this.pendingMFAState = '';
-        }
-      }
+      const outcome =
+        verifiedMFA.flow === 'sec'
+          ? await this.finishSafetyVerifyLogin(opEpoch)
+          : await this.completeMFALogin(opEpoch);
+      clearCompletedMfa();
       return outcome;
     } catch (err) {
-      if (this.epoch === opEpoch && this.currentMFA === verifiedMFA) {
-        this.currentMFA = null;
-        if (this.pendingMFAState === verifiedMFA.state) {
-          this.pendingMFAState = '';
-        }
-      }
-      return { error: `MFA 验证通过但完成登录失败：${sanitizeErrorMessage(err)}` };
+      clearCompletedMfa();
+      return { error: `MFA 验证通过但完成登录失败：${getErrorDetail(err)}` };
     }
   }
 
+  /**
+   * 在多学籍身份选择页提交所选本科/研究生身份。
+   */
   public chooseAccount(
     accountType: 'undergraduate' | 'postgraduate',
     choiceLabel?: string,
@@ -941,10 +914,8 @@ export class XjtuCasSession {
     const trimmedLabel = (choiceLabel || '').trim();
     const keyword = accountType === 'undergraduate' ? '本科' : '研究';
     const picked =
-      (trimmedLabel
-        ? this.accountChoices.find((c) => c.label === trimmedLabel)
-        : undefined) ??
-      this.accountChoices.find((c) => c.name.includes(keyword)) ??
+      (trimmedLabel ? this.accountChoices.find((choice) => choice.label === trimmedLabel) : undefined) ??
+      this.accountChoices.find((choice) => choice.name.includes(keyword)) ??
       this.accountChoices[0];
 
     let resp;
@@ -967,7 +938,7 @@ export class XjtuCasSession {
         this.accountChoices = [];
         this.clearPendingPassword();
       }
-      return { error: `账户身份选择请求失败：${sanitizeErrorMessage(err)}` };
+      return { error: `账户身份选择请求失败：${getErrorDetail(err)}` };
     }
     if (this.epoch !== opEpoch) {
       return { error: '会话已被重置，请重新登录' };
@@ -979,14 +950,11 @@ export class XjtuCasSession {
     const alertMsg = extractAlertMessage(resp.bodyText);
     if (alertMsg) {
       this.clearPendingPassword();
-      return { error: `账户身份选择失败：${sanitizeErrorMessage(alertMsg, '请重试')}` };
+      return { error: `账户身份选择失败：${alertMsg}` };
     }
 
-    // 账户身份选择提交后，高敏感应用可能紧接着触发 Safety Verify
-    const postSv = this.captureSafetyVerify(resp.finalUrl, resp.bodyText, this.loginTarget);
-    if (postSv) {
-      return postSv;
-    }
+    const postSafetyVerify = this.captureSafetyVerify(resp.finalUrl, resp.bodyText, this.loginTarget);
+    if (postSafetyVerify) return postSafetyVerify;
 
     return await this.finalizeLogin(resp.redirectChain, this.loginTarget, opEpoch);
   }
@@ -1006,7 +974,7 @@ export class XjtuCasSession {
 
   private async detectMFA(
     account: string,
-    encPwd: string,
+    encryptedPassword: string,
     fpID: string,
   ): Promise<{ need: boolean; state: string } | null> {
     try {
@@ -1015,17 +983,17 @@ export class XjtuCasSession {
         form: {
           loginType: 'passwordLogin',
           username: account,
-          password: encPwd,
+          password: encryptedPassword,
           fpVisitorId: fpID,
         },
       });
-      const j = JSON.parse(resp.bodyText) as {
+      const detectPayload = JSON.parse(resp.bodyText) as {
         code?: number;
         data?: { need?: boolean; state?: string };
       };
       return {
-        need: Boolean(j.data?.need),
-        state: j.data?.state || '',
+        need: Boolean(detectPayload.data?.need),
+        state: detectPayload.data?.state || '',
       };
     } catch {
       return null;
@@ -1034,7 +1002,7 @@ export class XjtuCasSession {
 
   private async postCASForm(
     casURL: string,
-    encPwd: string,
+    encryptedPassword: string,
     execution: string,
     mfaState: string,
     fpID: string,
@@ -1046,7 +1014,7 @@ export class XjtuCasSession {
       method: 'POST',
       form: {
         username: this.account,
-        password: encPwd,
+        password: encryptedPassword,
         captcha,
         currentMenu: '1',
         failN: String(this.failCount),
@@ -1070,12 +1038,9 @@ export class XjtuCasSession {
     const body = resp.bodyText;
     const alertMsg = extractAlertMessage(body);
 
-    // 关键顺序修正：Safety Verify 与账户选择页同样包含 fm1 + execution，
-    // 必须在 isCASPage/captcha 判断之前优先识别，否则 jwxt 等强制二验的 OAuth 应用会被误判为图形验证码！
-    const sv = this.captureSafetyVerify(resp.finalUrl, body, this.loginTarget);
-    if (sv) {
-      return sv;
-    }
+    // Safety Verify 与多学籍选择页同含 fm1 + execution，需先于常规 CAS 验证码页判定
+    const safetyVerify = this.captureSafetyVerify(resp.finalUrl, body, this.loginTarget);
+    if (safetyVerify) return safetyVerify;
 
     const choices = extractAccountChoices(body);
     if (choices) {
@@ -1084,26 +1049,25 @@ export class XjtuCasSession {
       return { account_choice_required: true, choices };
     }
 
-    const isCASPage =
+    const isCasLoginPage =
       resp.finalUrl.includes('login.xjtu.edu.cn') &&
       body.includes('fm1') &&
       body.includes('execution');
 
-    if (isCASPage) {
-      const newExec = extractExecution(body);
-      if (newExec) {
-        this.captchaExecution = newExec;
+    if (isCasLoginPage) {
+      const nextExecution = extractExecution(body);
+      if (nextExecution) {
+        this.captchaExecution = nextExecution;
         this.captchaCASURL = resp.finalUrl;
       }
     }
 
-    const captchaLikely = this.failCount >= 3 || Boolean(captcha) || !alertMsg;
-    if (isCASPage && captchaLikely) {
+    const isCaptchaLikely =
+      this.failCount >= CAPTCHA_TRIGGER_FAIL_THRESHOLD || Boolean(captcha) || !alertMsg;
+    if (isCasLoginPage && isCaptchaLikely) {
       this.failCount++;
-      let reason = alertMsg ? sanitizeErrorMessage(alertMsg, '验证码错误，请重试') : '';
-      if (reason.includes('reCAPTCHA')) {
-        reason = '验证码错误，请重试';
-      } else if (!reason && captcha) {
+      let reason = alertMsg;
+      if (reason.includes('reCAPTCHA') || (!reason && captcha)) {
         reason = '验证码错误，请重试';
       }
       return { captcha_required: true, ...(reason ? { error: reason } : {}) };
@@ -1112,14 +1076,14 @@ export class XjtuCasSession {
     if (alertMsg) {
       this.failCount++;
       this.clearPendingPassword();
-      return { error: `登录失败：${sanitizeErrorMessage(alertMsg, '认证未通过')}` };
+      return { error: `登录失败：${alertMsg}` };
     }
 
     return await this.finalizeLogin(resp.redirectChain, this.loginTarget, opEpoch);
   }
 
   /**
-   * MFA 校验通过后直接向 CAS 提交表单，不再次调用 detectMFA（避免 mfaFirstNeed=true 死循环）
+   * MFA 校验通过后直接提交 CAS 登录表单，跳过 detectMFA 防止循环触发。
    */
   private async completeMFALogin(opEpoch: number): Promise<LoginOutcome> {
     const mfaState = this.currentMFA?.state || '';
@@ -1134,13 +1098,14 @@ export class XjtuCasSession {
     this.assertEpoch(opEpoch);
     const casURL = initResp.finalUrl;
 
-    const initSv = this.captureSafetyVerify(initResp.finalUrl, initResp.bodyText, this.loginTarget);
-    if (initSv) {
-      return initSv;
-    }
+    const initSafetyVerify = this.captureSafetyVerify(
+      initResp.finalUrl,
+      initResp.bodyText,
+      this.loginTarget,
+    );
+    if (initSafetyVerify) return initSafetyVerify;
 
     const execution = extractExecution(initResp.bodyText);
-
     if (!casURL.includes('login.xjtu.edu.cn')) {
       return await this.finalizeLogin(initResp.redirectChain, this.loginTarget, opEpoch);
     }
@@ -1149,13 +1114,12 @@ export class XjtuCasSession {
       await this.fetchPublicKey();
     }
     this.assertEpoch(opEpoch);
-    const encPwd = encryptCasPassword(this.pubKeyPem, pendingPwd);
-    // 读后即焚：密文生成后立即从内存清零明文密码，不再滞留至表单响应返回
+    const encryptedPassword = encryptCasPassword(this.pubKeyPem, pendingPwd);
     this.clearPendingPassword();
 
     return this.postCASForm(
       casURL,
-      encPwd,
+      encryptedPassword,
       execution,
       mfaState,
       this.fpVisitorId,
@@ -1191,7 +1155,7 @@ export class XjtuCasSession {
     const alertMsg = extractAlertMessage(resp.bodyText);
     if (alertMsg) {
       this.clearPendingPassword();
-      return { error: `二次安全认证失败：${sanitizeErrorMessage(alertMsg, '请重试')}` };
+      return { error: `二次安全认证失败：${alertMsg}` };
     }
 
     const choices = extractAccountChoices(resp.bodyText);
@@ -1211,14 +1175,12 @@ export class XjtuCasSession {
     opEpoch = this.epoch,
   ): Promise<LoginOutcome> {
     this.assertEpoch(opEpoch);
-    // 认证流程结束：立即从内存清除明文密码，绝不滞留
     this.clearPendingPassword();
 
     if (target === 'jwxt') {
-      // 确保完整落到 jwxt 首页，并识别可能追加的 Safety Verify
-      let ok = await this.isJwxtAlive(true);
+      let isAlive = await this.isJwxtAlive(true);
       this.assertEpoch(opEpoch);
-      if (!ok) {
+      if (!isAlive) {
         const sso = await this.ensureJwxtSso(true);
         this.assertEpoch(opEpoch);
         if (sso.needsSafetyVerify && this.pendingMFAState) {
@@ -1229,9 +1191,9 @@ export class XjtuCasSession {
             target: 'jwxt',
           };
         }
-        ok = sso.ready;
+        isAlive = sso.ready;
       }
-      if (!ok) {
+      if (!isAlive) {
         return { error: '已通过统一身份认证，但教务系统会话未能建立，请检查校园网后重试' };
       }
       if (!this.studentCode) {
@@ -1251,17 +1213,16 @@ export class XjtuCasSession {
       };
     }
 
-    // 统一认证：先完成 xkfw 注册，再尝试静默 SSO 打通 jwxt（全校跨选）
-    const emp = extractEmployeeNoFromChain(redirectChain);
+    const employeeNo = extractEmployeeNoFromChain(redirectChain);
     try {
-      await this.doRegister(emp, opEpoch);
+      await this.doRegister(employeeNo, opEpoch);
     } catch (xkfwErr) {
       this.assertEpoch(opEpoch);
-      // 若选课系统当前休眠/未开放导致 register.do 失败，自动回退尝试接通 jwxt 全校课表
+      // 选课系统休眠/未开放导致 register.do 失败时，回退尝试接通教务全校课表
       const sso = await this.ensureJwxtSso(true);
       this.assertEpoch(opEpoch);
       if (sso.ready) {
-        if (!this.studentCode) this.studentCode = emp || this.account;
+        if (!this.studentCode) this.studentCode = employeeNo || this.account;
         return {
           success: true,
           studentCode: this.studentCode,
@@ -1282,7 +1243,6 @@ export class XjtuCasSession {
       throw xkfwErr;
     }
 
-    // xkfw 已成功：顺带静默探测/打通 jwxt 全校课表 SSO（失败不影响主登录）
     const jwxtSso = await this.ensureJwxtSso();
     this.assertEpoch(opEpoch);
     return {
@@ -1296,37 +1256,29 @@ export class XjtuCasSession {
   }
 
   private async doRegister(employeeNo = '', opEpoch = this.epoch): Promise<void> {
-    const candidates = Array.from(
-      new Set([employeeNo, 'null', this.account].filter((x) => Boolean(x))),
-    );
+    const candidates = Array.from(new Set([employeeNo, 'null', this.account].filter(Boolean)));
 
-    for (const num of candidates) {
+    for (const numberParam of candidates) {
       this.assertEpoch(opEpoch);
-      const regUrl = `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/student/register.do?number=${encodeURIComponent(num)}`;
+      const regUrl = `${XKFW_BASE_URL}/xsxkapp/sys/xsxkapp/student/register.do?number=${encodeURIComponent(numberParam)}`;
       const resp = await this.http.request(regUrl, { method: 'GET' });
       this.assertEpoch(opEpoch);
 
       try {
-        const j = JSON.parse(resp.bodyText) as {
+        const registerPayload = JSON.parse(resp.bodyText) as {
           code?: number | string;
           data?: { token?: string; number?: string };
         };
-        if (codeIsOK(j.code) && j.data?.token) {
-          this.token = j.data.token;
+        if (isSuccessCode(registerPayload.code) && registerPayload.data?.token) {
+          this.token = registerPayload.data.token;
           this.http.setDefaultHeader('Token', this.token);
           this.lastXkfwAliveAt = Date.now();
-          if (j.data.number) {
-            this.studentCode = j.data.number;
-          } else if (employeeNo) {
-            this.studentCode = employeeNo;
-          } else if (this.account) {
-            this.studentCode = this.account;
-          }
+          this.studentCode = registerPayload.data.number || employeeNo || this.account;
           this.resetFailCount();
           return;
         }
       } catch {
-        // try next candidate
+        // 当前候选编号未返回合法 JSON，尝试下一个候选
       }
     }
 

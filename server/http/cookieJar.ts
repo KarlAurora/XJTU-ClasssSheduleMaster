@@ -5,250 +5,32 @@ import {
   isSafeCookieDomain,
 } from '../security.js';
 
-export interface StoredCookie {
-  name: string;
-  value: string;
-  domain: string;
-  hostOnly: boolean;
-  path: string;
-  secure: boolean;
-  expiresAt?: number; // epoch ms
-}
-
 const MAX_COOKIES = 128;
 const MAX_COOKIE_HEADER_BYTES = 4096;
-const DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024; // 8 MB 安全响应体上限
-
-export class CookieJar {
-  private cookies = new Map<string, StoredCookie>();
-
-  private keyFor(c: Pick<StoredCookie, 'domain' | 'path' | 'name'>): string {
-    return `${c.domain}|${c.path}|${c.name}`;
-  }
-
-  public clear(): void {
-    this.cookies.clear();
-  }
-
-  public size(): number {
-    return this.cookies.size;
-  }
-
-  public setFromHeader(setCookieHeader: string, requestUrl: URL): void {
-    if (!setCookieHeader || setCookieHeader.length > MAX_COOKIE_HEADER_BYTES) return;
-    const parts = setCookieHeader.split(';').map((p) => p.trim());
-    if (parts.length === 0) return;
-
-    const eqIdx = parts[0].indexOf('=');
-    if (eqIdx <= 0) return;
-    const name = parts[0].slice(0, eqIdx).trim();
-    const value = parts[0].slice(eqIdx + 1).trim();
-    if (!name || hasCookieControlChars(name) || hasCookieControlChars(value)) return;
-
-    const reqHost = requestUrl.hostname.toLowerCase();
-    const restrictedCasCookie = isRestrictedCasCookieName(name);
-    // 防跨子域 Cookie Tossing：CASTGC/TGC 等 CAS 根认证票据仅允许 login.xjtu.edu.cn 设置
-    if (restrictedCasCookie && reqHost !== 'login.xjtu.edu.cn') {
-      return;
-    }
-
-    let domain = reqHost;
-    let hostOnly = true;
-    let path = defaultPath(requestUrl.pathname);
-    let secure = false;
-    let expiresAt: number | undefined;
-    let maxAge: number | undefined;
-
-    for (let i = 1; i < parts.length; i++) {
-      const attr = parts[i];
-      if (!attr) continue;
-      const aEq = attr.indexOf('=');
-      const attrName = (aEq >= 0 ? attr.slice(0, aEq) : attr).trim().toLowerCase();
-      const attrVal = aEq >= 0 ? attr.slice(aEq + 1).trim() : '';
-
-      if (attrName === 'domain' && attrVal) {
-        const cleaned = attrVal.replace(/^\./, '').toLowerCase();
-        if (restrictedCasCookie && cleaned !== 'login.xjtu.edu.cn') {
-          // 拒绝将 CAS 根认证票据扩大至父域 .xjtu.edu.cn
-          return;
-        }
-        if (isSafeCookieDomain(reqHost, cleaned)) {
-          domain = cleaned;
-          hostOnly = restrictedCasCookie ? true : false;
-        } else {
-          // 非法或过宽的 Domain 属性，按 RFC 6265 丢弃该 Cookie
-          return;
-        }
-      } else if (attrName === 'path' && attrVal.startsWith('/') && !hasCookieControlChars(attrVal)) {
-        path = attrVal;
-      } else if (attrName === 'secure') {
-        secure = true;
-      } else if (attrName === 'max-age') {
-        if (/^-?\d+$/.test(attrVal)) maxAge = Number(attrVal);
-      } else if (attrName === 'expires') {
-        const parsed = Date.parse(attrVal);
-        if (!Number.isNaN(parsed)) expiresAt = parsed;
-      }
-    }
-
-    // Max-Age 优先于 Expires，与属性的排列顺序无关。
-    const now = Date.now();
-    if (maxAge !== undefined) {
-      expiresAt = maxAge <= 0 ? now : now + maxAge * 1000;
-    }
-    const deleted = expiresAt !== undefined && expiresAt <= now;
-    const key = this.keyFor({ domain, path, name });
-    if (deleted || value === '') {
-      this.cookies.delete(key);
-      return;
-    }
-
-    if (!this.cookies.has(key) && this.cookies.size >= MAX_COOKIES) {
-      const now = Date.now();
-      for (const [k, existing] of this.cookies.entries()) {
-        if (existing.expiresAt !== undefined && existing.expiresAt <= now) {
-          this.cookies.delete(k);
-        }
-      }
-      if (this.cookies.size >= MAX_COOKIES) {
-        const oldestKey = this.cookies.keys().next().value;
-        if (oldestKey !== undefined) {
-          this.cookies.delete(oldestKey);
-        }
-      }
-    }
-
-    this.cookies.set(key, {
-      name,
-      value,
-      domain,
-      hostOnly,
-      path,
-      secure,
-      expiresAt,
-    });
-  }
-
-  public getCookieHeader(targetUrl: URL): string {
-    const now = Date.now();
-    const host = targetUrl.hostname.toLowerCase();
-    const reqPath = targetUrl.pathname || '/';
-    const isHttps = targetUrl.protocol === 'https:';
-
-    const matched: StoredCookie[] = [];
-    for (const [key, c] of this.cookies.entries()) {
-      if (c.expiresAt !== undefined && c.expiresAt <= now) {
-        this.cookies.delete(key);
-        continue;
-      }
-      if (c.secure && !isHttps) continue;
-      if (c.hostOnly ? host !== c.domain : !domainMatches(host, c.domain)) continue;
-      if (!pathMatches(reqPath, c.path)) continue;
-      matched.push(c);
-    }
-
-    // RFC 6265: longer path first; tie-break host-only cookies ahead of domain cookies
-    matched.sort(
-      (a, b) =>
-        b.path.length - a.path.length ||
-        Number(b.hostOnly) - Number(a.hostOnly) ||
-        b.domain.length - a.domain.length,
-    );
-    return matched.map((c) => `${c.name}=${c.value}`).join('; ');
-  }
-}
-
-function defaultPath(pathname: string): string {
-  if (!pathname || !pathname.startsWith('/')) return '/';
-  const lastSlash = pathname.lastIndexOf('/');
-  if (lastSlash <= 0) return '/';
-  return pathname.slice(0, lastSlash);
-}
-
-function domainMatches(host: string, domain: string): boolean {
-  if (host === domain) return true;
-  return host.endsWith(`.${domain}`);
-}
-
-function pathMatches(reqPath: string, cookiePath: string): boolean {
-  if (reqPath === cookiePath) return true;
-  if (reqPath.startsWith(cookiePath)) {
-    if (cookiePath.endsWith('/')) return true;
-    if (reqPath[cookiePath.length] === '/') return true;
-  }
-  return false;
-}
-
-async function readBodyWithLimit(
-  resp: Response,
-  maxBytes: number,
-  signal?: AbortSignal,
-): Promise<Buffer> {
-  if (signal?.aborted) {
-    await resp.body?.cancel().catch(() => undefined);
-    throw new Error('请求已超时或被取消');
-  }
-
-  const contentLenRaw = resp.headers.get('content-length');
-  if (contentLenRaw) {
-    const declared = Number(contentLenRaw);
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      await resp.body?.cancel().catch(() => undefined);
-      throw new Error(`安全拦截：上游响应体积超过上限 (${Math.round(maxBytes / 1024)} KB)`);
-    }
-  }
-
-  if (resp.body && typeof resp.body.getReader === 'function') {
-    const reader = resp.body.getReader();
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    const onAbort = () => {
-      void reader.cancel().catch(() => undefined);
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    try {
-      while (true) {
-        if (signal?.aborted) {
-          await reader.cancel().catch(() => undefined);
-          throw new Error('请求已超时或被取消');
-        }
-        const { done, value } = await reader.read();
-        if (signal?.aborted) {
-          await reader.cancel().catch(() => undefined);
-          throw new Error('请求已超时或被取消');
-        }
-        if (done) break;
-        if (value) {
-          totalBytes += value.byteLength;
-          if (totalBytes > maxBytes) {
-            await reader.cancel().catch(() => undefined);
-            throw new Error(`安全拦截：上游响应体积超过上限 (${Math.round(maxBytes / 1024)} KB)`);
-          }
-          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-        }
-      }
-      return Buffer.concat(chunks, totalBytes);
-    } finally {
-      signal?.removeEventListener('abort', onAbort);
-      reader.releaseLock();
-    }
-  }
-
-  const arrayBuf = await resp.arrayBuffer();
-  if (signal?.aborted) {
-    throw new Error('请求已超时或被取消');
-  }
-  if (arrayBuf.byteLength > maxBytes) {
-    throw new Error(`安全拦截：上游响应体积超过上限 (${Math.round(maxBytes / 1024)} KB)`);
-  }
-  return Buffer.from(arrayBuf);
-}
+const DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_MAX_REDIRECTS = 15;
+const DEFAULT_HOP_TIMEOUT_MS = 15_000;
+const DEFAULT_MIN_TOTAL_TIMEOUT_MS = 30_000;
+const LOGIN_HOST = 'login.xjtu.edu.cn';
+const XKFW_HOST = 'xkfw.xjtu.edu.cn';
 
 const UA_LIST = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0',
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36',
 ];
+
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
+interface StoredCookie {
+  name: string;
+  value: string;
+  domain: string;
+  hostOnly: boolean;
+  path: string;
+  secure: boolean;
+  expiresAt?: number;
+}
 
 export interface HttpResponse {
   status: number;
@@ -272,10 +54,251 @@ export interface HttpRequestOptions {
   signal?: AbortSignal;
 }
 
+function resolveDefaultCookiePath(pathname: string): string {
+  if (!pathname || !pathname.startsWith('/')) return '/';
+  const lastSlash = pathname.lastIndexOf('/');
+  return lastSlash <= 0 ? '/' : pathname.slice(0, lastSlash);
+}
+
+function matchesCookieDomain(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+function matchesCookiePath(requestPath: string, cookiePath: string): boolean {
+  if (requestPath === cookiePath) return true;
+  if (!requestPath.startsWith(cookiePath)) return false;
+  return cookiePath.endsWith('/') || requestPath[cookiePath.length] === '/';
+}
+
+function hasHeaderCaseInsensitive(headers: Record<string, string>, name: string): boolean {
+  const lower = name.toLowerCase();
+  return Object.keys(headers).some((key) => key.toLowerCase() === lower);
+}
+
+function deleteHeaderCaseInsensitive(headers: Record<string, string>, name: string): void {
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lower) {
+      delete headers[key];
+    }
+  }
+}
+
 /**
- * 持久化 CookieJar 的 HTTP 会话客户端。
- * 显式采用 redirect: 'manual' 逐跳追踪重定向，确保跨域 CAS -> xkfw 跳转时
- * 每一跳的 Set-Cookie 都能完整写入 CookieJar，同时执行严格主机白名单、体积限额与防凭据跨站重放。
+ * 内存级 RFC 6265 CookieJar，具备容量淘汰、公共后缀域防泄漏及防 CAS 根票据 Cookie Tossing 保护。
+ */
+export class CookieJar {
+  private readonly cookies = new Map<string, StoredCookie>();
+
+  private buildCookieKey(cookie: Pick<StoredCookie, 'domain' | 'path' | 'name'>): string {
+    return `${cookie.domain}|${cookie.path}|${cookie.name}`;
+  }
+
+  private evictExpiredOrOldestCookie(now: number): void {
+    for (const [key, existing] of this.cookies.entries()) {
+      if (existing.expiresAt !== undefined && existing.expiresAt <= now) {
+        this.cookies.delete(key);
+      }
+    }
+    if (this.cookies.size >= MAX_COOKIES) {
+      const oldestKey = this.cookies.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.cookies.delete(oldestKey);
+      }
+    }
+  }
+
+  public clear(): void {
+    this.cookies.clear();
+  }
+
+  public size(): number {
+    return this.cookies.size;
+  }
+
+  /**
+   * 解析并写入单条 Set-Cookie 响应头，自动校验域边界、Max-Age 优先级与 CAS 根票据归属。
+   */
+  public setFromHeader(setCookieHeader: string, requestUrl: URL): void {
+    if (!setCookieHeader || setCookieHeader.length > MAX_COOKIE_HEADER_BYTES) return;
+    const parts = setCookieHeader.split(';').map((part) => part.trim());
+    const eqIdx = parts[0].indexOf('=');
+    if (eqIdx <= 0) return;
+
+    const name = parts[0].slice(0, eqIdx).trim();
+    const value = parts[0].slice(eqIdx + 1).trim();
+    const reqHost = requestUrl.hostname.toLowerCase();
+    const isRestrictedCasCookie = isRestrictedCasCookieName(name);
+    if (
+      !name ||
+      hasCookieControlChars(name) ||
+      hasCookieControlChars(value) ||
+      (isRestrictedCasCookie && reqHost !== LOGIN_HOST)
+    ) {
+      return;
+    }
+
+    let domain = reqHost;
+    let isHostOnly = true;
+    let path = resolveDefaultCookiePath(requestUrl.pathname);
+    let isSecure = false;
+    let expiresAt: number | undefined;
+    let maxAge: number | undefined;
+
+    for (let i = 1; i < parts.length; i++) {
+      const attr = parts[i];
+      if (!attr) continue;
+      const attrEq = attr.indexOf('=');
+      const attrName = (attrEq >= 0 ? attr.slice(0, attrEq) : attr).trim().toLowerCase();
+      const attrVal = attrEq >= 0 ? attr.slice(attrEq + 1).trim() : '';
+
+      if (attrName === 'domain' && attrVal) {
+        const cleaned = attrVal.replace(/^\./, '').toLowerCase();
+        if (
+          (isRestrictedCasCookie && cleaned !== LOGIN_HOST) ||
+          !isSafeCookieDomain(reqHost, cleaned)
+        ) {
+          return;
+        }
+        domain = cleaned;
+        isHostOnly = isRestrictedCasCookie;
+      } else if (attrName === 'path' && attrVal.startsWith('/') && !hasCookieControlChars(attrVal)) {
+        path = attrVal;
+      } else if (attrName === 'secure') {
+        isSecure = true;
+      } else if (attrName === 'max-age' && /^-?\d+$/.test(attrVal)) {
+        maxAge = Number(attrVal);
+      } else if (attrName === 'expires') {
+        const parsed = Date.parse(attrVal);
+        if (!Number.isNaN(parsed)) expiresAt = parsed;
+      }
+    }
+
+    // RFC 6265: Max-Age 优先于 Expires，与属性出现顺序无关
+    const now = Date.now();
+    if (maxAge !== undefined) {
+      expiresAt = maxAge <= 0 ? now : now + maxAge * 1000;
+    }
+    const isExpired = expiresAt !== undefined && expiresAt <= now;
+    const key = this.buildCookieKey({ domain, path, name });
+    if (isExpired || value === '') {
+      this.cookies.delete(key);
+      return;
+    }
+
+    if (!this.cookies.has(key) && this.cookies.size >= MAX_COOKIES) {
+      this.evictExpiredOrOldestCookie(now);
+    }
+
+    this.cookies.set(key, {
+      name,
+      value,
+      domain,
+      hostOnly: isHostOnly,
+      path,
+      secure: isSecure,
+      expiresAt,
+    });
+  }
+
+  /**
+   * 构造匹配目标 URL 协议、域与路径的 Cookie 请求头字符串，按长路径优先与 host-only 优先排序。
+   */
+  public getCookieHeader(targetUrl: URL): string {
+    const now = Date.now();
+    const host = targetUrl.hostname.toLowerCase();
+    const requestPath = targetUrl.pathname || '/';
+    const isHttps = targetUrl.protocol === 'https:';
+
+    const matched: StoredCookie[] = [];
+    for (const [key, cookie] of this.cookies.entries()) {
+      if (cookie.expiresAt !== undefined && cookie.expiresAt <= now) {
+        this.cookies.delete(key);
+        continue;
+      }
+      if (cookie.secure && !isHttps) continue;
+      if (cookie.hostOnly ? host !== cookie.domain : !matchesCookieDomain(host, cookie.domain)) {
+        continue;
+      }
+      if (!matchesCookiePath(requestPath, cookie.path)) continue;
+      matched.push(cookie);
+    }
+
+    matched.sort(
+      (a, b) =>
+        b.path.length - a.path.length ||
+        Number(b.hostOnly) - Number(a.hostOnly) ||
+        b.domain.length - a.domain.length,
+    );
+    return matched.map((cookie) => `${cookie.name}=${cookie.value}`).join('; ');
+  }
+}
+
+async function readBodyWithLimit(
+  resp: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  if (signal?.aborted) {
+    await resp.body?.cancel().catch(() => undefined);
+    throw new Error('请求已超时或被取消');
+  }
+
+  const declaredLen = Number(resp.headers.get('content-length') ?? '');
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    await resp.body?.cancel().catch(() => undefined);
+    throw new Error(`安全拦截：上游响应体积超过上限 (${Math.round(maxBytes / 1024)} KB)`);
+  }
+
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const onAbort = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error('请求已超时或被取消');
+        }
+        const { done, value } = await reader.read();
+        if (signal?.aborted) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error('请求已超时或被取消');
+        }
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error(`安全拦截：上游响应体积超过上限 (${Math.round(maxBytes / 1024)} KB)`);
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+      return Buffer.concat(chunks, totalBytes);
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      reader.releaseLock();
+    }
+  }
+
+  const arrayBuf = await resp.arrayBuffer();
+  if (signal?.aborted) {
+    throw new Error('请求已超时或被取消');
+  }
+  if (arrayBuf.byteLength > maxBytes) {
+    throw new Error(`安全拦截：上游响应体积超过上限 (${Math.round(maxBytes / 1024)} KB)`);
+  }
+  return Buffer.from(arrayBuf);
+}
+
+/**
+ * 持久化 CookieJar 的安全 HTTP 会话客户端。
+ * 显式以 redirect: 'manual' 逐跳追踪跨域重定向，对每一跳执行 HTTPS 主机/只读白名单校验、
+ * 响应体积限额控制与防跨站凭据/Token 泄漏剥离。
  */
 export class HttpSessionClient {
   public readonly jar = new CookieJar();
@@ -291,13 +314,9 @@ export class HttpSessionClient {
     this.defaultHeaders[name] = value;
   }
 
-  public clearDefaultHeader(name: string): void {
-    delete this.defaultHeaders[name];
-  }
-
   public abortAll(): void {
-    for (const ctrl of this.activeControllers) {
-      ctrl.abort();
+    for (const controller of this.activeControllers) {
+      controller.abort();
     }
     this.activeControllers.clear();
   }
@@ -308,11 +327,15 @@ export class HttpSessionClient {
     this.defaultHeaders = {};
   }
 
+  /**
+   * 发起受安全边界与总超时保护的 HTTP 请求。
+   */
   public async request(urlStr: string, opts: HttpRequestOptions = {}): Promise<HttpResponse> {
-    const followRedirects = opts.followRedirects ?? true;
-    const maxRedirects = opts.maxRedirects ?? 15;
-    const timeoutMs = opts.timeoutMs ?? 15000;
-    const totalTimeoutMs = opts.totalTimeoutMs ?? Math.max(timeoutMs * 2, 30000);
+    const shouldFollowRedirects = opts.followRedirects ?? true;
+    const maxRedirects = opts.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_HOP_TIMEOUT_MS;
+    const totalTimeoutMs =
+      opts.totalTimeoutMs ?? Math.max(timeoutMs * 2, DEFAULT_MIN_TOTAL_TIMEOUT_MS);
     const overallDeadline = Date.now() + totalTimeoutMs;
     const maxBytes = opts.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
 
@@ -330,8 +353,8 @@ export class HttpSessionClient {
 
     if (opts.form) {
       const params = new URLSearchParams();
-      for (const [k, v] of Object.entries(opts.form)) {
-        params.append(k, v);
+      for (const [key, value] of Object.entries(opts.form)) {
+        params.append(key, value);
       }
       body = params.toString();
       if (!hasHeaderCaseInsensitive(baseHeaders, 'Content-Type')) {
@@ -347,7 +370,6 @@ export class HttpSessionClient {
     const redirectChain: string[] = [currentUrl.toString()];
 
     for (let hop = 0; hop <= maxRedirects; hop++) {
-      // 安全边界：每一跳（含初始请求与所有重定向目标）均强制校验 HTTPS + 西交官方主机白名单 + 严禁写入接口
       assertSafeXjtuUrl(currentUrl, method);
 
       const remainingTotalMs = overallDeadline - Date.now();
@@ -361,11 +383,10 @@ export class HttpSessionClient {
       if (cookieHeader) {
         reqHeaders['Cookie'] = cookieHeader;
       }
-      // 仅在 HTTPS 且域名严格为 xkfw.xjtu.edu.cn 时附带选课专用 Token（大小写不敏感剥离）
-      if (currentUrl.protocol !== 'https:' || currentUrl.hostname.toLowerCase() !== 'xkfw.xjtu.edu.cn') {
+      // 选课专用 Token 仅允许发往 xkfw.xjtu.edu.cn（HTTPS 协议已由 assertSafeXjtuUrl 强制保障）
+      if (currentUrl.hostname.toLowerCase() !== XKFW_HOST) {
         deleteHeaderCaseInsensitive(reqHeaders, 'Token');
       }
-      // 跨 Origin 重定向时剥离鉴权头与同源上下文头，防止 Referer / X-Requested-With 泄漏至认证域
       if (currentUrl.origin !== initialOrigin) {
         deleteHeaderCaseInsensitive(reqHeaders, 'Authorization');
         deleteHeaderCaseInsensitive(reqHeaders, 'Referer');
@@ -389,30 +410,18 @@ export class HttpSessionClient {
           signal,
         });
 
-        // 捕获每一跳的 Set-Cookie
         const setCookies =
-          typeof resp.headers.getSetCookie === 'function'
-            ? resp.headers.getSetCookie()
-            : [];
+          typeof resp.headers.getSetCookie === 'function' ? resp.headers.getSetCookie() : [];
         for (const sc of setCookies) {
           this.jar.setFromHeader(sc, currentUrl);
         }
 
-        const isRedirect =
-          resp.status === 301 ||
-          resp.status === 302 ||
-          resp.status === 303 ||
-          resp.status === 307 ||
-          resp.status === 308;
-
-        if (followRedirects && isRedirect) {
-          const loc = resp.headers.get('location');
-          if (loc) {
-            // 立即取消响应流以释放底层连接，不无界缓冲重定向页内容
+        if (shouldFollowRedirects && REDIRECT_STATUS_CODES.has(resp.status)) {
+          const location = resp.headers.get('location');
+          if (location) {
             await resp.body?.cancel().catch(() => undefined);
-            const nextUrl = new URL(loc, currentUrl);
+            const nextUrl = new URL(location, currentUrl);
 
-            // 安全防护：禁止 307/308 跨 Origin 重定向时重放包含密码或 MFA 凭据的 POST 请求体
             if (
               (resp.status === 307 || resp.status === 308) &&
               method === 'POST' &&
@@ -432,7 +441,6 @@ export class HttpSessionClient {
           }
         }
 
-        // 在同一超时定时器与 activeControllers 保护域内完成响应体流式读取，杜绝 Slowloris/断流永久挂死
         const bodyBuffer = await readBodyWithLimit(resp, maxBytes, signal);
         let decodedText: string | undefined;
         return {
@@ -455,19 +463,5 @@ export class HttpSessionClient {
     }
 
     throw new Error('重定向次数过多，请检查网络或校园网连接状态');
-  }
-}
-
-function hasHeaderCaseInsensitive(headers: Record<string, string>, name: string): boolean {
-  const lower = name.toLowerCase();
-  return Object.keys(headers).some((k) => k.toLowerCase() === lower);
-}
-
-function deleteHeaderCaseInsensitive(headers: Record<string, string>, name: string): void {
-  const lower = name.toLowerCase();
-  for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() === lower) {
-      delete headers[key];
-    }
   }
 }

@@ -13,6 +13,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { DEFAULT_CREDIT_GOAL } from '@shared/constants';
 import {
   COURSE_NATURE_META,
   COURSE_POOL_META,
@@ -24,7 +25,12 @@ import {
   type TrainingPlanEntry,
 } from '@shared/types';
 import { resolveCourseNature } from '@shared/courseClassification';
+import { isCrossYearOrTermPlanScope } from '@shared/programPlan';
 import type { CreditGoalConfig } from '../lib/storage';
+
+const MIN_CREDIT_LIMIT = 10;
+const MAX_CREDIT_LIMIT = 45;
+const DEFAULT_CUSTOM_CREDIT = '2.0';
 
 interface TrainingPlanPanelProps {
   trainingPlan: TrainingPlanEntry[];
@@ -34,7 +40,7 @@ interface TrainingPlanPanelProps {
   analysis: PlanAnalysis;
   creditGoal: CreditGoalConfig;
   isLiveConnected?: boolean;
-  syncingProgramPlan?: boolean;
+  isSyncingProgramPlan?: boolean;
   onUpdateCreditGoal: (goal: CreditGoalConfig) => void;
   onToggleRequired: (courseKey: string) => void;
   onRemoveEntry: (courseKey: string) => void;
@@ -53,7 +59,7 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
   analysis,
   creditGoal,
   isLiveConnected = false,
-  syncingProgramPlan = false,
+  isSyncingProgramPlan = false,
   onUpdateCreditGoal,
   onToggleRequired,
   onRemoveEntry,
@@ -63,53 +69,44 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
   onSyncTrainingPlan,
   onAutoScheduleFromPlan,
 }: TrainingPlanPanelProps) {
-  const [adding, setAdding] = useState(false);
-  const [newName, setNewName] = useState('');
-  const [newCredit, setNewCredit] = useState('2.0');
-  const [newCategory, setNewCategory] = useState<CoursePoolType>('FAWKC');
-  const [newNature, setNewNature] = useState<CourseNature>('cross_elective');
+  const [isAddingTarget, setIsAddingTarget] = useState(false);
+  const [draftCourseName, setDraftCourseName] = useState('');
+  const [draftCredit, setDraftCredit] = useState(DEFAULT_CUSTOM_CREDIT);
+  const [draftCategory, setDraftCategory] = useState<CoursePoolType>('FAWKC');
+  const [draftNature, setDraftNature] = useState<CourseNature>('cross_elective');
 
   const selectedByCourseKey = useMemo(() => {
     const map = new Map<string, CourseClass>();
-    for (const c of selectedClasses) {
-      map.set(c.courseKey, c);
-    }
+    for (const course of selectedClasses) map.set(course.courseKey, course);
     return map;
   }, [selectedClasses]);
 
-  const classByKey = useMemo(() => {
+  const classesByCourseKey = useMemo(() => {
     const map = new Map<string, CourseClass[]>();
-    for (const c of allCourses) {
-      const arr = map.get(c.courseKey) ?? [];
-      arr.push(c);
-      map.set(c.courseKey, arr);
+    for (const course of allCourses) {
+      const list = map.get(course.courseKey);
+      if (list) list.push(course);
+      else map.set(course.courseKey, [course]);
     }
     return map;
   }, [allCourses]);
 
-  const requiredEntries = trainingPlan.filter((e) => e.required);
-  const optionalEntries = trainingPlan.filter((e) => !e.required);
-  const requiredScheduledCount = requiredEntries.filter((e) =>
-    selectedByCourseKey.has(e.courseKey),
+  const requiredEntries = trainingPlan.filter((entry) => entry.required);
+  const optionalEntries = trainingPlan.filter((entry) => !entry.required);
+  const requiredScheduledCount = requiredEntries.filter((entry) =>
+    selectedByCourseKey.has(entry.courseKey),
   ).length;
 
   const crossYearInPlanStats = useMemo(() => {
     const courseKeys = new Set<string>();
     let advanceCount = 0;
     let retakeCount = 0;
-    for (const c of allCourses) {
-      if (c.classType !== 'FANKC') continue;
-      if (
-        c.planScope === 'advance' ||
-        c.planScope === 'retake' ||
-        c.planScope === 'cross_term'
-      ) {
-        if (!courseKeys.has(c.courseKey)) {
-          courseKeys.add(c.courseKey);
-          if (c.planScope === 'advance') advanceCount++;
-          else if (c.planScope === 'retake') retakeCount++;
-        }
-      }
+    for (const course of allCourses) {
+      if (course.classType !== 'FANKC' || !isCrossYearOrTermPlanScope(course.planScope)) continue;
+      if (courseKeys.has(course.courseKey)) continue;
+      courseKeys.add(course.courseKey);
+      if (course.planScope === 'advance') advanceCount++;
+      else if (course.planScope === 'retake') retakeCount++;
     }
     return {
       totalCrossYearCourses: courseKeys.size,
@@ -119,64 +116,53 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
   }, [allCourses]);
 
   const { creditSummary } = analysis;
-  const maxRef = Math.max(creditGoal.maxCredits, creditSummary.total, 1);
-  const majorReqPct = Math.min(
-    100,
-    (((creditSummary.byNature?.major_required ?? 0) +
-      (creditSummary.byNature?.public_required ?? 0)) /
-      maxRef) *
-      100,
-  );
+  const { byNature, byPool } = creditSummary;
+  const maxReferenceCredits = Math.max(creditGoal.maxCredits, creditSummary.total, 1);
+  const requiredTotalCredits = byNature.major_required + byNature.public_required;
+  const majorReqPct = Math.min(100, (requiredTotalCredits / maxReferenceCredits) * 100);
   const majorElecPct = Math.min(
     100 - majorReqPct,
-    ((creditSummary.byNature?.major_elective ?? 0) / maxRef) * 100,
+    (byNature.major_elective / maxReferenceCredits) * 100,
   );
   const genCorePct = Math.min(
     100 - majorReqPct - majorElecPct,
-    ((creditSummary.byNature?.general_core ?? 0) / maxRef) * 100,
+    (byNature.general_core / maxReferenceCredits) * 100,
   );
   const genElecPct = Math.min(
     100 - majorReqPct - majorElecPct - genCorePct,
-    ((creditSummary.byNature?.general_elective ?? 0) / maxRef) * 100,
+    (byNature.general_elective / maxReferenceCredits) * 100,
   );
   const crossPct = Math.min(
     100 - majorReqPct - majorElecPct - genCorePct - genElecPct,
-    (((creditSummary.byNature?.cross_elective ?? 0) +
-      (creditSummary.byNature?.unknown ?? 0)) /
-      maxRef) *
-      100,
+    ((byNature.cross_elective + byNature.unknown) / maxReferenceCredits) * 100,
   );
 
   const handleAddCustomTarget = () => {
-    const name = newName.trim();
-    if (!name) return;
+    const trimmedName = draftCourseName.trim();
+    if (!trimmedName) return;
     onAddEntry({
       courseKey: `PLAN-CUSTOM-${Date.now()}`,
       courseNumber: '',
-      courseName: name,
-      credit: Number(newCredit) || 2,
-      category: newCategory,
-      courseNature: newNature,
-      required: newNature === 'major_required' || newNature === 'public_required',
+      courseName: trimmedName,
+      credit: Number(draftCredit) || 2,
+      category: draftCategory,
+      courseNature: draftNature,
+      required: draftNature === 'major_required' || draftNature === 'public_required',
     });
-    setNewName('');
-    setAdding(false);
+    setDraftCourseName('');
+    setIsAddingTarget(false);
   };
 
   const renderEntryCard = (entry: TrainingPlanEntry) => {
     const picked = selectedByCourseKey.get(entry.courseKey);
-    const isConflicted = picked
-      ? analysis.conflictingClassIds.has(picked.teachingClassId)
-      : false;
-    const matchedClasses = classByKey.get(entry.courseKey) ?? [];
-    const availableCount = matchedClasses.length;
-    const meta = COURSE_POOL_META[entry.category];
-    const resolvedNature =
-      picked
-        ? resolveCourseNature(picked)
-        : matchedClasses[0]
-          ? resolveCourseNature(matchedClasses[0])
-          : entry.courseNature ?? 'unknown';
+    const isConflicted = picked ? analysis.conflictingClassIds.has(picked.teachingClassId) : false;
+    const matchedClasses = classesByCourseKey.get(entry.courseKey) ?? [];
+    const poolMeta = COURSE_POOL_META[entry.category];
+    const resolvedNature = picked
+      ? resolveCourseNature(picked)
+      : matchedClasses[0]
+        ? resolveCourseNature(matchedClasses[0])
+        : (entry.courseNature ?? 'unknown');
     const natureMeta = COURSE_NATURE_META[resolvedNature];
 
     return (
@@ -216,11 +202,11 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
               <span
                 className="text-[10px] font-medium px-1.5 py-0.5 rounded"
                 style={{
-                  backgroundColor: meta.bgLight,
-                  color: meta.textDark,
+                  backgroundColor: poolMeta.bgLight,
+                  color: poolMeta.textDark,
                 }}
               >
-                {meta.shortLabel}
+                {poolMeta.shortLabel}
               </span>
               <span className="text-xs font-semibold text-slate-900 truncate">
                 {entry.courseName}
@@ -236,8 +222,8 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
               </p>
             ) : (
               <p className="text-[11px] text-slate-400 mt-1">
-                {availableCount > 0
-                  ? `尚未排入 · 当前目录有 ${availableCount} 个可选教学班`
+                {matchedClasses.length > 0
+                  ? `尚未排入 · 当前目录有 ${matchedClasses.length} 个可选教学班`
                   : '尚未在目录匹配到教学班，可点击检索或手动加课'}
               </p>
             )}
@@ -274,7 +260,6 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
 
   return (
     <div className="flex flex-col h-full min-h-0 overflow-y-auto p-3 space-y-3">
-      {/* 学分总览卡片 */}
       <div className="p-3.5 rounded-xl bg-gradient-to-br from-slate-900 to-blue-950 text-white shadow-sm space-y-2.5">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-1.5">
@@ -285,14 +270,17 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
             <span>上限</span>
             <input
               type="number"
-              min={10}
-              max={45}
+              min={MIN_CREDIT_LIMIT}
+              max={MAX_CREDIT_LIMIT}
               step={1}
               value={creditGoal.maxCredits}
               onChange={(e) =>
                 onUpdateCreditGoal({
                   ...creditGoal,
-                  maxCredits: Math.max(10, Number(e.target.value) || 28),
+                  maxCredits: Math.max(
+                    MIN_CREDIT_LIMIT,
+                    Number(e.target.value) || DEFAULT_CREDIT_GOAL.maxCredits,
+                  ),
                 })
               }
               className="w-11 px-1 py-0.5 text-center rounded bg-white/10 text-white border border-white/20 text-[11px] tabular-nums outline-none"
@@ -304,9 +292,7 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
         <div className="flex items-baseline justify-between">
           <div>
             <span className="text-2xl font-bold tabular-nums">{creditSummary.total}</span>
-            <span className="text-xs text-blue-200 ml-1">
-              / {creditGoal.maxCredits} 学分
-            </span>
+            <span className="text-xs text-blue-200 ml-1">/ {creditGoal.maxCredits} 学分</span>
           </div>
           <span
             className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${
@@ -325,114 +311,98 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
           </span>
         </div>
 
-        {/* 按细分性质的分层进度条 */}
         <div className="h-2 rounded-full bg-white/15 overflow-hidden flex">
           <div
             className="bg-blue-400 transition-all duration-300"
             style={{ width: `${majorReqPct}%` }}
-            title={`专业/公共必修: ${((creditSummary.byNature?.major_required ?? 0) + (creditSummary.byNature?.public_required ?? 0)).toFixed(1)} 学分`}
+            title={`专业/公共必修: ${requiredTotalCredits.toFixed(1)} 学分`}
           />
           <div
             className="bg-teal-400 transition-all duration-300"
             style={{ width: `${majorElecPct}%` }}
-            title={`专业选修: ${creditSummary.byNature?.major_elective ?? 0} 学分`}
+            title={`专业选修: ${byNature.major_elective} 学分`}
           />
           <div
             className="bg-violet-400 transition-all duration-300"
             style={{ width: `${genCorePct}%` }}
-            title={`通识核心: ${creditSummary.byNature?.general_core ?? 0} 学分`}
+            title={`通识核心: ${byNature.general_core} 学分`}
           />
           <div
             className="bg-fuchsia-400 transition-all duration-300"
             style={{ width: `${genElecPct}%` }}
-            title={`通识选修: ${creditSummary.byNature?.general_elective ?? 0} 学分`}
+            title={`通识选修: ${byNature.general_elective} 学分`}
           />
           <div
             className="bg-amber-400 transition-all duration-300"
             style={{ width: `${crossPct}%` }}
-            title={`跨专业选修: ${creditSummary.byNature?.cross_elective ?? 0} 学分`}
+            title={`跨专业选修: ${byNature.cross_elective} 学分`}
           />
         </div>
 
-        {/* 细分性质 6 格统计（专业必修/专业选修、通识核心/通识选修、跨选、公共必修） */}
         <div className="grid grid-cols-3 gap-1.5 text-[10.5px] pt-0.5">
           <div className="bg-white/8 rounded-lg px-2 py-1.5">
             <div className="flex items-center gap-1 text-blue-200">
               <span className="w-2 h-2 rounded-full bg-blue-400" />
               <span>专业必修</span>
             </div>
-            <div className="font-semibold tabular-nums mt-0.5">
-              {creditSummary.byNature?.major_required ?? 0} 分
-            </div>
+            <div className="font-semibold tabular-nums mt-0.5">{byNature.major_required} 分</div>
           </div>
           <div className="bg-white/8 rounded-lg px-2 py-1.5">
             <div className="flex items-center gap-1 text-teal-200">
               <span className="w-2 h-2 rounded-full bg-teal-400" />
               <span>专业选修</span>
             </div>
-            <div className="font-semibold tabular-nums mt-0.5">
-              {creditSummary.byNature?.major_elective ?? 0} 分
-            </div>
+            <div className="font-semibold tabular-nums mt-0.5">{byNature.major_elective} 分</div>
           </div>
           <div className="bg-white/8 rounded-lg px-2 py-1.5">
             <div className="flex items-center gap-1 text-violet-200">
               <span className="w-2 h-2 rounded-full bg-violet-400" />
               <span>通识核心</span>
             </div>
-            <div className="font-semibold tabular-nums mt-0.5">
-              {creditSummary.byNature?.general_core ?? 0} 分
-            </div>
+            <div className="font-semibold tabular-nums mt-0.5">{byNature.general_core} 分</div>
           </div>
           <div className="bg-white/8 rounded-lg px-2 py-1.5">
             <div className="flex items-center gap-1 text-fuchsia-200">
               <span className="w-2 h-2 rounded-full bg-fuchsia-400" />
               <span>通识选修</span>
             </div>
-            <div className="font-semibold tabular-nums mt-0.5">
-              {creditSummary.byNature?.general_elective ?? 0} 分
-            </div>
+            <div className="font-semibold tabular-nums mt-0.5">{byNature.general_elective} 分</div>
           </div>
           <div className="bg-white/8 rounded-lg px-2 py-1.5">
             <div className="flex items-center gap-1 text-amber-200">
               <span className="w-2 h-2 rounded-full bg-amber-400" />
               <span>跨专业选修</span>
             </div>
-            <div className="font-semibold tabular-nums mt-0.5">
-              {creditSummary.byNature?.cross_elective ?? 0} 分
-            </div>
+            <div className="font-semibold tabular-nums mt-0.5">{byNature.cross_elective} 分</div>
           </div>
           <div className="bg-white/8 rounded-lg px-2 py-1.5">
             <div className="flex items-center gap-1 text-sky-200">
               <span className="w-2 h-2 rounded-full bg-sky-400" />
               <span>公共/体育</span>
             </div>
-            <div className="font-semibold tabular-nums mt-0.5">
-              {creditSummary.byNature?.public_required ?? 0} 分
-            </div>
+            <div className="font-semibold tabular-nums mt-0.5">{byNature.public_required} 分</div>
           </div>
         </div>
 
-        {/* 跨选归属拆解：清晰区分 主修推荐 vs 方案内跨选 vs 跨专业跨选 */}
         <div className="flex items-center justify-between gap-1.5 text-[10.5px] pt-1.5 border-t border-white/10 text-blue-100/90 flex-wrap">
           <span className="tabular-nums">
-            主修推荐 <strong className="text-white">{creditSummary.byPool.TJKC}</strong>
+            主修推荐 <strong className="text-white">{byPool.TJKC}</strong>
           </span>
           <span className="text-white/30">|</span>
           <span className="tabular-nums text-emerald-300">
-            方案内跨选 <strong>{creditSummary.byPool.FANKC}</strong>
+            方案内跨选 <strong>{byPool.FANKC}</strong>
           </span>
           <span className="text-white/30">|</span>
           <span className="tabular-nums text-amber-300">
-            跨专业跨选 <strong>{creditSummary.byPool.FAWKC}</strong>
+            跨专业跨选 <strong>{byPool.FAWKC}</strong>
           </span>
           <span className="text-white/30">|</span>
           <span className="tabular-nums text-violet-200">
-            通识 <strong>{creditSummary.byPool.XGXK}</strong>
+            通识 <strong>{byPool.XGXK}</strong>
           </span>
         </div>
       </div>
 
-      {/* 完整专业培养方案（大一~大四）与跨学年方案内跨选入口 */}
       {(programPlan || isLiveConnected) && (
         <div className="p-3 rounded-xl bg-emerald-50/80 border border-emerald-200/90 space-y-2">
           <div className="flex items-start justify-between gap-2">
@@ -456,11 +426,11 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
             {onSyncTrainingPlan && (
               <button
                 type="button"
-                disabled={syncingProgramPlan}
+                disabled={isSyncingProgramPlan}
                 onClick={() => void onSyncTrainingPlan()}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-emerald-100/70 text-emerald-800 border border-emerald-300 text-[11px] font-semibold shrink-0 cursor-pointer transition disabled:opacity-60"
               >
-                {syncingProgramPlan ? (
+                {isSyncingProgramPlan ? (
                   <Loader2 className="w-3 h-3 animate-spin" />
                 ) : (
                   <RefreshCw className="w-3 h-3" />
@@ -487,14 +457,13 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
         </div>
       )}
 
-      {/* 一键根据必排清单智能排课 */}
       <div className="flex items-center justify-between gap-2">
         <button
           onClick={() =>
             onAutoScheduleFromPlan(
               requiredEntries
-                .filter((e) => (classByKey.get(e.courseKey)?.length ?? 0) > 0)
-                .map((e) => e.courseKey),
+                .filter((entry) => (classesByCourseKey.get(entry.courseKey)?.length ?? 0) > 0)
+                .map((entry) => entry.courseKey),
             )
           }
           className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition cursor-pointer"
@@ -504,7 +473,7 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
         </button>
 
         <button
-          onClick={() => setAdding((v) => !v)}
+          onClick={() => setIsAddingTarget((prev) => !prev)}
           className="inline-flex items-center gap-1 py-2 px-2.5 rounded-lg text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 transition cursor-pointer"
         >
           <Plus className="w-3.5 h-3.5" />
@@ -512,19 +481,19 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
         </button>
       </div>
 
-      {adding && (
+      {isAddingTarget && (
         <div className="p-3 rounded-xl bg-white border border-blue-200 shadow-xs space-y-2">
           <div className="text-xs font-semibold text-slate-800">添加个人计划目标课程</div>
           <input
-            value={newName}
-            onChange={(e) => setNewName(e.target.value)}
+            value={draftCourseName}
+            onChange={(e) => setDraftCourseName(e.target.value)}
             placeholder="例如：概率论与数理统计 / 量化金融"
             className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg outline-none focus:border-blue-400"
           />
           <div className="grid grid-cols-2 gap-2">
             <select
-              value={newCategory}
-              onChange={(e) => setNewCategory(e.target.value as CoursePoolType)}
+              value={draftCategory}
+              onChange={(e) => setDraftCategory(e.target.value as CoursePoolType)}
               className="px-2 py-1.5 text-xs border border-slate-200 rounded-lg bg-white outline-none"
             >
               <option value="TJKC">主修推荐</option>
@@ -534,8 +503,8 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
               <option value="TYKC">体育专项</option>
             </select>
             <select
-              value={newNature}
-              onChange={(e) => setNewNature(e.target.value as CourseNature)}
+              value={draftNature}
+              onChange={(e) => setDraftNature(e.target.value as CourseNature)}
               className="px-2 py-1.5 text-xs border border-slate-200 rounded-lg bg-white outline-none"
             >
               <option value="major_required">专业必修</option>
@@ -552,8 +521,8 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
               step="0.5"
               min="0.5"
               max="10"
-              value={newCredit}
-              onChange={(e) => setNewCredit(e.target.value)}
+              value={draftCredit}
+              onChange={(e) => setDraftCredit(e.target.value)}
               className="w-20 px-2 py-1.5 text-xs border border-slate-200 rounded-lg outline-none tabular-nums"
               placeholder="学分"
             />
@@ -568,7 +537,6 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
         </div>
       )}
 
-      {/* 必排培养计划列表 */}
       <div className="space-y-1.5">
         <div className="flex items-center justify-between px-1">
           <span className="text-xs font-bold text-slate-700">
@@ -583,7 +551,6 @@ export const TrainingPlanPanel = memo(function TrainingPlanPanel({
         )}
       </div>
 
-      {/* 选修与跨选意向列表 */}
       <div className="space-y-1.5 pt-1">
         <div className="flex items-center justify-between px-1">
           <span className="text-xs font-bold text-slate-700">

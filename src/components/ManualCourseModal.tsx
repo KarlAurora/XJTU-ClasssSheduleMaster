@@ -1,81 +1,73 @@
 import { useState } from 'react';
-import { Plus, Trash2, X } from 'lucide-react';
-import type { CampusInfo, CourseClass, CourseNature, CoursePoolType } from '@shared/types';
-import { COURSE_NATURE_META } from '@shared/types';
+import { X } from 'lucide-react';
+import { XJTU_CAMPUSES } from '@shared/constants';
 import {
-  DAY_LABELS,
-  formatLocationsSummary,
-  formatSessionsSummary,
-  formatWeeks,
-  parseWeekString,
-} from '@shared/scheduleParser';
+  COURSE_NATURE_META,
+  type CampusInfo,
+  type CourseClass,
+  type CourseNature,
+  type CoursePoolType,
+} from '@shared/types';
+import { formatLocationsSummary, formatSessionsSummary } from '@shared/scheduleParser';
+import {
+  buildSessionsFromDrafts,
+  SessionSlotsEditor,
+  type SessionSlotDraft,
+} from './shared/SessionSlotsEditor';
+
+const DEFAULT_MANUAL_CREDIT = '2.0';
+const INITIAL_MANUAL_SLOT: SessionSlotDraft = {
+  dayOfWeek: 1,
+  startPeriod: 3,
+  endPeriod: 4,
+  weekInput: '1-16周',
+  location: '中2-1200',
+};
+const NEW_MANUAL_SLOT: SessionSlotDraft = {
+  dayOfWeek: 3,
+  startPeriod: 3,
+  endPeriod: 4,
+  weekInput: '1-16周',
+  location: '',
+};
 
 interface ManualCourseModalProps {
-  open: boolean;
   campuses: CampusInfo[];
   onClose: () => void;
-  onAddManualCourse: (cls: CourseClass, addToPlan: boolean) => void;
-}
-
-interface SessionDraft {
-  dayOfWeek: number;
-  startPeriod: number;
-  endPeriod: number;
-  weekInput: string;
-  location: string;
+  onAddManualCourse: (cls: CourseClass, shouldAddToPlan: boolean) => void;
 }
 
 export function ManualCourseModal({
-  open,
   campuses,
   onClose,
   onAddManualCourse,
 }: ManualCourseModalProps) {
+  const availableCampuses = campuses.length > 0 ? campuses : XJTU_CAMPUSES;
   const [courseName, setCourseName] = useState('');
   const [courseNumber, setCourseNumber] = useState('');
   const [teacherName, setTeacherName] = useState('');
-  const [credit, setCredit] = useState('2.0');
+  const [credit, setCredit] = useState(DEFAULT_MANUAL_CREDIT);
   const [classType, setClassType] = useState<CoursePoolType>('MANUAL');
   const [courseNature, setCourseNature] = useState<CourseNature>('cross_elective');
-  const [campus, setCampus] = useState(campuses[0]?.code || '1');
-  const [addToPlan, setAddToPlan] = useState(true);
-  const [sessions, setSessions] = useState<SessionDraft[]>([
-    { dayOfWeek: 1, startPeriod: 3, endPeriod: 4, weekInput: '1-16周', location: '中2-1200' },
-  ]);
-
-  if (!open) return null;
-
-  const updateSession = (idx: number, patch: Partial<SessionDraft>) => {
-    setSessions((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
-  };
+  const [campusCode, setCampusCode] = useState(availableCampuses[0]?.code || '1');
+  const [shouldAddToPlan, setShouldAddToPlan] = useState(true);
+  const [slotDrafts, setSlotDrafts] = useState<SessionSlotDraft[]>([INITIAL_MANUAL_SLOT]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!courseName.trim()) return;
+    const trimmedName = courseName.trim();
+    if (!trimmedName) return;
 
-    const parsedSessions = sessions.map((s) => {
-      const weeks = parseWeekString(s.weekInput);
-      const startP = Math.max(1, Math.min(11, s.startPeriod));
-      const endP = Math.max(startP, Math.min(11, s.endPeriod));
-      return {
-        dayOfWeek: s.dayOfWeek,
-        startPeriod: startP,
-        endPeriod: endP,
-        weeks,
-        weekText: formatWeeks(weeks),
-        location: s.location.trim(),
-      };
-    });
-
-    const campusObj = campuses.find((c) => c.code === campus);
+    const parsedSessions = buildSessionsFromDrafts(slotDrafts);
+    const selectedCampus = availableCampuses.find((item) => item.code === campusCode);
     const id = `MANUAL-${Date.now()}`;
-    const num = courseNumber.trim() || id;
+    const trimmedNumber = courseNumber.trim();
 
-    const cls: CourseClass = {
+    const manualCourse: CourseClass = {
       teachingClassId: id,
-      courseNumber: courseNumber.trim(),
-      courseKey: `${num}::${classType}`,
-      courseName: courseName.trim(),
+      courseNumber: trimmedNumber,
+      courseKey: `${trimmedNumber || id}::${classType}`,
+      courseName: trimmedName,
       teacherName: teacherName.trim() || '自定义教师',
       credit: Number(credit) || 2,
       classType,
@@ -84,17 +76,14 @@ export function ManualCourseModal({
       courseNatureSource: 'manual',
       rawNatureLabel: COURSE_NATURE_META[courseNature].label,
       dataSource: 'manual',
-      campus,
-      campusName: campusObj?.name || '兴庆校区',
+      campus: campusCode,
+      campusName: selectedCampus?.name || '兴庆校区',
       teachingPlace: formatLocationsSummary(parsedSessions),
       classTime: formatSessionsSummary(parsedSessions),
       sessions: parsedSessions,
     };
 
-    onAddManualCourse(cls, addToPlan);
-    setCourseName('');
-    setCourseNumber('');
-    setTeacherName('');
+    onAddManualCourse(manualCourse, shouldAddToPlan);
     onClose();
   };
 
@@ -191,20 +180,13 @@ export function ManualCourseModal({
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">校区</label>
               <select
-                value={campus}
-                onChange={(e) => setCampus(e.target.value)}
+                value={campusCode}
+                onChange={(e) => setCampusCode(e.target.value)}
                 className="w-full px-2 py-2 text-xs border border-slate-200 rounded-lg bg-white outline-none"
               >
-                {(campuses.length > 0
-                  ? campuses
-                  : [
-                      { code: '1', name: '兴庆校区' },
-                      { code: '2', name: '雁塔校区' },
-                      { code: '3', name: '创新港校区' },
-                    ]
-                ).map((c) => (
-                  <option key={c.code} value={c.code}>
-                    {c.name}
+                {availableCampuses.map((campus) => (
+                  <option key={campus.code} value={campus.code}>
+                    {campus.name}
                   </option>
                 ))}
               </select>
@@ -212,7 +194,9 @@ export function ManualCourseModal({
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">课程号（选填，同课程号自动归为平行班）</label>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              课程号（选填，同课程号自动归为平行班）
+            </label>
             <input
               value={courseNumber}
               onChange={(e) => setCourseNumber(e.target.value)}
@@ -221,120 +205,19 @@ export function ManualCourseModal({
             />
           </div>
 
-          {/* 上课时间段列表 */}
-          <div className="space-y-2 pt-1">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-slate-700">上课时间安排</span>
-              <button
-                type="button"
-                onClick={() =>
-                  setSessions((prev) => [
-                    ...prev,
-                    {
-                      dayOfWeek: 3,
-                      startPeriod: 3,
-                      endPeriod: 4,
-                      weekInput: '1-16周',
-                      location: '',
-                    },
-                  ])
-                }
-                className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>添加时间段</span>
-              </button>
-            </div>
-
-            {sessions.map((s, idx) => {
-              const previewWeeks = formatWeeks(parseWeekString(s.weekInput));
-              return (
-                <div
-                  key={idx}
-                  className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2"
-                >
-                  <div className="grid grid-cols-12 gap-2 items-center">
-                    <select
-                      value={s.dayOfWeek}
-                      onChange={(e) => updateSession(idx, { dayOfWeek: Number(e.target.value) })}
-                      className="col-span-3 px-2 py-1.5 text-xs bg-white border border-slate-200 rounded-lg outline-none"
-                    >
-                      {DAY_LABELS.map((label, dIdx) => (
-                        <option key={dIdx} value={dIdx + 1}>
-                          {label}
-                        </option>
-                      ))}
-                    </select>
-
-                    <div className="col-span-5 flex items-center gap-1 text-xs">
-                      <span className="text-slate-500">第</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={11}
-                        value={s.startPeriod}
-                        onChange={(e) =>
-                          updateSession(idx, { startPeriod: Number(e.target.value) })
-                        }
-                        className="w-12 px-1.5 py-1.5 text-center bg-white border border-slate-200 rounded-lg tabular-nums"
-                      />
-                      <span className="text-slate-500">-</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={11}
-                        value={s.endPeriod}
-                        onChange={(e) =>
-                          updateSession(idx, { endPeriod: Number(e.target.value) })
-                        }
-                        className="w-12 px-1.5 py-1.5 text-center bg-white border border-slate-200 rounded-lg tabular-nums"
-                      />
-                      <span className="text-slate-500">节</span>
-                    </div>
-
-                    <input
-                      value={s.weekInput}
-                      onChange={(e) => updateSession(idx, { weekInput: e.target.value })}
-                      placeholder="1-16周(单)"
-                      className="col-span-3 px-2 py-1.5 text-xs bg-white border border-slate-200 rounded-lg outline-none"
-                    />
-
-                    <div className="col-span-1 flex justify-end">
-                      {sessions.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSessions((prev) => prev.filter((_, i) => i !== idx))
-                          }
-                          className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2">
-                    <input
-                      value={s.location}
-                      onChange={(e) => updateSession(idx, { location: e.target.value })}
-                      placeholder="上课教室（如 主楼B-103）"
-                      className="flex-1 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg outline-none"
-                    />
-                    <span className="text-[11px] text-blue-700 bg-blue-50 px-2 py-1 rounded-md shrink-0">
-                      解析：{previewWeeks}
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+          <SessionSlotsEditor
+            slots={slotDrafts}
+            onChange={setSlotDrafts}
+            title="上课时间安排"
+            addButtonLabel="添加时间段"
+            defaultNewSlot={() => ({ ...NEW_MANUAL_SLOT })}
+          />
 
           <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-1">
             <input
               type="checkbox"
-              checked={addToPlan}
-              onChange={(e) => setAddToPlan(e.target.checked)}
+              checked={shouldAddToPlan}
+              onChange={(e) => setShouldAddToPlan(e.target.checked)}
               className="rounded border-slate-300 text-blue-600"
             />
             <span>添加后立即排入当前模拟课表</span>

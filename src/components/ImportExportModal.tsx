@@ -1,4 +1,3 @@
-import { extractBatchTermCodes } from '@shared/termCode';
 import { useRef, useState } from 'react';
 import {
   Calendar,
@@ -20,22 +19,23 @@ import type {
 } from '@shared/types';
 import {
   exportToCourseGeniusConfig,
-  isCourseGeniusExportable,
   exportToICS,
+  isCourseGeniusExportable,
   sanitizeFilename,
   sanitizeSnapshotForSharing,
   validateCatalogSnapshot,
 } from '@shared/exporters';
+import { extractBatchTermCodes } from '@shared/termCode';
+import { downloadTextFile } from '../lib/download';
 import {
   sanitizeWorkspaceData,
   sanitizeWorkspaceForSharing,
   type PersistedWorkspace,
 } from '../lib/storage';
 
-const MAX_IMPORT_FILE_BYTES = 20 * 1024 * 1024; // 20 MB 安全上限
+const MAX_IMPORT_FILE_BYTES = 20 * 1024 * 1024;
 
 interface ImportExportModalProps {
-  open: boolean;
   workspace: PersistedWorkspace;
   activePlan: SchedulePlan;
   activeClasses: CourseClass[];
@@ -49,19 +49,14 @@ interface ImportExportModalProps {
   onResetToDemo: () => void;
 }
 
-function downloadTextFile(filename: string, content: string, mime = 'application/json') {
-  const blob = new Blob([content], { type: `${mime};charset=utf-8` });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  // 延迟释放 Object URL，避免 Safari / Firefox 或大体积存档尚未开始读取 Blob 时提前失效
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+async function readJsonFileSafely(file: File): Promise<unknown> {
+  if (file.size > MAX_IMPORT_FILE_BYTES) {
+    throw new Error('导入文件过大（超过 20MB 安全限制）');
+  }
+  return JSON.parse(await file.text());
 }
 
 export function ImportExportModal({
-  open,
   workspace,
   activePlan,
   activeClasses,
@@ -75,85 +70,89 @@ export function ImportExportModal({
   onResetToDemo,
 }: ImportExportModalProps) {
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [anonymizeSnapshot, setAnonymizeSnapshot] = useState(true);
-  const [anonymizeWorkspace, setAnonymizeWorkspace] = useState(false);
+  const [shouldAnonymizeSnapshot, setShouldAnonymizeSnapshot] = useState(true);
+  const [shouldAnonymizeWorkspace, setShouldAnonymizeWorkspace] = useState(false);
   const snapshotInputRef = useRef<HTMLInputElement>(null);
   const mergeCrossInputRef = useRef<HTMLInputElement>(null);
   const workspaceInputRef = useRef<HTMLInputElement>(null);
 
-  if (!open) return null;
-
   const preselectedClasses = workspace.catalog.selectedIds
     .map((id) => courseMap.get(id))
-    .filter((c): c is CourseClass => Boolean(c));
+    .filter((course): course is CourseClass => Boolean(course));
 
   const handleExportICS = () => {
-    const ics = exportToICS(
+    const icsContent = exportToICS(
       activePlan.name,
       activeClasses,
       workspace.termStartMonday,
       workspace.season as SeasonSchedule,
     );
-    const fname = `${sanitizeFilename(activePlan.name, 'schedule')}.ics`;
-    downloadTextFile(fname, ics, 'text/calendar');
-    setFeedback({ type: 'ok', text: `已导出「${fname}」，可直接导入系统日历或 WakeUp 课程表` });
+    const filename = `${sanitizeFilename(activePlan.name, 'schedule')}.ics`;
+    downloadTextFile(filename, icsContent, 'text/calendar');
+    setFeedback({
+      type: 'ok',
+      text: `已导出「${filename}」，可直接导入系统日历或 WakeUp 课程表`,
+    });
   };
 
   const handleExportCourseGenius = () => {
     const demoCatalogIds =
       workspace.catalog.source === 'demo'
-        ? new Set(workspace.catalog.courses.map((c) => c.teachingClassId))
+        ? new Set(workspace.catalog.courses.map((course) => course.teachingClassId))
         : null;
     const exportMap = demoCatalogIds
       ? new Map([...courseMap].filter(([id]) => !demoCatalogIds.has(id)))
       : courseMap;
-    const skipped = activePlan.selections.filter((sel) => {
-      const cls = exportMap.get(sel.teachingClassId);
-      return !cls || !isCourseGeniusExportable(cls);
+    const skippedCount = activePlan.selections.filter((sel) => {
+      const course = exportMap.get(sel.teachingClassId);
+      return !course || !isCourseGeniusExportable(course);
     }).length;
-    let cfg;
+
+    let config;
     try {
-      cfg = exportToCourseGeniusConfig(
+      config = exportToCourseGeniusConfig(
         activePlan.selections,
         exportMap,
-        preselectedClasses.filter((c) => exportMap.has(c.teachingClassId)),
+        preselectedClasses.filter((course) => exportMap.has(course.teachingClassId)),
       );
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : '无法导出选课配置' });
       return;
     }
-    if (cfg.course.length === 0) {
+
+    if (config.course.length === 0) {
       setFeedback({
         type: 'err',
-        text: skipped
-          ? `当前方案没有可导出的真实待选教学班（已跳过 ${skipped} 个自建、演示或缺少真实教学班号的课程）`
+        text: skippedCount
+          ? `当前方案没有可导出的真实待选教学班（已跳过 ${skippedCount} 个自建、演示或缺少真实教学班号的课程）`
           : '当前方案没有需要新增抢选的教学班（已有课程均为系统预置/已选或方案为空）',
       });
       return;
     }
-    downloadTextFile('config.json', JSON.stringify(cfg, null, 2));
+
+    downloadTextFile('config.json', JSON.stringify(config, null, 2));
     setFeedback({
       type: 'ok',
-      text: `已导出 ${cfg.course.length} 个待选教学班${skipped ? `，跳过 ${skipped} 个自建或演示课程` : ''}`,
+      text: `已导出 ${config.course.length} 个待选教学班${skippedCount ? `，跳过 ${skippedCount} 个自建或演示课程` : ''}`,
     });
   };
 
   const handleExportSnapshot = () => {
-    const payload = anonymizeSnapshot
+    const payload = shouldAnonymizeSnapshot
       ? sanitizeSnapshotForSharing(workspace.catalog)
       : workspace.catalog;
-    const fname = `xjtu-catalog-${sanitizeFilename(workspace.catalog.batchCode || 'snapshot')}.json`;
-    downloadTextFile(fname, JSON.stringify(payload, null, 2));
+    const filename = `xjtu-catalog-${sanitizeFilename(workspace.catalog.batchCode || 'snapshot')}.json`;
+    downloadTextFile(filename, JSON.stringify(payload, null, 2));
     setFeedback({
       type: 'ok',
-      text: anonymizeSnapshot
+      text: shouldAnonymizeSnapshot
         ? `已脱敏导出离线课程池快照（共 ${payload.courses.length} 个教学班，已隐藏学号与个人已选）`
         : `已导出离线课程池快照（共 ${payload.courses.length} 个教学班）`,
     });
   };
 
   const handleExportWorkspace = () => {
-    const payload: PersistedWorkspace = anonymizeWorkspace
+    const payload: PersistedWorkspace = shouldAnonymizeWorkspace
       ? sanitizeWorkspaceForSharing(workspace)
       : workspace;
     downloadTextFile(
@@ -162,18 +161,10 @@ export function ImportExportModal({
     );
     setFeedback({
       type: 'ok',
-      text: anonymizeWorkspace
+      text: shouldAnonymizeWorkspace
         ? '已脱敏导出完整工作区存档（已隐藏学号、培养方案年级/模块及本班指纹，保留全部多套方案与培养计划）'
         : '已导出完整工作区存档（含所有多套模拟方案、跨选候选与培养计划）',
     });
-  };
-
-  const readJsonFileSafely = async (file: File): Promise<unknown> => {
-    if (file.size > MAX_IMPORT_FILE_BYTES) {
-      throw new Error('导入文件过大（超过 20MB 安全限制）');
-    }
-    const text = await file.text();
-    return JSON.parse(text);
   };
 
   const handleReadSnapshot = async (
@@ -187,11 +178,24 @@ export function ImportExportModal({
       const snapshot = validateCatalogSnapshot(parsed);
       if (mode === 'merge-cross') {
         const current = workspace.catalog;
-        const currentTerms = extractBatchTermCodes(current.batchName || current.termLabel, current.batchCode || '');
-        const incomingTerms = extractBatchTermCodes(snapshot.batchName || snapshot.termLabel, snapshot.batchCode || '');
-        if (currentTerms.length && incomingTerms.length &&
-          !currentTerms.some((term) => incomingTerms.includes(term)) &&
-          !window.confirm(`当前方案为 ${currentTerms[0]}，此快照为 ${incomingTerms[0]}。仍然合并课程吗？`)) {
+        const currentTerms = extractBatchTermCodes(
+          current.batchName || current.termLabel,
+          current.batchCode || '',
+        );
+        const incomingTerms = extractBatchTermCodes(
+          snapshot.batchName || snapshot.termLabel,
+          snapshot.batchCode || '',
+        );
+        const hasDifferentTerms =
+          currentTerms.length > 0 &&
+          incomingTerms.length > 0 &&
+          !currentTerms.some((term) => incomingTerms.includes(term));
+        if (
+          hasDifferentTerms &&
+          !window.confirm(
+            `当前方案为 ${currentTerms[0]}，此快照为 ${incomingTerms[0]}。仍然合并课程吗？`,
+          )
+        ) {
           return;
         }
         onMergeCrossSnapshot(snapshot);
@@ -207,10 +211,7 @@ export function ImportExportModal({
         });
       }
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : '导入快照失败',
-      });
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : '导入快照失败' });
     } finally {
       e.target.value = '';
     }
@@ -221,14 +222,14 @@ export function ImportExportModal({
     if (!file) return;
     try {
       const parsed = await readJsonFileSafely(file);
-      const safeWs = sanitizeWorkspaceData(parsed);
-      onImportWorkspace(safeWs);
-      setFeedback({ type: 'ok', text: `成功恢复工作区备份（包含 ${safeWs.plans.length} 套方案）` });
-    } catch (err) {
+      const safeWorkspace = sanitizeWorkspaceData(parsed);
+      onImportWorkspace(safeWorkspace);
       setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : '导入工作区备份失败',
+        type: 'ok',
+        text: `成功恢复工作区备份（包含 ${safeWorkspace.plans.length} 套方案）`,
       });
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : '导入工作区备份失败' });
     } finally {
       e.target.value = '';
     }
@@ -271,7 +272,6 @@ export function ImportExportModal({
             </div>
           )}
 
-          {/* 课表导出 */}
           <div className="space-y-2">
             <div className="text-xs font-bold text-slate-700">当前方案导出（{activePlan.name}）</div>
             <div className="grid sm:grid-cols-2 gap-2.5">
@@ -302,7 +302,6 @@ export function ImportExportModal({
               </button>
             </div>
 
-            {/* ICS 日历导出（带开学周一配置） */}
             <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60 flex items-center justify-between gap-3 flex-wrap">
               <div>
                 <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
@@ -328,7 +327,6 @@ export function ImportExportModal({
             </div>
           </div>
 
-          {/* 离线课程快照与跨专业拼课合并 */}
           <div className="space-y-2 pt-2 border-t border-slate-100">
             <div className="text-xs font-bold text-slate-700">离线课程池快照 & 跨专业快照拼课</div>
             <div className="grid sm:grid-cols-2 gap-2.5">
@@ -343,8 +341,8 @@ export function ImportExportModal({
                 <label className="flex items-center gap-1.5 text-[11px] text-emerald-800 bg-emerald-50/70 px-2 py-1 rounded-md border border-emerald-200/70 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={anonymizeSnapshot}
-                    onChange={(e) => setAnonymizeSnapshot(e.target.checked)}
+                    checked={shouldAnonymizeSnapshot}
+                    onChange={(e) => setShouldAnonymizeSnapshot(e.target.checked)}
                     className="rounded border-emerald-300 text-emerald-600"
                   />
                   <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
@@ -403,8 +401,8 @@ export function ImportExportModal({
                   <label className="flex items-center gap-1.5 text-[11px] text-slate-700 bg-slate-50 px-2 py-1 rounded-md border border-slate-200/80 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={anonymizeWorkspace}
-                      onChange={(e) => setAnonymizeWorkspace(e.target.checked)}
+                      checked={shouldAnonymizeWorkspace}
+                      onChange={(e) => setShouldAnonymizeWorkspace(e.target.checked)}
                       className="rounded border-slate-300 text-blue-600"
                     />
                     <ShieldCheck className="w-3.5 h-3.5 text-slate-500 shrink-0" />
@@ -438,7 +436,6 @@ export function ImportExportModal({
             </div>
           </div>
 
-          {/* 恢复演示数据 */}
           <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
             <span className="text-xs text-slate-500">需要重新体验默认示例数据？</span>
             <button

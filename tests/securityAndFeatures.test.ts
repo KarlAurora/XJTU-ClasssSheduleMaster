@@ -19,7 +19,9 @@ import {
   validateCatalogSnapshot,
 } from '../shared/exporters';
 import { parseTeachingPlaceString } from '../shared/scheduleParser';
-import { createDemoSnapshot, deriveTrainingPlanFromCatalog } from '../shared/demoData';
+import { createDemoSnapshot } from '../shared/demoData';
+import { deriveTrainingPlanFromCatalog } from '../shared/programPlan';
+import { inferTermCodeFromBatch } from '../shared/termCode';
 import {
   createDefaultWorkspace,
   hasIndexedDbCatalogHint,
@@ -28,15 +30,14 @@ import {
   type WorkspaceSaveRefs,
 } from '../src/lib/storage';
 import { encryptCasPassword } from '../server/auth/crypto';
-import { normalizeXkfwRecords } from '../server/course/xkfwClient';
+import { normalizeXkfwRecords } from '../server/course/xkfwNormalizer';
+import { JwxtSchoolCourseClient } from '../server/course/jwxtClient';
 import {
   buildJwxtQuerySetting,
-  inferTermCodeFromBatch,
-  JwxtSchoolCourseClient,
   mapCampusToJwxtCode,
-  mergeXkfwAndJwxtCourses,
   normalizeJwxtSchoolCourseRows,
-} from '../server/course/jwxtClient';
+} from '../server/course/jwxtNormalizer';
+import { mergeXkfwAndJwxtCourses } from '../server/course/catalogMerger';
 import { XjtuCasSession } from '../server/auth/casClient';
 import { CookieJar } from '../server/http/cookieJar';
 import {
@@ -1396,7 +1397,7 @@ describe('Security hardening checks', () => {
       expect(crossSite.status).toBe(403);
 
       // 4) 非 /api/health 的 GET 与 POST 缺少自定义客户端头均被拒绝
-      const getNoHeader = await rawRequest('GET', '/api/xkfw/courses/selected');
+      const getNoHeader = await rawRequest('GET', '/api/xkfw/batches');
       expect(getNoHeader.status).toBe(403);
 
       const noCsrf = await rawRequest(

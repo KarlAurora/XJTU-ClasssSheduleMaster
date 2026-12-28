@@ -1,14 +1,84 @@
 import type { CourseClass, TermOption } from './types.js';
+import { asTrimmedString } from './valueParsers.js';
 
 const TERM_CODE_REGEX = /^(20\d{2})-(20\d{2})-([1234])$/;
+const EMBEDDED_TERM_CODE_REGEX = /(\d{4})\s*[-—–]\s*(\d{4})\s*[-—–]\s*([123])/;
+const EMBEDDED_YEAR_PAIR_REGEX = /(\d{4})\s*[-—–]\s*(\d{4})/;
+const FULL_BATCH_TERM_REGEX =
+  /(20\d{2})\s*[-–—~～]\s*(20\d{2}).*?(?:第?([一二三四1234])学期|[-–—]([1234])|[（(]\s*([一二三四1234秋春夏上下])\s*[)）]|([秋春夏])季?(?:小学期|学期|选课|预选|正选|补选|$)|([上下])学期|小学期|暑期)/;
+const SINGLE_YEAR_BATCH_REGEX =
+  /(20\d{2})\s*年?\s*(?:([秋春夏])季?|([上下])学期|小学期|暑期)/;
+const COMPACT_BATCH_CODE_REGEX = /(20\d{2})(20\d{2})([1234])/;
+const DASHED_BATCH_CODE_REGEX = /(20\d{2})-(20\d{2})-([1234])/;
+const COMPACT_COURSE_TERM_REGEX = /^(20\d{2})(20\d{2})([123])/;
+const DASHED_COURSE_TERM_REGEX = /(20\d{2})-(20\d{2})-([123])/;
 
-function isValidTermCode(code: string): boolean {
-  const m = code.match(TERM_CODE_REGEX);
-  if (!m) return false;
-  return Number(m[2]) === Number(m[1]) + 1;
+const SEMESTER_TOKEN_MAP: Record<string, string> = {
+  一: '1',
+  二: '2',
+  三: '3',
+  四: '4',
+  秋: '1',
+  春: '2',
+  夏: '3',
+  上: '1',
+  下: '2',
+};
+
+export interface ParsedTermInfo {
+  startYear: number;
+  endYear: number;
+  /** 1 = 秋(第一学期), 2 = 春(第二学期), 3 = 小学期/暑期 */
+  termIndex: number;
+  termCode: string;
 }
 
-/** 从选课轮次名称或批次号提取明确的选课对应学期，不使用当前学期作为猜测。 */
+function isValidTermCode(code: string): boolean {
+  const match = code.match(TERM_CODE_REGEX);
+  return Boolean(match && Number(match[2]) === Number(match[1]) + 1);
+}
+
+/**
+ * 解析字符串中的标准学年学期结构（如 "2025-2026-2" 或 "2025-2026学年第二学期"）。
+ */
+export function parseTermCodeParts(raw?: string): ParsedTermInfo | null {
+  const text = asTrimmedString(raw);
+  if (!text) return null;
+
+  const explicitMatch = text.match(EMBEDDED_TERM_CODE_REGEX);
+  if (explicitMatch) {
+    const startYear = Number(explicitMatch[1]);
+    const endYear = Number(explicitMatch[2]);
+    const termIndex = Number(explicitMatch[3]);
+    if (Number.isInteger(startYear) && endYear === startYear + 1) {
+      return {
+        startYear,
+        endYear,
+        termIndex,
+        termCode: `${startYear}-${endYear}-${termIndex}`,
+      };
+    }
+  }
+
+  const yearMatch = text.match(EMBEDDED_YEAR_PAIR_REGEX);
+  if (!yearMatch) return null;
+  const startYear = Number(yearMatch[1]);
+  const endYear = Number(yearMatch[2]);
+  if (endYear !== startYear + 1) return null;
+
+  let termIndex = 0;
+  if (/第?一学期|秋季|上学期|\b1\b/.test(text)) termIndex = 1;
+  else if (/第?二学期|春季|下学期|\b2\b/.test(text)) termIndex = 2;
+  else if (/第?三学期|小学期|暑期|\b3\b/.test(text)) termIndex = 3;
+
+  return termIndex > 0
+    ? { startYear, endYear, termIndex, termCode: `${startYear}-${endYear}-${termIndex}` }
+    : null;
+}
+
+/**
+ * 从选课轮次名称或批次号提取明确的选课对应学年学期，不使用当前学期作为猜测。
+ */
 export function extractBatchTermCodes(batchName: string, batchCode: string): string[] {
   const candidates: string[] = [];
   const pushUnique = (code: string) => {
@@ -17,114 +87,97 @@ export function extractBatchTermCodes(batchName: string, batchCode: string): str
     }
   };
 
-  const name = (batchName || '').trim();
-  const code = (batchCode || '').trim();
+  const name = asTrimmedString(batchName);
+  const code = asTrimmedString(batchCode);
 
-  // 1) 从名称提取显式学年区间，如 "2025-2026学年第二学期"、"2025-2026春季选课"、"2025-2026(2)"、"2025-2026下学期"、"2026-2027-1"
-  const mFull = name.match(
-    /(20\d{2})\s*[-–—~～]\s*(20\d{2}).*?(?:第?([一二三四1234])学期|[-–—]([1234])|[（(]\s*([一二三四1234秋春夏上下])\s*[)）]|([秋春夏])季?(?:小学期|学期|选课|预选|正选|补选|$)|([上下])学期|小学期|暑期)/,
-  );
-  if (mFull) {
-    const semMap: Record<string, string> = {
-      一: '1',
-      二: '2',
-      三: '3',
-      四: '4',
-      秋: '1',
-      春: '2',
-      夏: '3',
-      上: '1',
-      下: '2',
-    };
+  const fullMatch = name.match(FULL_BATCH_TERM_REGEX);
+  if (fullMatch) {
     const rawSem =
-      mFull[3] ||
-      mFull[4] ||
-      mFull[5] ||
-      mFull[6] ||
-      mFull[7] ||
-      (mFull[0].includes('小学期') || mFull[0].includes('暑期') ? '3' : '');
-    const sem = semMap[rawSem] || rawSem;
-    if (sem) pushUnique(`${mFull[1]}-${mFull[2]}-${sem}`);
+      fullMatch[3] ||
+      fullMatch[4] ||
+      fullMatch[5] ||
+      fullMatch[6] ||
+      fullMatch[7] ||
+      (fullMatch[0].includes('小学期') || fullMatch[0].includes('暑期') ? '3' : '');
+    const sem = SEMESTER_TOKEN_MAP[rawSem] || rawSem;
+    if (sem) pushUnique(`${fullMatch[1]}-${fullMatch[2]}-${sem}`);
   } else if (name) {
-    // 1b) 兼容单年份表述，如 "2026年春季选课" / "2026春本科生选课" -> 2025-2026-2，"2026秋选课" -> 2026-2027-1
-    const mSingle = name.match(
-      /(20\d{2})\s*年?\s*(?:([秋春夏])季?|([上下])学期|小学期|暑期)/,
-    );
-    if (mSingle) {
-      const yr = Number(mSingle[1]);
-      const tok =
-        mSingle[2] ||
-        mSingle[3] ||
-        (mSingle[0].includes('小学期') || mSingle[0].includes('暑期') ? '夏' : '');
-      if (tok === '秋' || tok === '上') {
-        pushUnique(`${yr}-${yr + 1}-1`);
-      } else if (tok === '春' || tok === '下') {
-        pushUnique(`${yr - 1}-${yr}-2`);
-      } else if (tok === '夏') {
-        pushUnique(`${yr - 1}-${yr}-3`);
+    const singleYearMatch = name.match(SINGLE_YEAR_BATCH_REGEX);
+    if (singleYearMatch) {
+      const year = Number(singleYearMatch[1]);
+      const token =
+        singleYearMatch[2] ||
+        singleYearMatch[3] ||
+        (singleYearMatch[0].includes('小学期') || singleYearMatch[0].includes('暑期') ? '夏' : '');
+      if (token === '秋' || token === '上') {
+        pushUnique(`${year}-${year + 1}-1`);
+      } else if (token === '春' || token === '下') {
+        pushUnique(`${year - 1}-${year}-2`);
+      } else if (token === '夏') {
+        pushUnique(`${year - 1}-${year}-3`);
       }
     }
   }
 
-  // 2) 从批次号提取，如 "202520262..."、"JWXT-2025-2026-2"、"2025-2026-2"
-  const mCode = code.match(/(20\d{2})(20\d{2})([1234])/);
-  if (mCode) {
-    pushUnique(`${mCode[1]}-${mCode[2]}-${mCode[3]}`);
+  const compactMatch = code.match(COMPACT_BATCH_CODE_REGEX);
+  if (compactMatch) {
+    pushUnique(`${compactMatch[1]}-${compactMatch[2]}-${compactMatch[3]}`);
   }
-  const mDashCode = code.match(/(20\d{2})-(20\d{2})-([1234])/);
-  if (mDashCode) {
-    pushUnique(`${mDashCode[1]}-${mDashCode[2]}-${mDashCode[3]}`);
+  const dashedMatch = code.match(DASHED_BATCH_CODE_REGEX);
+  if (dashedMatch) {
+    pushUnique(`${dashedMatch[1]}-${dashedMatch[2]}-${dashedMatch[3]}`);
   }
   return candidates;
 }
 
+function tallyMostFrequentTerm(
+  list: ReadonlyArray<Pick<CourseClass, 'teachingClassId'>>,
+): string {
+  const counts = new Map<string, number>();
+  for (const course of list) {
+    const id = asTrimmedString(course.teachingClassId);
+    if (!id) continue;
+    const compact = id.match(COMPACT_COURSE_TERM_REGEX);
+    const dashed = compact ? null : id.match(DASHED_COURSE_TERM_REGEX);
+    const matched = compact ?? dashed;
+    if (!matched) continue;
+    const candidate = `${matched[1]}-${matched[2]}-${matched[3]}`;
+    if (isValidTermCode(candidate)) {
+      counts.set(candidate, (counts.get(candidate) ?? 0) + 1);
+    }
+  }
+
+  let bestTerm = '';
+  let bestCount = 0;
+  for (const [term, count] of counts.entries()) {
+    if (count > bestCount) {
+      bestTerm = term;
+      bestCount = count;
+    }
+  }
+  return bestTerm;
+}
+
 /**
  * 从教学班号前缀推导选课对应的目标学年学期（西交 xkfw/jwxt 教学班号通常以 "202520262..." 开头）。
- * 优先统计选课系统 (xkfw) 课程，确保选课轮次名不含年份或批次号为 UUID 时依然能准确识别目标选课学期。
+ * 优先统计选课系统 (xkfw) 课程，确保轮次名不含年份或批次号为 UUID 时依然能准确识别目标选课学期。
  */
 export function extractTermCodeFromCourses(
   courses?: ReadonlyArray<Pick<CourseClass, 'teachingClassId' | 'dataSource'>>,
 ): string {
   if (!courses || courses.length === 0) return '';
-
-  const tally = (list: ReadonlyArray<Pick<CourseClass, 'teachingClassId'>>): string => {
-    const counts = new Map<string, number>();
-    for (const c of list) {
-      const id = (c.teachingClassId || '').trim();
-      if (!id) continue;
-      let candidate = '';
-      const compact = id.match(/^(20\d{2})(20\d{2})([123])/);
-      if (compact) {
-        candidate = `${compact[1]}-${compact[2]}-${compact[3]}`;
-      } else {
-        const dashed = id.match(/(20\d{2})-(20\d{2})-([123])/);
-        if (dashed) {
-          candidate = `${dashed[1]}-${dashed[2]}-${dashed[3]}`;
-        }
-      }
-      if (candidate && isValidTermCode(candidate)) {
-        counts.set(candidate, (counts.get(candidate) ?? 0) + 1);
-      }
-    }
-    let best = '';
-    let bestCount = 0;
-    for (const [term, cnt] of counts.entries()) {
-      if (cnt > bestCount) {
-        best = term;
-        bestCount = cnt;
-      }
-    }
-    return best;
-  };
-
-  const xkfwOnly = courses.filter((c) => c.dataSource === 'xkfw');
-  if (xkfwOnly.length > 0) {
-    const hit = tally(xkfwOnly);
-    if (hit) return hit;
+  const xkfwCourses = courses.filter((course) => course.dataSource === 'xkfw');
+  if (xkfwCourses.length > 0) {
+    const xkfwTerm = tallyMostFrequentTerm(xkfwCourses);
+    if (xkfwTerm) return xkfwTerm;
   }
-  return tally(courses);
+  return tallyMostFrequentTerm(courses);
 }
 
+/**
+ * 根据选课轮次名称、批次号与已拉取教学班号匹配教务系统可用的学年学期代码。
+ * 若已知轮次目标学期但教务学期列表中尚未开放该学期，则返回空字符串而非误退回当前在读学期。
+ */
 export function inferTermCodeFromBatch(
   batchName: string,
   batchCode: string,
@@ -138,13 +191,13 @@ export function inferTermCodeFromBatch(
     candidates.push(fromCourses);
   }
 
-  const termCodeSet = new Set(terms.map((t) => t.code));
-  for (const c of candidates) {
-    if (termCodeSet.size === 0 || termCodeSet.has(c)) {
-      return c;
+  const availableTermCodes = new Set(terms.map((term) => term.code));
+  for (const candidate of candidates) {
+    if (availableTermCodes.size === 0 || availableTermCodes.has(candidate)) {
+      return candidate;
     }
   }
-  if (candidates.length) return ''; // 已知轮次学期未列出，不能误用当前学期
-  if (currentTerm) return currentTerm;
-  return terms[0]?.code || candidates[0] || '';
+
+  if (candidates.length > 0) return '';
+  return currentTerm || terms[0]?.code || '';
 }

@@ -6,16 +6,28 @@ import type {
   MajorProgramPlan,
   PlanScopeType,
   ProgramPlanCourse,
+  TrainingPlanEntry,
 } from './types.js';
-import { classifyCourseNature, resolveCourseNature } from './courseClassification.js';
-import { extractBatchTermCodes, extractTermCodeFromCourses } from './termCode.js';
+import {
+  classifyCourseNature,
+  collectInPlanPeCourseKeys,
+  formatPeGroupName,
+  resolveCourseNature,
+} from './courseClassification.js';
+import {
+  extractBatchTermCodes,
+  extractTermCodeFromCourses,
+  parseTermCodeParts,
+} from './termCode.js';
+import { asTrimmedString } from './valueParsers.js';
 
-export interface ParsedTermInfo {
-  startYear: number;
-  endYear: number;
-  termIndex: number; // 1 = 秋(第一学期), 2 = 春(第二学期), 3 = 小学期/暑期
-  termCode: string;
-}
+const MIN_GRADE_YEAR = 2000;
+const MAX_GRADE_YEAR = 2099;
+const MIN_STUDY_YEAR = 1;
+const MAX_STUDY_YEAR = 6;
+const MIN_PLAN_SEMESTER = 1;
+const MAX_PLAN_SEMESTER = 12;
+const MIN_TJKC_TERM_MATCHES = 2;
 
 const GRADE_YEAR_NAMES = ['大一', '大二', '大三', '大四', '大五', '大六'] as const;
 
@@ -31,279 +43,6 @@ const CHINESE_NUM_MAP: Record<string, number> = {
   九: 9,
   十: 10,
 };
-
-export function parseTermCodeParts(raw?: string): ParsedTermInfo | null {
-  const text = (raw || '').trim();
-  if (!text) return null;
-  const m = text.match(/(\d{4})\s*[-—–]\s*(\d{4})\s*[-—–]\s*([123])/);
-  if (m) {
-    const startYear = Number(m[1]);
-    const endYear = Number(m[2]);
-    const termIndex = Number(m[3]);
-    if (Number.isInteger(startYear) && Number.isInteger(endYear) && endYear === startYear + 1) {
-      return {
-        startYear,
-        endYear,
-        termIndex,
-        termCode: `${startYear}-${endYear}-${termIndex}`,
-      };
-    }
-  }
-  const yearMatch = text.match(/(\d{4})\s*[-—–]\s*(\d{4})/);
-  if (yearMatch) {
-    const startYear = Number(yearMatch[1]);
-    const endYear = Number(yearMatch[2]);
-    if (endYear === startYear + 1) {
-      let termIndex = 0;
-      if (/第?一学期|秋季|上学期|\b1\b/.test(text)) termIndex = 1;
-      else if (/第?二学期|春季|下学期|\b2\b/.test(text)) termIndex = 2;
-      else if (/第?三学期|小学期|暑期|\b3\b/.test(text)) termIndex = 3;
-      if (termIndex > 0) {
-        return {
-          startYear,
-          endYear,
-          termIndex,
-          termCode: `${startYear}-${endYear}-${termIndex}`,
-        };
-      }
-    }
-  }
-  return null;
-}
-
-export function parseGradeYear(raw?: string): number | null {
-  const m = (raw || '').match(/\b(20\d{2})\b/);
-  if (!m) return null;
-  const yr = Number(m[1]);
-  return yr >= 2000 && yr <= 2099 ? yr : null;
-}
-
-function parseRelativeYearNumber(raw?: string): number | null {
-  const s = (raw || '').trim();
-  if (!s) return null;
-  if (/^\d{4}\s*[-—–]\s*\d{4}/.test(s)) return null;
-  const dm = s.match(/(?:第?\s*([1-6一二三四五六])\s*学年|大([一二三四五六1-6])|^([1-6])$)/);
-  const tok = dm?.[1] || dm?.[2] || dm?.[3];
-  if (!tok) return null;
-  const val = CHINESE_NUM_MAP[tok] ?? Number(tok);
-  return Number.isInteger(val) && val >= 1 && val <= 6 ? val : null;
-}
-
-function parseTermNumber(raw?: string): number | null {
-  const s = (raw || '').trim();
-  if (!s) return null;
-  if (/^(?:1|01|第一学期|一|秋|秋季|上|上学期)$/.test(s) || /第一学期|秋季/.test(s)) return 1;
-  if (/^(?:2|02|第二学期|二|春|春季|下|下学期)$/.test(s) || /第二学期|春季/.test(s)) return 2;
-  if (/^(?:3|03|第三学期|三|夏|暑|暑期|小学期)$/.test(s) || /第三学期|小学期|暑期/.test(s)) return 3;
-  return null;
-}
-
-/**
- * 将相对学年 (1..6) 与学期 (1..3) 格式化为简洁可读标签（如 "大三下" / "大二上" / "大三小学期"）
- */
-export function formatStudyYearTerm(studyYear: number, termIndex?: number): string {
-  const gradeLabel = GRADE_YEAR_NAMES[studyYear - 1] ?? `第${studyYear}学年`;
-  if (termIndex === 1) return `${gradeLabel}上`;
-  if (termIndex === 2) return `${gradeLabel}下`;
-  if (termIndex === 3) return `${gradeLabel}小学期`;
-  return gradeLabel;
-}
-
-/**
- * 推导单门培养方案课程的计划学期码、建议学期序号与人类可读标签。
- */
-export function resolvePlanCourseTiming(
-  course: Pick<
-    ProgramPlanCourse,
-    'plannedYear' | 'plannedTerm' | 'plannedTermCode' | 'plannedSemester' | 'plannedTermLabel'
-  >,
-  studentGrade?: string,
-): {
-  plannedTermCode?: string;
-  plannedSemester?: number;
-  studyYear?: number;
-  termIndex?: number;
-  label: string;
-} {
-  const gradeYear = parseGradeYear(studentGrade);
-
-  // 1) 显式标准学期码，如 "2026-2027-2"
-  let parsed = parseTermCodeParts(course.plannedTermCode);
-  if (!parsed && course.plannedYear) {
-    const yearPair = course.plannedYear.match(/(20\d{2})\s*[-—–]\s*(20\d{2})/);
-    const tNum = parseTermNumber(course.plannedTerm);
-    if (yearPair && Number(yearPair[2]) === Number(yearPair[1]) + 1 && tNum) {
-      parsed = {
-        startYear: Number(yearPair[1]),
-        endYear: Number(yearPair[2]),
-        termIndex: tNum,
-        termCode: `${yearPair[1]}-${yearPair[2]}-${tNum}`,
-      };
-    }
-  }
-
-  let studyYear: number | undefined;
-  let termIndex: number | undefined;
-  let plannedSemester =
-    typeof course.plannedSemester === 'number' &&
-    Number.isInteger(course.plannedSemester) &&
-    course.plannedSemester >= 1 &&
-    course.plannedSemester <= 12
-      ? course.plannedSemester
-      : undefined;
-
-  if (parsed) {
-    termIndex = parsed.termIndex;
-    if (gradeYear !== null) {
-      const sy = parsed.startYear - gradeYear + 1;
-      if (sy >= 1 && sy <= 6) {
-        studyYear = sy;
-        if (plannedSemester === undefined && (termIndex === 1 || termIndex === 2)) {
-          plannedSemester = (sy - 1) * 2 + termIndex;
-        }
-      }
-    }
-  } else {
-    const relYear = parseRelativeYearNumber(course.plannedYear);
-    const tNum = parseTermNumber(course.plannedTerm);
-    if (relYear !== null) {
-      studyYear = relYear;
-      termIndex = tNum ?? undefined;
-      if (plannedSemester === undefined && (tNum === 1 || tNum === 2)) {
-        plannedSemester = (relYear - 1) * 2 + tNum;
-      }
-      if (gradeYear !== null && tNum) {
-        const sy = gradeYear + relYear - 1;
-        parsed = {
-          startYear: sy,
-          endYear: sy + 1,
-          termIndex: tNum,
-          termCode: `${sy}-${sy + 1}-${tNum}`,
-        };
-      }
-    } else if (plannedSemester !== undefined) {
-      studyYear = Math.ceil(plannedSemester / 2);
-      termIndex = plannedSemester % 2 === 1 ? 1 : 2;
-      if (gradeYear !== null) {
-        const sy = gradeYear + studyYear - 1;
-        parsed = {
-          startYear: sy,
-          endYear: sy + 1,
-          termIndex,
-          termCode: `${sy}-${sy + 1}-${termIndex}`,
-        };
-      }
-    }
-  }
-
-  let label = '';
-  if (studyYear !== undefined) {
-    const shortGrade = formatStudyYearTerm(studyYear, termIndex);
-    label = parsed ? `${shortGrade} · ${parsed.termCode}` : shortGrade;
-  } else if (parsed) {
-    label = parsed.termCode;
-  } else if (plannedSemester !== undefined) {
-    label = `第${plannedSemester}学期`;
-  } else if (course.plannedTermLabel) {
-    label = course.plannedTermLabel;
-  } else if (course.plannedYear || course.plannedTerm) {
-    label = [course.plannedYear, course.plannedTerm].filter(Boolean).join(' ');
-  }
-
-  return {
-    plannedTermCode: parsed?.termCode,
-    plannedSemester,
-    studyYear,
-    termIndex,
-    label,
-  };
-}
-
-/**
- * 判定一门专业培养方案课程相对于当前选课学期属于：
- * - current_term: 本学期计划修读
- * - advance: 跨学年提前修（高于当前学年，如大二提前修大三/大四方案课）
- * - retake: 跨学年补修/重修（低于当前学年，如大三补修大一/大二方案课）
- * - cross_term: 同校学年内跨学期（如春季选秋季计划课）
- * - in_plan: 方案内课程（未标明固定修读学年/灵活模块选修）
- */
-export function classifyPlanScope(
-  course: ProgramPlanCourse,
-  currentTermCode?: string,
-  studentGrade?: string,
-): { planScope: PlanScopeType; planTermLabel: string; plannedSemester?: number } {
-  const timing = resolvePlanCourseTiming(course, studentGrade);
-  const current = parseTermCodeParts(currentTermCode);
-
-  if (current) {
-    const planParsed = parseTermCodeParts(timing.plannedTermCode);
-    if (planParsed) {
-      if (planParsed.startYear > current.startYear) {
-        return {
-          planScope: 'advance',
-          planTermLabel: timing.label || planParsed.termCode,
-          plannedSemester: timing.plannedSemester,
-        };
-      }
-      if (planParsed.startYear < current.startYear) {
-        return {
-          planScope: 'retake',
-          planTermLabel: timing.label || planParsed.termCode,
-          plannedSemester: timing.plannedSemester,
-        };
-      }
-      if (planParsed.termIndex !== current.termIndex) {
-        return {
-          planScope: 'cross_term',
-          planTermLabel: timing.label || planParsed.termCode,
-          plannedSemester: timing.plannedSemester,
-        };
-      }
-      return {
-        planScope: 'current_term',
-        planTermLabel: timing.label || planParsed.termCode,
-        plannedSemester: timing.plannedSemester,
-      };
-    }
-
-    const gradeYear = parseGradeYear(studentGrade);
-    if (gradeYear !== null && timing.studyYear !== undefined) {
-      const currentStudyYear = current.startYear - gradeYear + 1;
-      if (timing.studyYear > currentStudyYear) {
-        return {
-          planScope: 'advance',
-          planTermLabel: timing.label,
-          plannedSemester: timing.plannedSemester,
-        };
-      }
-      if (timing.studyYear < currentStudyYear) {
-        return {
-          planScope: 'retake',
-          planTermLabel: timing.label,
-          plannedSemester: timing.plannedSemester,
-        };
-      }
-      if (timing.termIndex !== undefined && timing.termIndex !== current.termIndex) {
-        return {
-          planScope: 'cross_term',
-          planTermLabel: timing.label,
-          plannedSemester: timing.plannedSemester,
-        };
-      }
-      return {
-        planScope: 'current_term',
-        planTermLabel: timing.label,
-        plannedSemester: timing.plannedSemester,
-      };
-    }
-  }
-
-  return {
-    planScope: 'in_plan',
-    planTermLabel: timing.label,
-    plannedSemester: timing.plannedSemester,
-  };
-}
 
 export const PLAN_SCOPE_META: Record<
   PlanScopeType,
@@ -336,6 +75,232 @@ export const PLAN_SCOPE_META: Record<
   },
 };
 
+/**
+ * 从年级字符串（如 "2023" / "2023级"）提取入学年份数字。
+ */
+export function parseGradeYear(raw?: string): number | null {
+  const match = asTrimmedString(raw).match(/\b(20\d{2})\b/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  return year >= MIN_GRADE_YEAR && year <= MAX_GRADE_YEAR ? year : null;
+}
+
+function parseRelativeYearNumber(raw?: string): number | null {
+  const text = asTrimmedString(raw);
+  if (!text || /^\d{4}\s*[-—–]\s*\d{4}/.test(text)) return null;
+  const match = text.match(/(?:第?\s*([1-6一二三四五六])\s*学年|大([一二三四五六1-6])|^([1-6])$)/);
+  const token = match?.[1] || match?.[2] || match?.[3];
+  if (!token) return null;
+  const value = CHINESE_NUM_MAP[token] ?? Number(token);
+  return Number.isInteger(value) && value >= MIN_STUDY_YEAR && value <= MAX_STUDY_YEAR
+    ? value
+    : null;
+}
+
+function parseTermNumber(raw?: string): number | null {
+  const text = asTrimmedString(raw);
+  if (!text) return null;
+  if (/^(?:1|01|第一学期|一|秋|秋季|上|上学期)$/.test(text) || /第一学期|秋季/.test(text)) return 1;
+  if (/^(?:2|02|第二学期|二|春|春季|下|下学期)$/.test(text) || /第二学期|春季/.test(text)) return 2;
+  if (/^(?:3|03|第三学期|三|夏|暑|暑期|小学期)$/.test(text) || /第三学期|小学期|暑期/.test(text)) {
+    return 3;
+  }
+  return null;
+}
+
+function formatStudyYearTerm(studyYear: number, termIndex?: number): string {
+  const gradeLabel = GRADE_YEAR_NAMES[studyYear - 1] ?? `第${studyYear}学年`;
+  if (termIndex === 1) return `${gradeLabel}上`;
+  if (termIndex === 2) return `${gradeLabel}下`;
+  if (termIndex === 3) return `${gradeLabel}小学期`;
+  return gradeLabel;
+}
+
+function compareAcademicYearAndTerm(
+  plannedYear: number,
+  currentYear: number,
+  plannedTerm: number | undefined,
+  currentTerm: number,
+): PlanScopeType {
+  if (plannedYear > currentYear) return 'advance';
+  if (plannedYear < currentYear) return 'retake';
+  if (plannedTerm !== undefined && plannedTerm !== currentTerm) return 'cross_term';
+  return 'current_term';
+}
+
+/**
+ * 判断计划跨度是否属于跨学年或跨学期方案内课程。
+ */
+export function isCrossYearOrTermPlanScope(scope?: PlanScopeType): boolean {
+  return scope === 'advance' || scope === 'retake' || scope === 'cross_term';
+}
+
+/**
+ * 推导单门培养方案课程的计划学期码、建议学期序号与人类可读标签。
+ */
+export function resolvePlanCourseTiming(
+  course: Pick<
+    ProgramPlanCourse,
+    'plannedYear' | 'plannedTerm' | 'plannedTermCode' | 'plannedSemester' | 'plannedTermLabel'
+  >,
+  studentGrade?: string,
+): {
+  plannedTermCode?: string;
+  plannedSemester?: number;
+  studyYear?: number;
+  termIndex?: number;
+  label: string;
+} {
+  const gradeYear = parseGradeYear(studentGrade);
+
+  let parsed = parseTermCodeParts(course.plannedTermCode);
+  if (!parsed && course.plannedYear) {
+    const yearPair = course.plannedYear.match(/(20\d{2})\s*[-—–]\s*(20\d{2})/);
+    const termNumber = parseTermNumber(course.plannedTerm);
+    if (yearPair && Number(yearPair[2]) === Number(yearPair[1]) + 1 && termNumber) {
+      parsed = {
+        startYear: Number(yearPair[1]),
+        endYear: Number(yearPair[2]),
+        termIndex: termNumber,
+        termCode: `${yearPair[1]}-${yearPair[2]}-${termNumber}`,
+      };
+    }
+  }
+
+  let studyYear: number | undefined;
+  let termIndex: number | undefined;
+  let plannedSemester =
+    typeof course.plannedSemester === 'number' &&
+    Number.isInteger(course.plannedSemester) &&
+    course.plannedSemester >= MIN_PLAN_SEMESTER &&
+    course.plannedSemester <= MAX_PLAN_SEMESTER
+      ? course.plannedSemester
+      : undefined;
+
+  if (parsed) {
+    termIndex = parsed.termIndex;
+    if (gradeYear !== null) {
+      const relativeYear = parsed.startYear - gradeYear + 1;
+      if (relativeYear >= MIN_STUDY_YEAR && relativeYear <= MAX_STUDY_YEAR) {
+        studyYear = relativeYear;
+        if (plannedSemester === undefined && (termIndex === 1 || termIndex === 2)) {
+          plannedSemester = (relativeYear - 1) * 2 + termIndex;
+        }
+      }
+    }
+  } else {
+    const relYear = parseRelativeYearNumber(course.plannedYear);
+    const termNumber = parseTermNumber(course.plannedTerm);
+    if (relYear !== null) {
+      studyYear = relYear;
+      termIndex = termNumber ?? undefined;
+      if (plannedSemester === undefined && (termNumber === 1 || termNumber === 2)) {
+        plannedSemester = (relYear - 1) * 2 + termNumber;
+      }
+      if (gradeYear !== null && termNumber) {
+        const startYear = gradeYear + relYear - 1;
+        parsed = {
+          startYear,
+          endYear: startYear + 1,
+          termIndex: termNumber,
+          termCode: `${startYear}-${startYear + 1}-${termNumber}`,
+        };
+      }
+    } else if (plannedSemester !== undefined) {
+      studyYear = Math.ceil(plannedSemester / 2);
+      termIndex = plannedSemester % 2 === 1 ? 1 : 2;
+      if (gradeYear !== null) {
+        const startYear = gradeYear + studyYear - 1;
+        parsed = {
+          startYear,
+          endYear: startYear + 1,
+          termIndex,
+          termCode: `${startYear}-${startYear + 1}-${termIndex}`,
+        };
+      }
+    }
+  }
+
+  let label = '';
+  if (studyYear !== undefined) {
+    const shortGrade = formatStudyYearTerm(studyYear, termIndex);
+    label = parsed ? `${shortGrade} · ${parsed.termCode}` : shortGrade;
+  } else if (parsed) {
+    label = parsed.termCode;
+  } else if (plannedSemester !== undefined) {
+    label = `第${plannedSemester}学期`;
+  } else if (course.plannedTermLabel) {
+    label = course.plannedTermLabel;
+  } else if (course.plannedYear || course.plannedTerm) {
+    label = [course.plannedYear, course.plannedTerm].filter(Boolean).join(' ');
+  }
+
+  return {
+    plannedTermCode: parsed?.termCode,
+    plannedSemester,
+    studyYear,
+    termIndex,
+    label,
+  };
+}
+
+/**
+ * 判定一门专业培养方案课程相对于当前选课学期属于本学期、跨学年提前修、跨学年补修、跨学期还是弹性模块。
+ */
+export function classifyPlanScope(
+  course: ProgramPlanCourse,
+  currentTermCode?: string,
+  studentGrade?: string,
+): { planScope: PlanScopeType; planTermLabel: string; plannedSemester?: number } {
+  const timing = resolvePlanCourseTiming(course, studentGrade);
+  const current = parseTermCodeParts(currentTermCode);
+  if (!current) {
+    return {
+      planScope: 'in_plan',
+      planTermLabel: timing.label,
+      plannedSemester: timing.plannedSemester,
+    };
+  }
+
+  const planParsed = parseTermCodeParts(timing.plannedTermCode);
+  if (planParsed) {
+    return {
+      planScope: compareAcademicYearAndTerm(
+        planParsed.startYear,
+        current.startYear,
+        planParsed.termIndex,
+        current.termIndex,
+      ),
+      planTermLabel: timing.label || planParsed.termCode,
+      plannedSemester: timing.plannedSemester,
+    };
+  }
+
+  const gradeYear = parseGradeYear(studentGrade);
+  if (gradeYear !== null && timing.studyYear !== undefined) {
+    const currentStudyYear = current.startYear - gradeYear + 1;
+    return {
+      planScope: compareAcademicYearAndTerm(
+        timing.studyYear,
+        currentStudyYear,
+        timing.termIndex,
+        current.termIndex,
+      ),
+      planTermLabel: timing.label,
+      plannedSemester: timing.plannedSemester,
+    };
+  }
+
+  return {
+    planScope: 'in_plan',
+    planTermLabel: timing.label,
+    plannedSemester: timing.plannedSemester,
+  };
+}
+
+/**
+ * 推断单门培养方案课程的细分性质，避免将方案内课程误标为方案外跨专业选修。
+ */
 export function inferPlanCourseNature(course: ProgramPlanCourse): CourseNature {
   if (course.courseNature && course.courseNature !== 'unknown') {
     return course.courseNature;
@@ -348,7 +313,7 @@ export function inferPlanCourseNature(course: ProgramPlanCourse): CourseNature {
   ]
     .filter(Boolean)
     .join(' ');
-  const res = classifyCourseNature({
+  const result = classifyCourseNature({
     classType: 'FANKC',
     courseNatureName: combined,
     courseNumber: course.courseNumber,
@@ -357,9 +322,12 @@ export function inferPlanCourseNature(course: ProgramPlanCourse): CourseNature {
     isCompulsory: course.required,
     fromJwxt: true,
   });
-  return res.nature === 'cross_elective' ? 'major_elective' : res.nature;
+  return result.nature === 'cross_elective' ? 'major_elective' : result.nature;
 }
 
+/**
+ * 按归一化大写课程号构建专业培养方案索引表（冲突时优先保留含明确修读学期或必修标记的条目）。
+ */
 export function buildProgramPlanCourseIndex(
   programPlan?: MajorProgramPlan | null,
 ): Map<string, ProgramPlanCourse> {
@@ -367,14 +335,13 @@ export function buildProgramPlanCourseIndex(
   if (!programPlan?.courses?.length) return index;
 
   for (const item of programPlan.courses) {
-    const key = (item.courseNumber || '').trim().toUpperCase();
+    const key = asTrimmedString(item.courseNumber).toUpperCase();
     if (!key) continue;
     const prev = index.get(key);
     if (!prev) {
       index.set(key, item);
       continue;
     }
-    // 优先保留带明确修读学期或更明确必修标识的条目
     const prevScore =
       (prev.plannedTermCode || prev.plannedSemester ? 2 : 0) + (prev.required ? 1 : 0);
     const curScore =
@@ -387,20 +354,79 @@ export function buildProgramPlanCourseIndex(
   return index;
 }
 
-export function formatPlanScopeCourseTypeName(
+/**
+ * 格式化命中培养方案后的方案内跨选类别描述文本。
+ */
+function formatPlanScopeCourseTypeName(
   planScope: PlanScopeType,
   groupName?: string,
 ): string {
   const scopeLabel = PLAN_SCOPE_META[planScope].label;
-  if (groupName) {
-    return `方案内跨选 · ${scopeLabel}（${groupName}）`;
-  }
-  return `方案内跨选 · ${scopeLabel}`;
+  return groupName ? `方案内跨选 · ${scopeLabel}（${groupName}）` : `方案内跨选 · ${scopeLabel}`;
 }
 
 /**
- * 通过选课系统返回的本轮「主修推荐 (TJKC)」课程在完整培养方案中的建议修读学期众数，
- * 反推本轮选课对应的目标学期（当轮次名称和教学班号均不含年份时的可靠兜底，避免误用教务当前学期）。
+ * 构造单门由方案外晋升为方案内（FANKC / TJKC）的课程对象，供前端培养方案重应用与后端双源合并复用。
+ */
+export function buildPromotedProgramPlanCourse(
+  cls: CourseClass,
+  programPlan: MajorProgramPlan,
+  planCourse: ProgramPlanCourse,
+  scopeInfo: { planScope: PlanScopeType; planTermLabel: string; plannedSemester?: number },
+  options?: { promoteCurrentTermToTjkc?: boolean; includeClassGroupPrefix?: boolean },
+): CourseClass {
+  const planGroupName = planCourse.groupName || planCourse.groupPath || undefined;
+  const planNature = inferPlanCourseNature(planCourse);
+  const currentNature = resolveCourseNature(cls);
+  const targetPool: CoursePoolType =
+    options?.promoteCurrentTermToTjkc && scopeInfo.planScope === 'current_term' ? 'TJKC' : 'FANKC';
+
+  const resolvedNature: CourseNature =
+    planNature !== 'unknown'
+      ? planNature
+      : currentNature === 'cross_elective'
+        ? 'major_elective'
+        : currentNature;
+  const natureSource: CourseNatureSource = planNature !== 'unknown' ? 'jwxt' : 'inferred';
+  const courseTypeName =
+    targetPool === 'TJKC'
+      ? planGroupName
+        ? `培养方案本学期 · ${planGroupName}`
+        : '培养方案本学期课程'
+      : formatPlanScopeCourseTypeName(scopeInfo.planScope, planGroupName);
+
+  const planHint = [
+    `命中培养方案「${programPlan.planName}」`,
+    scopeInfo.planTermLabel ? `计划修读：${scopeInfo.planTermLabel}` : '',
+    planGroupName ? `模块：${planGroupName}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const remark = options?.includeClassGroupPrefix
+    ? [cls.classGroup ? `面向班级：${cls.classGroup}` : '', planHint].filter(Boolean).join(' · ')
+    : cls.remark
+      ? cls.remark.includes('命中培养方案')
+        ? cls.remark
+        : `${cls.remark} · ${planHint}`
+      : planHint;
+
+  return {
+    ...cls,
+    classType: targetPool,
+    courseNature: resolvedNature,
+    courseNatureSource: natureSource,
+    courseTypeName,
+    planScope: scopeInfo.planScope,
+    planTermLabel: scopeInfo.planTermLabel || undefined,
+    planGroupName,
+    plannedSemester: scopeInfo.plannedSemester,
+    remark: remark || undefined,
+  };
+}
+
+/**
+ * 通过本轮「主修推荐 (TJKC)」课程在完整培养方案中的建议修读学期众数反推本轮选课目标学期。
  */
 export function inferTargetTermCodeFromTjkc(
   courses: ReadonlyArray<Pick<CourseClass, 'classType' | 'courseNumber'>>,
@@ -414,46 +440,47 @@ export function inferTargetTermCodeFromTjkc(
   const seenCourseNos = new Set<string>();
   let matchedTotal = 0;
 
-  for (const c of courses) {
-    if (c.classType !== 'TJKC') continue;
-    const cno = (c.courseNumber || '').trim().toUpperCase();
-    if (!cno || seenCourseNos.has(cno)) continue;
-    seenCourseNos.add(cno);
+  for (const course of courses) {
+    if (course.classType !== 'TJKC') continue;
+    const courseNumber = asTrimmedString(course.courseNumber).toUpperCase();
+    if (!courseNumber || seenCourseNos.has(courseNumber)) continue;
+    seenCourseNos.add(courseNumber);
 
-    const pc = planIndex.get(cno);
-    if (!pc) continue;
-    const timing = resolvePlanCourseTiming(pc, programPlan.grade);
+    const planCourse = planIndex.get(courseNumber);
+    if (!planCourse) continue;
+    const timing = resolvePlanCourseTiming(planCourse, programPlan.grade);
     if (!timing.plannedTermCode) continue;
     matchedTotal++;
     counts.set(timing.plannedTermCode, (counts.get(timing.plannedTermCode) ?? 0) + 1);
   }
 
-  if (matchedTotal < 2) return '';
+  if (matchedTotal < MIN_TJKC_TERM_MATCHES) return '';
   let bestTerm = '';
   let bestCount = 0;
-  for (const [term, cnt] of counts.entries()) {
-    if (cnt > bestCount) {
+  for (const [term, count] of counts.entries()) {
+    if (count > bestCount) {
       bestTerm = term;
-      bestCount = cnt;
+      bestCount = count;
     }
   }
-  return bestCount >= 2 && bestCount * 2 >= matchedTotal ? bestTerm : '';
+  return bestCount >= MIN_TJKC_TERM_MATCHES && bestCount * 2 >= matchedTotal ? bestTerm : '';
 }
 
 /**
  * 统一推导「选课对应的目标学年学期」：
  * 优先级：显式指定学期码 > 轮次名称/批次号 > 课程教学班号前缀 > TJKC 主修推荐在培养方案中的众数学期。
- * 绝不用教务「当前在读学期」替代选课目标学期，避免本选课学期的课程被误标为「跨学期」。
  */
 export function resolveSelectionTermCode(opts: {
   explicitTermCode?: string;
   batchName?: string;
   batchCode?: string;
-  courses?: ReadonlyArray<Pick<CourseClass, 'teachingClassId' | 'dataSource' | 'classType' | 'courseNumber'>>;
+  courses?: ReadonlyArray<
+    Pick<CourseClass, 'teachingClassId' | 'dataSource' | 'classType' | 'courseNumber'>
+  >;
   programPlan?: MajorProgramPlan | null;
 }): string {
-  const explicit = (opts.explicitTermCode || '').trim();
-  if (parseTermCodeParts(explicit)) return parseTermCodeParts(explicit)!.termCode;
+  const parsedExplicit = parseTermCodeParts(opts.explicitTermCode);
+  if (parsedExplicit) return parsedExplicit.termCode;
 
   const fromBatch = extractBatchTermCodes(opts.batchName || '', opts.batchCode || '')[0];
   if (fromBatch) return fromBatch;
@@ -469,7 +496,7 @@ export function resolveSelectionTermCode(opts: {
   return '';
 }
 
-export interface ApplyProgramPlanResult {
+interface ApplyProgramPlanResult {
   courses: CourseClass[];
   promotedCount: number;
   crossYearCount: number;
@@ -478,10 +505,9 @@ export interface ApplyProgramPlanResult {
 
 /**
  * 将个人完整专业培养方案（覆盖大一~大四全部学年）应用到课程目录：
- * - 以「选课对应目标学期」为基准判定 跨学年提前修 / 跨学年补修 / 跨学期 / 本学期，绝不以当前在读学期误标本轮主修课；
- * - TJKC（本轮主修推荐）及其同课程号 FANKC 平行班始终视为本选课学期课程 (`current_term`)；
- * - 自动将原被归入「跨专业跨选 (FAWKC)」但实属本专业培养方案的课程晋升为「方案内跨选 (FANKC)」；
- * - 绝不改动 TYKC（体育）、XGXK（基础通识）与 MANUAL（自定义）的池归属。
+ * - 以「选课目标学期」为基准判定跨学年/跨学期，TJKC 及其同号 FANKC 平行班始终为 current_term；
+ * - 将命中培养方案的 FAWKC 课程自动晋升为 FANKC（或独立教务模式下的 TJKC）；
+ * - 保持 TYKC、XGXK 与 MANUAL 的原有池归属不变。
  */
 export function applyProgramPlanToCourses(
   courses: CourseClass[],
@@ -502,9 +528,9 @@ export function applyProgramPlanToCourses(
     }) || undefined;
 
   const tjkcCourseNos = new Set<string>();
-  for (const c of courses) {
-    if (c.classType === 'TJKC' && c.courseNumber) {
-      tjkcCourseNos.add(c.courseNumber.trim().toUpperCase());
+  for (const course of courses) {
+    if (course.classType === 'TJKC' && course.courseNumber) {
+      tjkcCourseNos.add(asTrimmedString(course.courseNumber).toUpperCase());
     }
   }
 
@@ -514,13 +540,12 @@ export function applyProgramPlanToCourses(
   const promoteCurrentTermToTjkc = Boolean(options?.promoteCurrentTermToTjkc);
 
   const nextCourses = courses.map((cls) => {
-    const cno = (cls.courseNumber || '').trim().toUpperCase();
-    if (!cno) return cls;
-    const planCourse = planIndex.get(cno);
+    const courseNumber = asTrimmedString(cls.courseNumber).toUpperCase();
+    const planCourse = courseNumber ? planIndex.get(courseNumber) : undefined;
     if (!planCourse) return cls;
 
     const rawScopeInfo = classifyPlanScope(planCourse, effectiveTermCode, programPlan.grade);
-    const isCurrentRoundRecommended = cls.classType === 'TJKC' || tjkcCourseNos.has(cno);
+    const isCurrentRoundRecommended = cls.classType === 'TJKC' || tjkcCourseNos.has(courseNumber);
     const planScope: PlanScopeType = isCurrentRoundRecommended
       ? 'current_term'
       : rawScopeInfo.planScope;
@@ -529,7 +554,6 @@ export function applyProgramPlanToCourses(
     const planGroupName = planCourse.groupName || planCourse.groupPath || undefined;
     const planNature = inferPlanCourseNature(planCourse);
 
-    // 体育 / 通识 / 自定义保持原有池归属，仅补充方案标签供参考
     if (cls.classType === 'TYKC' || cls.classType === 'XGXK' || cls.classType === 'MANUAL') {
       if (cls.planTermLabel || cls.planGroupName) return cls;
       enrichedCount++;
@@ -541,10 +565,8 @@ export function applyProgramPlanToCourses(
       };
     }
 
-    // 主修推荐 (TJKC) 始终属于本选课学期，补强方案模块、计划修读标签与未知课程性质，绝不标成跨学期/跨学年
     if (cls.classType === 'TJKC') {
-      const curNature = resolveCourseNature(cls);
-      const upgradeNature = curNature === 'unknown' && planNature !== 'unknown';
+      const shouldUpgradeNature = resolveCourseNature(cls) === 'unknown' && planNature !== 'unknown';
       enrichedCount++;
       return {
         ...cls,
@@ -552,69 +574,33 @@ export function applyProgramPlanToCourses(
         planTermLabel: planTermLabel || cls.planTermLabel,
         planGroupName: planGroupName || cls.planGroupName,
         plannedSemester: plannedSemester ?? cls.plannedSemester,
-        ...(upgradeNature ? { courseNature: planNature, courseNatureSource: 'jwxt' as const } : {}),
+        ...(shouldUpgradeNature ? { courseNature: planNature, courseNatureSource: 'jwxt' as const } : {}),
       };
     }
 
-    // 方案外跨选 (FAWKC) 命中个人完整培养方案 -> 自动晋升为「方案内跨选 (FANKC)」
-    // （纯教务独立同步模式下，若恰为本学期计划课且开启 promoteCurrentTermToTjkc，可归为 TJKC）
     if (cls.classType === 'FAWKC') {
-      const targetPool: CoursePoolType =
-        promoteCurrentTermToTjkc && planScope === 'current_term' ? 'TJKC' : 'FANKC';
       promotedCount++;
-      if (planScope === 'advance' || planScope === 'retake' || planScope === 'cross_term') {
+      if (isCrossYearOrTermPlanScope(planScope)) {
         crossYearCount++;
       }
-
-      const resolvedNature =
-        planNature !== 'unknown'
-          ? planNature
-          : resolveCourseNature(cls) === 'cross_elective'
-            ? 'major_elective'
-            : resolveCourseNature(cls);
-      const nextNatureSource: CourseNatureSource =
-        planNature !== 'unknown' ? 'jwxt' : 'inferred';
-      const nextTypeName =
-        targetPool === 'TJKC'
-          ? planGroupName
-            ? `培养方案本学期 · ${planGroupName}`
-            : '培养方案本学期课程'
-          : formatPlanScopeCourseTypeName(planScope, planGroupName);
-      const planHint = [
-        `命中培养方案「${programPlan.planName}」`,
-        planTermLabel ? `计划修读：${planTermLabel}` : '',
-        planGroupName ? `模块：${planGroupName}` : '',
-      ]
-        .filter(Boolean)
-        .join(' · ');
-
-      return {
-        ...cls,
-        classType: targetPool,
-        courseNature: resolvedNature,
-        courseNatureSource: nextNatureSource,
-        courseTypeName: nextTypeName,
-        planScope,
-        planTermLabel: planTermLabel || undefined,
-        planGroupName,
-        plannedSemester,
-        remark: cls.remark
-          ? cls.remark.includes('命中培养方案')
-            ? cls.remark
-            : `${cls.remark} · ${planHint}`
-          : planHint,
-      };
+      return buildPromotedProgramPlanCourse(
+        cls,
+        programPlan,
+        planCourse,
+        { planScope, planTermLabel, plannedSemester },
+        { promoteCurrentTermToTjkc },
+      );
     }
 
-    // 已在 FANKC 中：按最新选课目标学期重算跨学年/跨学期标识、模块名与课程性质（覆盖旧缓存中的错误标注）
-    const curNature = resolveCourseNature(cls);
+    const currentNature = resolveCourseNature(cls);
     const nextNature =
-      (curNature === 'unknown' || curNature === 'cross_elective') && planNature !== 'unknown'
+      (currentNature === 'unknown' || currentNature === 'cross_elective') &&
+      planNature !== 'unknown'
         ? planNature
         : cls.courseNature;
-    const fankcNatureSource: CourseNatureSource | undefined =
+    const nextNatureSource: CourseNatureSource | undefined =
       nextNature !== cls.courseNature ? 'jwxt' : cls.courseNatureSource;
-    if (planScope === 'advance' || planScope === 'retake' || planScope === 'cross_term') {
+    if (isCrossYearOrTermPlanScope(planScope)) {
       crossYearCount++;
     }
     enrichedCount++;
@@ -625,7 +611,7 @@ export function applyProgramPlanToCourses(
       planGroupName: planGroupName || cls.planGroupName,
       plannedSemester: plannedSemester ?? cls.plannedSemester,
       courseNature: nextNature,
-      courseNatureSource: fankcNatureSource,
+      courseNatureSource: nextNatureSource,
     };
   });
 
@@ -635,4 +621,57 @@ export function applyProgramPlanToCourses(
     crossYearCount,
     enrichedCount,
   };
+}
+
+/**
+ * 根据课程目录自动推导本学期默认培养计划清单（主修推荐 + 本学期方案内 + 学生本人选课池体育）。
+ * 跨学年/跨学期从全校课表匹配进来的方案课与纯教务跨年级体育课不自动塞入本学期必排清单。
+ */
+export function deriveTrainingPlanFromCatalog(courses: CourseClass[]): TrainingPlanEntry[] {
+  const inPlanPeKeys = collectInPlanPeCourseKeys(courses);
+  const entriesByKey = new Map<string, TrainingPlanEntry>();
+
+  for (const course of courses) {
+    if (
+      course.classType !== 'TJKC' &&
+      course.classType !== 'FANKC' &&
+      course.classType !== 'TYKC'
+    ) {
+      continue;
+    }
+    if (course.classType === 'TYKC' && !inPlanPeKeys.has(course.courseKey)) {
+      continue;
+    }
+    if (
+      course.classType === 'FANKC' &&
+      course.dataSource === 'jwxt' &&
+      !course.isPreselected &&
+      (isCrossYearOrTermPlanScope(course.planScope) || course.planScope === 'in_plan')
+    ) {
+      continue;
+    }
+    if (entriesByKey.has(course.courseKey)) continue;
+
+    const nature = resolveCourseNature(course);
+    const isRequired =
+      nature === 'major_required' ||
+      nature === 'public_required' ||
+      (nature === 'unknown' && (course.classType === 'TJKC' || course.classType === 'TYKC'));
+
+    entriesByKey.set(course.courseKey, {
+      courseKey: course.courseKey,
+      courseNumber: course.courseNumber,
+      courseName:
+        course.classType === 'TYKC'
+          ? formatPeGroupName(course.courseNumber, course.courseName, course.sportName) ||
+            course.courseName
+          : course.courseName,
+      credit: course.credit,
+      category: course.classType,
+      courseNature: nature,
+      required: isRequired,
+    });
+  }
+
+  return Array.from(entriesByKey.values());
 }

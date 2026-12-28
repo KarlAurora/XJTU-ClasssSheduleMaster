@@ -32,6 +32,28 @@ interface HeaderBarProps {
   onOpenImportExport: () => void;
 }
 
+function getSourceBadge(catalog: CatalogSnapshot) {
+  if (catalog.source === 'xkfw') {
+    return {
+      label: `西交实连 · ${catalog.studentCode || '已认证'}`,
+      className: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+      icon: <Wifi className="w-3.5 h-3.5 text-emerald-600" />,
+    };
+  }
+  if (catalog.source === 'snapshot') {
+    return {
+      label: `离线快照 · ${catalog.termLabel}`,
+      className: 'bg-blue-50 text-blue-700 border-blue-200',
+      icon: <CalendarRange className="w-3.5 h-3.5 text-blue-600" />,
+    };
+  }
+  return {
+    label: '演示数据模式（可随时连接西交选课系统）',
+    className: 'bg-amber-50 text-amber-800 border-amber-200',
+    icon: <WifiOff className="w-3.5 h-3.5 text-amber-600" />,
+  };
+}
+
 export const HeaderBar = memo(function HeaderBar({
   catalog,
   plans,
@@ -47,46 +69,26 @@ export const HeaderBar = memo(function HeaderBar({
   onOpenManualCourse,
   onOpenImportExport,
 }: HeaderBarProps) {
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [draftName, setDraftName] = useState('');
+  const [editingPlanId, setEditingPlanId] = useState<string | null>(null);
+  const [draftPlanName, setDraftPlanName] = useState('');
 
   const startRename = (plan: SchedulePlan) => {
-    setEditingId(plan.id);
-    setDraftName(plan.name);
+    setEditingPlanId(plan.id);
+    setDraftPlanName(plan.name);
   };
 
   const commitRename = () => {
-    if (editingId && draftName.trim()) {
-      onRenamePlan(editingId, draftName.trim());
+    const trimmed = draftPlanName.trim();
+    if (editingPlanId && trimmed) {
+      onRenamePlan(editingPlanId, trimmed);
     }
-    setEditingId(null);
+    setEditingPlanId(null);
   };
 
-  const sourceBadge = (() => {
-    if (catalog.source === 'xkfw') {
-      return {
-        label: `西交实连 · ${catalog.studentCode || '已认证'}`,
-        cls: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-        icon: <Wifi className="w-3.5 h-3.5 text-emerald-600" />,
-      };
-    }
-    if (catalog.source === 'snapshot') {
-      return {
-        label: `离线快照 · ${catalog.termLabel}`,
-        cls: 'bg-blue-50 text-blue-700 border-blue-200',
-        icon: <CalendarRange className="w-3.5 h-3.5 text-blue-600" />,
-      };
-    }
-    return {
-      label: '演示数据模式（可随时连接西交选课系统）',
-      cls: 'bg-amber-50 text-amber-800 border-amber-200',
-      icon: <WifiOff className="w-3.5 h-3.5 text-amber-600" />,
-    };
-  })();
+  const sourceBadge = getSourceBadge(catalog);
 
   return (
     <header className="bg-white border-b border-slate-200/90 shrink-0 z-20">
-      {/* 第一行：品牌 + 数据源 + 核心操作 */}
       <div className="px-4 h-14 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-700 to-indigo-600 text-white flex items-center justify-center shadow-sm shrink-0">
@@ -106,7 +108,7 @@ export const HeaderBar = memo(function HeaderBar({
 
           <button
             onClick={onOpenConnect}
-            className={`hidden lg:inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full border transition hover:brightness-95 cursor-pointer ${sourceBadge.cls}`}
+            className={`hidden lg:inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full border transition hover:brightness-95 cursor-pointer ${sourceBadge.className}`}
             title="点击连接西交选课系统 xkfw.xjtu.edu.cn 同步实时课程"
           >
             {sourceBadge.icon}
@@ -160,14 +162,13 @@ export const HeaderBar = memo(function HeaderBar({
         </div>
       </div>
 
-      {/* 第二行：多套选课方案标签栏 */}
       <div className="px-4 h-10 bg-slate-50/80 border-t border-slate-100 flex items-center gap-1.5 overflow-x-auto">
         <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mr-1 shrink-0">
           模拟方案
         </span>
         {plans.map((plan) => {
           const isActive = plan.id === activePlanId;
-          const isEditing = editingId === plan.id;
+          const isEditing = editingPlanId === plan.id;
 
           return (
             <div
@@ -182,11 +183,11 @@ export const HeaderBar = memo(function HeaderBar({
               {isEditing ? (
                 <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
                   <input
-                    value={draftName}
-                    onChange={(e) => setDraftName(e.target.value)}
+                    value={draftPlanName}
+                    onChange={(e) => setDraftPlanName(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') commitRename();
-                      if (e.key === 'Escape') setEditingId(null);
+                      if (e.key === 'Escape') setEditingPlanId(null);
                     }}
                     onBlur={commitRename}
                     autoFocus

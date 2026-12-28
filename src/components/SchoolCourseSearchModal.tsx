@@ -19,12 +19,18 @@ import {
   X,
 } from 'lucide-react';
 import {
+  PERIODS_PER_DAY,
+  XJTU_CAMPUSES,
+  XJTU_ELECTIVE_CATEGORIES,
+} from '@shared/constants';
+import {
   COURSE_NATURE_META,
   type CampusInfo,
   type CourseClass,
   type DepartmentOption,
   type ElectiveCategoryOption,
   type MajorProgramPlan,
+  type ProgramPlanCourse,
   type TermOption,
 } from '@shared/types';
 import { resolveCourseNature } from '@shared/courseClassification';
@@ -36,12 +42,21 @@ import {
 import { evaluateCandidateAgainstPlan } from '@shared/conflictEngine';
 import { createDemoSchoolCourses } from '@shared/demoData';
 import { DAY_LABELS } from '@shared/scheduleParser';
-import { xkfwApi } from '../lib/api';
 import { inferTermCodeFromBatch } from '@shared/termCode';
+import { plannerApi } from '../lib/api';
 import type { SlotFilter } from './CourseExplorer';
 
+const SEARCH_PAGE_SIZE = 30;
+const DEFAULT_DEMO_TERM_CODE = '2025-2026-2';
+const DEMO_TERMS: TermOption[] = [
+  { code: DEFAULT_DEMO_TERM_CODE, name: '2025-2026学年 第二学期（演示全校课表）' },
+];
+const DEMO_CAMPUSES: CampusInfo[] = XJTU_CAMPUSES.filter((campus) => campus.code !== '4');
+
+type CategoryFilter = 'all' | 'non_public' | 'pe' | '07' | '06' | '08';
+type ImportTargetPool = 'FANKC' | 'FAWKC' | 'XGXK' | 'TYKC';
+
 interface SchoolCourseSearchModalProps {
-  open: boolean;
   allowDemoImport: boolean;
   batchName: string;
   batchCode: string;
@@ -56,25 +71,84 @@ interface SchoolCourseSearchModalProps {
   onImportCrossCourse: (
     cls: CourseClass,
     addToPlan: boolean,
-    targetPool?: 'FANKC' | 'FAWKC' | 'XGXK' | 'TYKC',
+    targetPool?: ImportTargetPool,
   ) => void;
 }
 
-type CategoryFilter = 'all' | 'non_public' | 'pe' | '07' | '06' | '08';
+interface DemoFilterCriteria {
+  courseName: string;
+  courseCode: string;
+  teacher: string;
+  className: string;
+  departmentCode: string;
+  campusCode: string;
+  categoryFilter: CategoryFilter;
+  weekday: number;
+  startSection: number;
+  endSection: number;
+}
 
-const DEMO_TERMS: TermOption[] = [
-  { code: '2025-2026-2', name: '2025-2026学年 第二学期（演示全校课表）' },
-];
+function matchesDemoSearchQuery(course: CourseClass, criteria: DemoFilterCriteria): boolean {
+  const kwName = criteria.courseName.trim().toLowerCase();
+  const kwCode = criteria.courseCode.trim().toLowerCase();
+  const kwTeacher = criteria.teacher.trim().toLowerCase();
+  const kwClass = criteria.className.trim().toLowerCase();
 
-const DEMO_CAMPUSES: CampusInfo[] = [
-  { code: '1', name: '兴庆校区' },
-  { code: '2', name: '雁塔校区' },
-  { code: '3', name: '曲江校区' },
-  { code: '5', name: '创新港校区' },
-];
+  if (kwName && !course.courseName.toLowerCase().includes(kwName)) return false;
+  if (kwCode && !course.courseNumber.toLowerCase().includes(kwCode)) return false;
+  if (kwTeacher && !course.teacherName.toLowerCase().includes(kwTeacher)) return false;
+  if (kwClass && !(course.classGroup || '').toLowerCase().includes(kwClass)) return false;
+  if (criteria.departmentCode && course.departmentName !== criteria.departmentCode) return false;
+  if (criteria.campusCode && course.campus !== criteria.campusCode) return false;
+
+  if (
+    criteria.categoryFilter === 'non_public' &&
+    (course.classType === 'XGXK' || course.classType === 'TYKC')
+  ) {
+    return false;
+  }
+  if (criteria.categoryFilter === 'pe' && course.classType !== 'TYKC') return false;
+  if (criteria.categoryFilter === '07' && resolveCourseNature(course) !== 'general_core') {
+    return false;
+  }
+  if (criteria.categoryFilter === '06' && resolveCourseNature(course) !== 'general_elective') {
+    return false;
+  }
+
+  if (criteria.weekday > 0) {
+    const matchesTime = course.sessions.some((session) => {
+      if (session.dayOfWeek !== criteria.weekday) return false;
+      if (criteria.startSection > 0 && session.endPeriod < criteria.startSection) return false;
+      if (criteria.endSection > 0 && session.startPeriod > criteria.endSection) return false;
+      return true;
+    });
+    if (!matchesTime) return false;
+  }
+
+  return true;
+}
+
+function buildEnrichedImportCourse(
+  course: CourseClass,
+  targetPool: ImportTargetPool,
+  matchedPlanCourse: ProgramPlanCourse | undefined,
+  matchedScopeInfo: ReturnType<typeof classifyPlanScope> | null,
+): CourseClass {
+  if (!matchedScopeInfo || targetPool !== 'FANKC') return course;
+  return {
+    ...course,
+    planScope: matchedScopeInfo.planScope,
+    planTermLabel: matchedScopeInfo.planTermLabel || undefined,
+    planGroupName: matchedPlanCourse?.groupName || matchedPlanCourse?.groupPath || undefined,
+    plannedSemester: matchedScopeInfo.plannedSemester,
+    courseNature:
+      matchedPlanCourse?.courseNature && matchedPlanCourse.courseNature !== 'unknown'
+        ? matchedPlanCourse.courseNature
+        : course.courseNature,
+  };
+}
 
 export function SchoolCourseSearchModal({
-  open,
   allowDemoImport,
   batchName,
   batchCode,
@@ -89,24 +163,20 @@ export function SchoolCourseSearchModal({
   onImportCrossCourse,
 }: SchoolCourseSearchModalProps) {
   const [mode, setMode] = useState<'checking' | 'live' | 'demo'>('checking');
-  const demoPreviewOnly = mode === 'demo' && !allowDemoImport;
+  const isDemoPreviewOnly = mode === 'demo' && !allowDemoImport;
   const [needsSafetyVerify, setNeedsSafetyVerify] = useState(false);
   const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
   const [poolChoiceById, setPoolChoiceById] = useState<Record<string, 'FANKC' | 'FAWKC'>>({});
 
-  // 元数据
   const [terms, setTerms] = useState<TermOption[]>(DEMO_TERMS);
-  const [termCode, setTermCode] = useState('2025-2026-2');
+  const [termCode, setTermCode] = useState(DEFAULT_DEMO_TERM_CODE);
   const [departments, setDepartments] = useState<DepartmentOption[]>([]);
   const [campuses, setCampuses] = useState<CampusInfo[]>(DEMO_CAMPUSES);
   const [electiveCategories, setElectiveCategories] = useState<ElectiveCategoryOption[]>([
-    { code: '07', name: '基础通识类核心课' },
-    { code: '06', name: '基础通识类选修课' },
-    { code: '08', name: '钱学森学院特色课' },
+    ...XJTU_ELECTIVE_CATEGORIES,
   ]);
 
-  // 检索条件
   const [courseName, setCourseName] = useState('');
   const [courseCode, setCourseCode] = useState('');
   const [teacher, setTeacher] = useState('');
@@ -114,17 +184,15 @@ export function SchoolCourseSearchModal({
   const [departmentCode, setDepartmentCode] = useState('');
   const [campusCode, setCampusCode] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
-  const [weekday, setWeekday] = useState<number>(0);
-  const [startSection, setStartSection] = useState<number>(0);
-  const [endSection, setEndSection] = useState<number>(0);
-  const [onlyConflictFree, setOnlyConflictFree] = useState(false);
+  const [weekday, setWeekday] = useState<number>(() => slotFilter?.dayOfWeek ?? 0);
+  const [startSection, setStartSection] = useState<number>(() => slotFilter?.period ?? 0);
+  const [endSection, setEndSection] = useState<number>(() => slotFilter?.period ?? 0);
+  const [isConflictFreeOnly, setIsConflictFreeOnly] = useState(false);
 
-  // 结果与分页
   const [results, setResults] = useState<CourseClass[]>([]);
   const [totalSize, setTotalSize] = useState(0);
   const [page, setPage] = useState(1);
   const [hasSearched, setHasSearched] = useState(false);
-  const pageSize = 30;
 
   const demoCatalog = useMemo(() => createDemoSchoolCourses(), []);
   const programPlanIndex = useMemo(
@@ -132,18 +200,15 @@ export function SchoolCourseSearchModal({
     [programPlan],
   );
 
-  // 关键：所有 Hooks 必须声明在任何条件 return 之前，避免 React Hooks 数量变化引发白屏
   const displayedResults = useMemo(() => {
-    if (!onlyConflictFree) return results;
-    return results.filter((cls) => {
-      const ev = evaluateCandidateAgainstPlan(cls, selectedClasses, true);
-      return ev.isSelected || ev.conflictsWith.length === 0;
+    if (!isConflictFreeOnly) return results;
+    return results.filter((course) => {
+      const candidateEvaluation = evaluateCandidateAgainstPlan(course, selectedClasses, true);
+      return candidateEvaluation.isSelected || candidateEvaluation.conflictsWith.length === 0;
     });
-  }, [results, onlyConflictFree, selectedClasses]);
+  }, [results, isConflictFreeOnly, selectedClasses]);
 
-  // 打开弹窗时探测教务系统 SSO 状态（如果已通过统一认证登录，可免密自动 SSO 进入 jwxt！）
   useEffect(() => {
-    if (!open) return;
     setError('');
     setNeedsSafetyVerify(false);
     setMode('checking');
@@ -153,24 +218,24 @@ export function SchoolCourseSearchModal({
       setEndSection(slotFilter.period);
     }
 
-    let cancelled = false;
+    let isCancelled = false;
     (async () => {
       try {
-        const st = await xkfwApi.jwxtEnsureSso();
-        if (cancelled) return;
-        if (st.needsSafetyVerify) {
+        const ssoStatus = await plannerApi.ensureJwxtSso();
+        if (isCancelled) return;
+        if (ssoStatus.needsSafetyVerify) {
           setNeedsSafetyVerify(true);
         }
-        if (st.ready) {
-          const meta = await xkfwApi.jwxtMeta();
-          if (cancelled) return;
+        if (ssoStatus.ready) {
+          const meta = await plannerApi.fetchJwxtMetadata();
+          if (isCancelled) return;
           setTerms(meta.terms.length > 0 ? meta.terms : DEMO_TERMS);
           const preferredTerm =
             defaultTermCode &&
-            (meta.terms.length === 0 || meta.terms.some((t) => t.code === defaultTermCode))
+            (meta.terms.length === 0 || meta.terms.some((term) => term.code === defaultTermCode))
               ? defaultTermCode
               : inferTermCodeFromBatch(batchName, batchCode, meta.terms, meta.currentTerm);
-          setTermCode(preferredTerm || meta.terms[0]?.code || '2025-2026-2');
+          setTermCode(preferredTerm || meta.terms[0]?.code || DEFAULT_DEMO_TERM_CODE);
           setDepartments(meta.departments);
           setCampuses(meta.campuses.length > 0 ? meta.campuses : DEMO_CAMPUSES);
           if (meta.electiveCategories.length > 0) {
@@ -183,61 +248,42 @@ export function SchoolCourseSearchModal({
         // 后端未登录或未启动 -> 自动提供演示模式预览 + 一键登录入口
       }
 
-      if (!cancelled) {
-        setTerms(DEMO_TERMS);
-        setTermCode(DEMO_TERMS[0].code);
-        const demoDepts = Array.from(
-          new Set(demoCatalog.map((c) => c.departmentName).filter(Boolean) as string[]),
-        )
-          .sort((a, b) => a.localeCompare(b, 'zh-CN'))
-          .map((name) => ({ code: name, name }));
-        setDepartments(demoDepts);
-        setCampuses(DEMO_CAMPUSES);
-        setMode('demo');
-        setResults(demoCatalog);
-        setTotalSize(demoCatalog.length);
-        setHasSearched(true);
-      }
+      if (isCancelled) return;
+      setTerms(DEMO_TERMS);
+      setTermCode(DEMO_TERMS[0].code);
+      const demoDepartments = Array.from(
+        new Set(demoCatalog.map((course) => course.departmentName).filter(Boolean) as string[]),
+      )
+        .sort((a, b) => a.localeCompare(b, 'zh-CN'))
+        .map((name) => ({ code: name, name }));
+      setDepartments(demoDepartments);
+      setCampuses(DEMO_CAMPUSES);
+      setMode('demo');
+      setResults(demoCatalog);
+      setTotalSize(demoCatalog.length);
+      setHasSearched(true);
     })();
 
     return () => {
-      cancelled = true;
+      isCancelled = true;
     };
-  }, [open, slotFilter, demoCatalog, batchName, batchCode, defaultTermCode]);
-
-  if (!open) return null;
+  }, [slotFilter, demoCatalog, batchName, batchCode, defaultTermCode]);
 
   const runDemoSearch = () => {
-    const kwName = courseName.trim().toLowerCase();
-    const kwCode = courseCode.trim().toLowerCase();
-    const kwTeacher = teacher.trim().toLowerCase();
-    const kwClass = className.trim().toLowerCase();
-
-    const filtered = demoCatalog.filter((c) => {
-      if (kwName && !c.courseName.toLowerCase().includes(kwName)) return false;
-      if (kwCode && !c.courseNumber.toLowerCase().includes(kwCode)) return false;
-      if (kwTeacher && !c.teacherName.toLowerCase().includes(kwTeacher)) return false;
-      if (kwClass && !(c.classGroup || '').toLowerCase().includes(kwClass)) return false;
-      if (departmentCode && c.departmentName !== departmentCode) return false;
-      if (campusCode && c.campus !== campusCode) return false;
-      if (categoryFilter === 'non_public' && (c.classType === 'XGXK' || c.classType === 'TYKC')) {
-        return false;
-      }
-      if (categoryFilter === 'pe' && c.classType !== 'TYKC') return false;
-      if (categoryFilter === '07' && resolveCourseNature(c) !== 'general_core') return false;
-      if (categoryFilter === '06' && resolveCourseNature(c) !== 'general_elective') return false;
-      if (weekday > 0) {
-        const hit = c.sessions.some((s) => {
-          if (s.dayOfWeek !== weekday) return false;
-          if (startSection > 0 && s.endPeriod < startSection) return false;
-          if (endSection > 0 && s.startPeriod > endSection) return false;
-          return true;
-        });
-        if (!hit) return false;
-      }
-      return true;
-    });
-
+    const filtered = demoCatalog.filter((course) =>
+      matchesDemoSearchQuery(course, {
+        courseName,
+        courseCode,
+        teacher,
+        className,
+        departmentCode,
+        campusCode,
+        categoryFilter,
+        weekday,
+        startSection,
+        endSection,
+      }),
+    );
     setResults(filtered);
     setTotalSize(filtered.length);
     setPage(1);
@@ -249,7 +295,7 @@ export function SchoolCourseSearchModal({
       setError('请选择查询学期');
       return;
     }
-    setLoading(true);
+    setIsLoading(true);
     setError('');
     try {
       const isPublicElective =
@@ -264,10 +310,10 @@ export function SchoolCourseSearchModal({
           : undefined;
       const matchedPeDept =
         categoryFilter === 'pe' && !departmentCode
-          ? departments.find((d) => /体育/.test(d.name))?.code
+          ? departments.find((dept) => /体育/.test(dept.name))?.code
           : undefined;
 
-      const res = await xkfwApi.jwxtSearchCourses({
+      const res = await plannerApi.searchJwxtCourses({
         termCode,
         courseName:
           courseName.trim() ||
@@ -283,7 +329,7 @@ export function SchoolCourseSearchModal({
         startSection: startSection || undefined,
         endSection: endSection || undefined,
         page: targetPage,
-        pageSize,
+        pageSize: SEARCH_PAGE_SIZE,
       });
 
       setResults(res.courses);
@@ -293,7 +339,7 @@ export function SchoolCourseSearchModal({
     } catch (err) {
       setError(err instanceof Error ? err.message : '全校开课查询失败');
     } finally {
-      setLoading(false);
+      setIsLoading(false);
     }
   };
 
@@ -306,7 +352,7 @@ export function SchoolCourseSearchModal({
     }
   };
 
-  const totalPages = Math.max(1, Math.ceil(totalSize / pageSize));
+  const totalPages = Math.max(1, Math.ceil(totalSize / SEARCH_PAGE_SIZE));
 
   return (
     <div
@@ -317,7 +363,6 @@ export function SchoolCourseSearchModal({
         className="w-full max-w-5xl bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden max-h-[90vh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* 顶栏 */}
         <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
@@ -354,7 +399,6 @@ export function SchoolCourseSearchModal({
           </button>
         </div>
 
-        {/* 未实连教务系统时的引导条 */}
         {mode === 'demo' && (
           <div className="mx-5 mt-3 px-3.5 py-2.5 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-between gap-3 flex-wrap text-xs text-blue-900 shrink-0">
             <div className="flex items-center gap-2">
@@ -362,15 +406,17 @@ export function SchoolCourseSearchModal({
               <span>
                 {needsSafetyVerify ? (
                   <>
-                    您已完成统一身份认证，但教务全校课表需要<strong>一次短信/邮箱二次验证（免重输密码）</strong>即可解锁真实全校开课检索。
+                    您已完成统一身份认证，但教务全校课表需要
+                    <strong>一次短信/邮箱二次验证（免重输密码）</strong>即可解锁真实全校开课检索。
                   </>
                 ) : (
                   <>
-                    当前为<strong>演示全校课表</strong>。通过统一身份认证登录后，即可自动打通选课系统与教务全校课表，直接合并并检索下学期全校开课。
+                    当前为<strong>演示全校课表</strong>
+                    。通过统一身份认证登录后，即可自动打通选课系统与教务全校课表，直接合并并检索下学期全校开课。
                   </>
                 )}
               </span>
-              {demoPreviewOnly && <span>演示课程不可加入真实工作区。</span>}
+              {isDemoPreviewOnly && <span>演示课程不可加入真实工作区。</span>}
             </div>
             <button
               onClick={() => {
@@ -391,7 +437,6 @@ export function SchoolCourseSearchModal({
           </div>
         )}
 
-        {/* 检索表单 */}
         <form
           onSubmit={handleSubmit}
           className="px-5 py-3.5 border-b border-slate-100 bg-slate-50/70 space-y-2.5 shrink-0"
@@ -403,10 +448,12 @@ export function SchoolCourseSearchModal({
               className="col-span-2 md:col-span-2 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg outline-none focus:border-blue-400 font-medium text-slate-800"
               title="选择查询学期（可提前选下学期）"
             >
-              <option value="" disabled>请选择查询学期</option>
-              {terms.map((t) => (
-                <option key={t.code} value={t.code}>
-                  {t.name}
+              <option value="" disabled>
+                请选择查询学期
+              </option>
+              {terms.map((term) => (
+                <option key={term.code} value={term.code}>
+                  {term.name}
                 </option>
               ))}
             </select>
@@ -440,9 +487,9 @@ export function SchoolCourseSearchModal({
               className="col-span-2 md:col-span-3 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg outline-none focus:border-blue-400 text-slate-700"
             >
               <option value="">全部开课学院</option>
-              {departments.map((d) => (
-                <option key={d.code} value={d.code}>
-                  {d.name}
+              {departments.map((dept) => (
+                <option key={dept.code} value={dept.code}>
+                  {dept.name}
                 </option>
               ))}
             </select>
@@ -453,9 +500,9 @@ export function SchoolCourseSearchModal({
               className="md:col-span-2 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg outline-none focus:border-blue-400 text-slate-700"
             >
               <option value="">全部校区</option>
-              {campuses.map((c) => (
-                <option key={c.code} value={c.code}>
-                  {c.name}
+              {campuses.map((campus) => (
+                <option key={campus.code} value={campus.code}>
+                  {campus.name}
                 </option>
               ))}
             </select>
@@ -468,9 +515,9 @@ export function SchoolCourseSearchModal({
               <option value="all">全部课程类别</option>
               <option value="non_public">专业课（跨专业首选）</option>
               <option value="pe">体育专项（体育中心/学院）</option>
-              {electiveCategories.map((ec) => (
-                <option key={ec.code} value={ec.code}>
-                  {ec.name}
+              {electiveCategories.map((category) => (
+                <option key={category.code} value={category.code}>
+                  {category.name}
                 </option>
               ))}
             </select>
@@ -482,16 +529,16 @@ export function SchoolCourseSearchModal({
                 className="flex-1 px-2 py-1.5 text-xs bg-white border border-slate-200 rounded-lg outline-none"
               >
                 <option value={0}>任意星期</option>
-                {DAY_LABELS.map((lbl, idx) => (
+                {DAY_LABELS.map((label, idx) => (
                   <option key={idx} value={idx + 1}>
-                    {lbl}
+                    {label}
                   </option>
                 ))}
               </select>
               <input
                 type="number"
                 min={0}
-                max={11}
+                max={PERIODS_PER_DAY}
                 value={startSection || ''}
                 onChange={(e) => setStartSection(Number(e.target.value) || 0)}
                 placeholder="起节"
@@ -501,7 +548,7 @@ export function SchoolCourseSearchModal({
               <input
                 type="number"
                 min={0}
-                max={11}
+                max={PERIODS_PER_DAY}
                 value={endSection || ''}
                 onChange={(e) => setEndSection(Number(e.target.value) || 0)}
                 placeholder="止节"
@@ -511,10 +558,10 @@ export function SchoolCourseSearchModal({
 
             <button
               type="submit"
-              disabled={loading || mode === 'checking'}
+              disabled={isLoading || mode === 'checking'}
               className="col-span-2 md:col-span-2 py-1.5 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs"
             >
-              {loading ? (
+              {isLoading ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <Search className="w-3.5 h-3.5" />
@@ -533,9 +580,9 @@ export function SchoolCourseSearchModal({
               />
               <button
                 type="button"
-                onClick={() => setOnlyConflictFree((v) => !v)}
+                onClick={() => setIsConflictFreeOnly((prev) => !prev)}
                 className={`inline-flex items-center gap-1 px-2 py-1 rounded-md font-medium border transition cursor-pointer ${
-                  onlyConflictFree
+                  isConflictFreeOnly
                     ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
                     : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
                 }`}
@@ -553,7 +600,6 @@ export function SchoolCourseSearchModal({
           </div>
         </form>
 
-        {/* 结果列表 */}
         <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-2 bg-white">
           {mode === 'checking' ? (
             <div className="py-16 flex flex-col items-center justify-center text-slate-500 gap-2">
@@ -577,11 +623,15 @@ export function SchoolCourseSearchModal({
               </p>
             </div>
           ) : (
-            displayedResults.map((cls) => {
-              const isPe = cls.classType === 'TYKC';
-              const isGeneral = cls.classType === 'XGXK';
-              const normalizedCno = cls.courseNumber ? cls.courseNumber.trim().toUpperCase() : '';
-              const matchedPlanCourse = normalizedCno ? programPlanIndex.get(normalizedCno) : undefined;
+            displayedResults.map((course) => {
+              const isPe = course.classType === 'TYKC';
+              const isGeneral = course.classType === 'XGXK';
+              const normalizedCourseNo = course.courseNumber
+                ? course.courseNumber.trim().toUpperCase()
+                : '';
+              const matchedPlanCourse = normalizedCourseNo
+                ? programPlanIndex.get(normalizedCourseNo)
+                : undefined;
               const matchedScopeInfo = matchedPlanCourse
                 ? classifyPlanScope(matchedPlanCourse, termCode, programPlan?.grade)
                 : null;
@@ -590,25 +640,42 @@ export function SchoolCourseSearchModal({
                 !isGeneral &&
                 Boolean(
                   matchedPlanCourse ||
-                    (normalizedCno && inPlanCourseNumbers.has(normalizedCno)),
+                    (normalizedCourseNo && inPlanCourseNumbers.has(normalizedCourseNo)),
                 );
-              const selectedTargetPool: 'FANKC' | 'FAWKC' | 'XGXK' | 'TYKC' = isPe
+              const selectedTargetPool: ImportTargetPool = isPe
                 ? 'TYKC'
                 : isGeneral
                   ? 'XGXK'
-                  : poolChoiceById[cls.teachingClassId] ?? (isAutoInPlan ? 'FANKC' : 'FAWKC');
-              const nature = resolveCourseNature(cls);
+                  : (poolChoiceById[course.teachingClassId] ?? (isAutoInPlan ? 'FANKC' : 'FAWKC'));
+              const nature = resolveCourseNature(course);
               const natureMeta = COURSE_NATURE_META[nature];
-              const ev = evaluateCandidateAgainstPlan(cls, selectedClasses, true);
-              const inCatalog = existingCourseIds.has(cls.teachingClassId);
-              const hasConflict = !ev.isSelected && ev.conflictsWith.length > 0;
-              const hasCrossCampus = !ev.isSelected && ev.crossCampusWith.length > 0;
+              const candidateEvaluation = evaluateCandidateAgainstPlan(
+                course,
+                selectedClasses,
+                true,
+              );
+              const isInCatalog = existingCourseIds.has(course.teachingClassId);
+              const hasConflict =
+                !candidateEvaluation.isSelected && candidateEvaluation.conflictsWith.length > 0;
+              const hasCrossCampus =
+                !candidateEvaluation.isSelected &&
+                candidateEvaluation.crossCampusWith.length > 0;
+
+              const handleImport = (shouldAddToPlan: boolean) => {
+                const enrichedCourse = buildEnrichedImportCourse(
+                  course,
+                  selectedTargetPool,
+                  matchedPlanCourse,
+                  matchedScopeInfo,
+                );
+                onImportCrossCourse(enrichedCourse, shouldAddToPlan, selectedTargetPool);
+              };
 
               return (
                 <div
-                  key={cls.teachingClassId}
+                  key={course.teachingClassId}
                   className={`p-3 rounded-xl border transition ${
-                    ev.isSelected
+                    candidateEvaluation.isSelected
                       ? 'bg-blue-50/60 border-blue-300'
                       : hasConflict
                         ? 'bg-rose-50/30 border-rose-200/80'
@@ -650,24 +717,24 @@ export function SchoolCourseSearchModal({
                             跨专业跨选（方案外）
                           </span>
                         )}
-                        {cls.sportName && (
+                        {course.sportName && (
                           <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-cyan-100/70 text-cyan-800">
-                            {cls.sportName}
+                            {course.sportName}
                           </span>
                         )}
                         <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
                           教务课表
                         </span>
                         <span className="text-sm font-bold text-slate-900">
-                          {cls.courseName}
+                          {course.courseName}
                         </span>
                         <span className="text-xs font-semibold text-slate-600 tabular-nums">
-                          {cls.credit} 学分
+                          {course.credit} 学分
                         </span>
-                        {cls.courseNumber && (
+                        {course.courseNumber && (
                           <span className="text-[11px] font-mono text-slate-400">
-                            {cls.courseNumber}
-                            {cls.sectionNumber ? `-${cls.sectionNumber}` : ''}
+                            {course.courseNumber}
+                            {course.sectionNumber ? `-${course.sectionNumber}` : ''}
                           </span>
                         )}
                       </div>
@@ -675,26 +742,26 @@ export function SchoolCourseSearchModal({
                       <div className="flex items-center gap-3 flex-wrap text-xs text-slate-600">
                         <span className="inline-flex items-center gap-1 font-medium text-slate-800">
                           <User className="w-3.5 h-3.5 text-slate-400" />
-                          {cls.teacherName || '待定'}
+                          {course.teacherName || '待定'}
                         </span>
-                        {cls.departmentName && (
+                        {course.departmentName && (
                           <span className="inline-flex items-center gap-1">
                             <Building2 className="w-3.5 h-3.5 text-slate-400" />
-                            {cls.departmentName}
+                            {course.departmentName}
                           </span>
                         )}
                         <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[11px]">
-                          {cls.campusName || cls.campus}
+                          {course.campusName || course.campus}
                         </span>
-                        {typeof cls.capacity === 'number' && cls.capacity > 0 && (
+                        {typeof course.capacity === 'number' && course.capacity > 0 && (
                           <span className="text-[11px] text-slate-500 tabular-nums">
-                            容量 {cls.selectedCount ?? 0}/{cls.capacity}
+                            容量 {course.selectedCount ?? 0}/{course.capacity}
                           </span>
                         )}
-                        {cls.classGroup && (
+                        {course.classGroup && (
                           <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 truncate max-w-[260px]">
                             <Users className="w-3 h-3 text-slate-400 shrink-0" />
-                            {cls.classGroup}
+                            {course.classGroup}
                           </span>
                         )}
                       </div>
@@ -702,12 +769,12 @@ export function SchoolCourseSearchModal({
                       <div className="flex items-center gap-3 flex-wrap text-[11.5px] text-slate-600">
                         <span className="inline-flex items-center gap-1">
                           <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                          {cls.classTime}
+                          {course.classTime}
                         </span>
-                        {cls.teachingPlace && (
+                        {course.teachingPlace && (
                           <span className="inline-flex items-center gap-1 text-slate-500">
                             <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                            {cls.teachingPlace}
+                            {course.teachingPlace}
                           </span>
                         )}
                       </div>
@@ -716,9 +783,9 @@ export function SchoolCourseSearchModal({
                         <div className="inline-flex items-center gap-1 text-[11px] font-medium text-rose-600 bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
                           <AlertTriangle className="w-3 h-3 shrink-0" />
                           <span>
-                            与当前课表《{ev.conflictsWith[0].courseName}》
-                            {ev.conflictsWith.length > 1
-                              ? `等 ${ev.conflictsWith.length} 门课`
+                            与当前课表《{candidateEvaluation.conflictsWith[0].courseName}》
+                            {candidateEvaluation.conflictsWith.length > 1
+                              ? `等 ${candidateEvaluation.conflictsWith.length} 门课`
                               : ''}
                             时间冲突
                           </span>
@@ -732,7 +799,6 @@ export function SchoolCourseSearchModal({
                       )}
                     </div>
 
-                    {/* 右侧操作：支持按「方案内跨选」或「跨专业跨选」分类导入（体育与通识自动保持专属池） */}
                     <div className="flex flex-col items-end gap-1.5 shrink-0">
                       {!isGeneral && !isPe && (
                         <div className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 text-[10.5px]">
@@ -741,7 +807,7 @@ export function SchoolCourseSearchModal({
                             onClick={() =>
                               setPoolChoiceById((prev) => ({
                                 ...prev,
-                                [cls.teachingClassId]: 'FANKC',
+                                [course.teachingClassId]: 'FANKC',
                               }))
                             }
                             className={`px-2 py-0.5 rounded-md font-semibold transition cursor-pointer ${
@@ -757,7 +823,7 @@ export function SchoolCourseSearchModal({
                             onClick={() =>
                               setPoolChoiceById((prev) => ({
                                 ...prev,
-                                [cls.teachingClassId]: 'FAWKC',
+                                [course.teachingClassId]: 'FAWKC',
                               }))
                             }
                             className={`px-2 py-0.5 rounded-md font-semibold transition cursor-pointer ${
@@ -774,36 +840,16 @@ export function SchoolCourseSearchModal({
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          disabled={inCatalog || demoPreviewOnly}
-                          onClick={() => {
-                            const enrichedCls: CourseClass =
-                              matchedScopeInfo && selectedTargetPool === 'FANKC'
-                                ? {
-                                    ...cls,
-                                    planScope: matchedScopeInfo.planScope,
-                                    planTermLabel: matchedScopeInfo.planTermLabel || undefined,
-                                    planGroupName:
-                                      matchedPlanCourse?.groupName ||
-                                      matchedPlanCourse?.groupPath ||
-                                      undefined,
-                                    plannedSemester: matchedScopeInfo.plannedSemester,
-                                    courseNature:
-                                      matchedPlanCourse?.courseNature &&
-                                      matchedPlanCourse.courseNature !== 'unknown'
-                                        ? matchedPlanCourse.courseNature
-                                        : cls.courseNature,
-                                  }
-                                : cls;
-                            onImportCrossCourse(enrichedCls, false, selectedTargetPool);
-                          }}
+                          disabled={isInCatalog || isDemoPreviewOnly}
+                          onClick={() => handleImport(false)}
                           className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition ${
-                            inCatalog || demoPreviewOnly
+                            isInCatalog || isDemoPreviewOnly
                               ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-default'
                               : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 cursor-pointer'
                           }`}
                           title="加入左侧「选课目录」对应分类池，方便后续对比与智能排课"
                         >
-                          {inCatalog ? (
+                          {isInCatalog ? (
                             <>
                               <Check className="w-3.5 h-3.5" />
                               <span>已在目录</span>
@@ -818,39 +864,19 @@ export function SchoolCourseSearchModal({
 
                         <button
                           type="button"
-                          disabled={ev.isSelected || demoPreviewOnly}
-                          onClick={() => {
-                            const enrichedCls: CourseClass =
-                              matchedScopeInfo && selectedTargetPool === 'FANKC'
-                                ? {
-                                    ...cls,
-                                    planScope: matchedScopeInfo.planScope,
-                                    planTermLabel: matchedScopeInfo.planTermLabel || undefined,
-                                    planGroupName:
-                                      matchedPlanCourse?.groupName ||
-                                      matchedPlanCourse?.groupPath ||
-                                      undefined,
-                                    plannedSemester: matchedScopeInfo.plannedSemester,
-                                    courseNature:
-                                      matchedPlanCourse?.courseNature &&
-                                      matchedPlanCourse.courseNature !== 'unknown'
-                                        ? matchedPlanCourse.courseNature
-                                        : cls.courseNature,
-                                  }
-                                : cls;
-                            onImportCrossCourse(enrichedCls, true, selectedTargetPool);
-                          }}
+                          disabled={candidateEvaluation.isSelected || isDemoPreviewOnly}
+                          onClick={() => handleImport(true)}
                           className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition ${
-                            demoPreviewOnly
+                            isDemoPreviewOnly
                               ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
-                              : ev.isSelected
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-default'
-                              : hasConflict
-                                ? 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 cursor-pointer'
-                                : 'bg-blue-600 text-white hover:bg-blue-700 shadow-2xs cursor-pointer'
+                              : candidateEvaluation.isSelected
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-default'
+                                : hasConflict
+                                  ? 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 cursor-pointer'
+                                  : 'bg-blue-600 text-white hover:bg-blue-700 shadow-2xs cursor-pointer'
                           }`}
                         >
-                          {ev.isSelected ? (
+                          {candidateEvaluation.isSelected ? (
                             <>
                               <Check className="w-3.5 h-3.5" />
                               <span>已排入课表</span>
@@ -871,8 +897,7 @@ export function SchoolCourseSearchModal({
           )}
         </div>
 
-        {/* 底部分页 */}
-        {mode === 'live' && totalSize > pageSize && (
+        {mode === 'live' && totalSize > SEARCH_PAGE_SIZE && (
           <div className="px-5 py-3 border-t border-slate-100 bg-slate-50 flex items-center justify-between text-xs shrink-0">
             <span className="text-slate-500 tabular-nums">
               第 {page} / {totalPages} 页 · 共 {totalSize} 条
@@ -880,7 +905,7 @@ export function SchoolCourseSearchModal({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={loading || page <= 1}
+                disabled={isLoading || page <= 1}
                 onClick={() => void runLiveSearch(page - 1)}
                 className="px-3 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
               >
@@ -888,7 +913,7 @@ export function SchoolCourseSearchModal({
               </button>
               <button
                 type="button"
-                disabled={loading || page >= totalPages}
+                disabled={isLoading || page >= totalPages}
                 onClick={() => void runLiveSearch(page + 1)}
                 className="px-3 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
               >

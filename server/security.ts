@@ -1,8 +1,20 @@
 import type { NextFunction, Request, Response } from 'express';
+import {
+  DEFAULT_DEV_FRONTEND_PORT,
+  DEFAULT_SERVER_PORT,
+  MAX_SAFE_PORT,
+  MIN_SAFE_PORT,
+} from '../shared/constants.js';
+
+const MAX_SERVLET_DECODE_ROUNDS = 3;
+const MAX_SANITIZED_ERROR_LEN = 220;
+const RATE_LIMIT_COMPACT_THRESHOLD = 64;
+const HTTP_DEFAULT_PORT = 80;
+const ALLOWED_XJTU_COOKIE_SUFFIX = '.xjtu.edu.cn';
 
 /**
  * 严格出站主机白名单：仅允许访问西安交通大学官方认证与教务选课 HTTPS 域名，
- * 防止任意 *.xjtu.edu.cn 非教务子域（如镜像站、实验主机）被滥用或触发大文件流。
+ * 防止非教务子域被滥用或触发大文件流。
  */
 const ALLOWED_XJTU_HOSTS = new Set<string>([
   'login.xjtu.edu.cn',
@@ -16,31 +28,13 @@ const ALLOWED_XJTU_HOSTS = new Set<string>([
   'ehall.xjtu.edu.cn',
 ]);
 
-const ALLOWED_XJTU_COOKIE_SUFFIX = '.xjtu.edu.cn';
+/** MFA attest 认证服务主机白名单，阻止远端响应将 attestServerUrl 指向业务主机 */
+const ALLOWED_ATTEST_HOSTS = new Set<string>(['login.xjtu.edu.cn', 'attest.xjtu.edu.cn']);
 
-/**
- * MFA attest 认证服务严格主机白名单：禁止远端响应将 attestServerUrl 指向选课/教务业务主机（避免附带选课 Token）。
- */
-const ALLOWED_ATTEST_HOSTS = new Set<string>([
-  'login.xjtu.edu.cn',
-  'attest.xjtu.edu.cn',
-]);
+/** CAS 根认证票据 Cookie 名称：仅允许 login.xjtu.edu.cn 以 host-only 方式写入 */
+const RESTRICTED_CAS_COOKIES = new Set<string>(['castgc', 'tgc', 'casprivacy', 'mod_auth_cas']);
 
-/**
- * CAS 根认证票据 Cookie 名称：仅允许 login.xjtu.edu.cn 以 host-only 方式写入，
- * 阻止其他 *.xjtu.edu.cn 子域通过 Domain=.xjtu.edu.cn 实施 Cookie Tossing 覆盖。
- */
-const RESTRICTED_CAS_COOKIES = new Set<string>([
-  'castgc',
-  'tgc',
-  'casprivacy',
-  'mod_auth_cas',
-]);
-
-/**
- * 纵深防御只读黑名单（作用于深度解码并剥离 Servlet 矩阵参数后的规范路径）：
- * 永久禁止任何选课/退课/评教/保存/删除类写入端点。
- */
+/** 纵深防御只读黑名单：永久禁止选课/退课/评教/保存/删除类写入端点 */
 const FORBIDDEN_WRITE_PATTERNS: RegExp[] = [
   /\/elective\/volunteer\.do(?:$|\?)/i,
   /\/elective\/deleteVolunteer\.do(?:$|\?)/i,
@@ -52,9 +46,6 @@ const FORBIDDEN_WRITE_PATTERNS: RegExp[] = [
   /\/addXsPgysjg\.do(?:$|\?)/i,
 ];
 
-/**
- * 选课系统 (xkfw.xjtu.edu.cn) 显式只读路径白名单（按 HTTP 方法区分）
- */
 const ALLOWED_XKFW_GET_PATHS: RegExp[] = [
   /^\/$/,
   /^\/xsxkapp$/i,
@@ -76,9 +67,6 @@ const ALLOWED_XKFW_POST_PATHS: RegExp[] = [
   /^\/xsxkapp\/sys\/xsxkapp\/elective\/sportCourse\.do$/i,
 ];
 
-/**
- * 本科教务系统 (jwxt.xjtu.edu.cn) 显式只读路径白名单（按 HTTP 方法区分）
- */
 const ALLOWED_JWXT_GET_PATHS: RegExp[] = [
   /^\/$/,
   /^\/jwapp$/i,
@@ -103,29 +91,64 @@ const ALLOWED_JWXT_POST_PATHS: RegExp[] = [
   /^\/jwapp\/sys\/wdkb\/modules\/xskcb\/xswpkc\.do$/i,
 ];
 
-export function isAllowedXjtuHost(hostname: string): boolean {
-  const lower = hostname.trim().toLowerCase();
-  return ALLOWED_XJTU_HOSTS.has(lower);
+const SENSITIVE_KV_REGEX =
+  /(["']?\b(?:token|cookie|set-cookie|password|passwd|authorization|ticket|castgc|tgc|jsessionid|gid|secstate|mfastate|employeeno)\b["']?)\s*(?:[:=]|%3[dD])\s*(?:"[^"]*"|'[^']*'|[^\s,;&"'}\]]+)/gi;
+const CAS_TICKET_TOKEN_REGEX = /\b(?:ST|TGT)-[A-Za-z0-9._-]{6,}/g;
+const LOCAL_HOST_PATTERN = /^(127\.0\.0\.1|localhost)(?::(\d{1,5}))?$/i;
+const LOCAL_ORIGIN_PATTERN = /^http:\/\/(127\.0\.0\.1|localhost)(?::(\d{1,5}))?$/i;
+
+const STATIC_PAGE_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "worker-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+].join('; ');
+
+const API_CSP = "default-src 'none'; frame-ancestors 'none'";
+
+export interface LocalSecurityOptions {
+  allowDevOrigin?: boolean;
+  devPort?: number;
+  extraAllowedPorts?: number[];
 }
 
+interface RateLimitOptions {
+  windowMs: number;
+  max: number;
+  message?: string;
+}
+
+function isAllowedXjtuHost(hostname: string): boolean {
+  return ALLOWED_XJTU_HOSTS.has(hostname.trim().toLowerCase());
+}
+
+/**
+ * 判断主机名是否属于受信任的 MFA attest 服务主机。
+ */
 export function isAllowedAttestHost(hostname: string): boolean {
-  const lower = hostname.trim().toLowerCase();
-  return ALLOWED_ATTEST_HOSTS.has(lower);
+  return ALLOWED_ATTEST_HOSTS.has(hostname.trim().toLowerCase());
 }
 
+/**
+ * 判断 Cookie 名称是否属于仅允许 login.xjtu.edu.cn 设置的 CAS 根认证票据。
+ */
 export function isRestrictedCasCookieName(name: string): boolean {
   return RESTRICTED_CAS_COOKIES.has(name.trim().toLowerCase());
 }
 
 /**
- * 模拟 Java Servlet / Tomcat / Spring 容器的路径规范化：
- * 1) 多轮百分号解码（阻断 %76olunteer.do 与双重编码绕过）
- * 2) 拒绝控制字符与反斜杠
- * 3) 按段剥离 Servlet 矩阵参数（如 ;jsessionid=...）、折叠重复斜杠与 . / ..、移除非根尾部斜杠
+ * 模拟 Java Servlet / Tomcat / Spring 容器路径规范化：多轮百分号解码、拒绝控制字符/反斜杠、
+ * 剥离矩阵参数（;jsessionid=...）并折叠 . / .. 与重复斜杠。
  */
 export function normalizeServletPath(rawPathname: string): string {
   let decoded = rawPathname || '/';
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < MAX_SERVLET_DECODE_ROUNDS; i++) {
     try {
       const next = decodeURIComponent(decoded);
       if (next === decoded) break;
@@ -155,11 +178,11 @@ function isAllowedHostEndpoint(hostname: string, normalizedPath: string, method:
   const isReadMethod = method === 'GET' || method === 'HEAD';
   if (hostname === 'xkfw.xjtu.edu.cn') {
     const rules = isReadMethod ? ALLOWED_XKFW_GET_PATHS : ALLOWED_XKFW_POST_PATHS;
-    return rules.some((re) => re.test(normalizedPath));
+    return rules.some((rule) => rule.test(normalizedPath));
   }
   if (hostname === 'jwxt.xjtu.edu.cn') {
     const rules = isReadMethod ? ALLOWED_JWXT_GET_PATHS : ALLOWED_JWXT_POST_PATHS;
-    return rules.some((re) => re.test(normalizedPath));
+    return rules.some((rule) => rule.test(normalizedPath));
   }
   return true;
 }
@@ -170,11 +193,8 @@ function isXjtuDomainOrSubdomain(hostname: string): boolean {
 }
 
 /**
- * 校验出站请求 URL：
- * 1) 强制 HTTPS 且禁止 URL 内嵌明文凭据，仅允许 GET/POST/HEAD 方法
- * 2) 严格限制域名在西交官方认证/教务选课主机白名单内（防止 SSRF 与恶意重定向）
- * 3) 对路径做 Java Servlet 规范化（防百分号编码、矩阵参数 ;jsessionid、双斜杠与尾部斜杠绕过）
- * 4) 拒绝一切已知选课/退课写入接口，并对 xkfw / jwxt 启用显式只读路径白名单访问控制
+ * 校验出站请求 URL 与 HTTP 方法：强制 HTTPS、无内嵌凭据、命中官方主机白名单，
+ * 并对 xkfw/jwxt 启用 Servlet 规范化后的严格只读白名单与写接口黑名单双重拦截。
  */
 export function assertSafeXjtuUrl(url: URL, method = 'GET'): void {
   const upperMethod = method.trim().toUpperCase();
@@ -194,12 +214,9 @@ export function assertSafeXjtuUrl(url: URL, method = 'GET'): void {
 
   const normalizedPath = normalizeServletPath(url.pathname);
   const pathAndQuery = `${normalizedPath}${url.search}`;
-  for (const re of FORBIDDEN_WRITE_PATTERNS) {
-    if (re.test(pathAndQuery)) {
-      throw new Error(`安全拦截：严格只读模式禁止调用写入接口 (${upperMethod} ${normalizedPath})`);
-    }
+  if (FORBIDDEN_WRITE_PATTERNS.some((pattern) => pattern.test(pathAndQuery))) {
+    throw new Error(`安全拦截：严格只读模式禁止调用写入接口 (${upperMethod} ${normalizedPath})`);
   }
-
   if (!isAllowedHostEndpoint(hostname, normalizedPath, upperMethod)) {
     throw new Error(
       `安全拦截：严格只读白名单拒绝访问未授权端点 (${upperMethod} ${hostname}${normalizedPath})`,
@@ -208,34 +225,38 @@ export function assertSafeXjtuUrl(url: URL, method = 'GET'): void {
 }
 
 /**
- * 防止上游通过 Set-Cookie 设置过宽的公共后缀域（如 Domain=.edu.cn 或 .cn）导致 Cookie 泄漏
+ * 防止上游通过 Set-Cookie 设置过宽的公共后缀域（如 .edu.cn / .cn）导致 Cookie 泄漏。
  */
 export function isSafeCookieDomain(requestHost: string, cookieDomain: string): boolean {
   const reqLower = requestHost.toLowerCase();
   const domLower = cookieDomain.replace(/^\./, '').toLowerCase();
-  if (!domLower || domLower.includes('..') || !domLower.includes('.')) return false;
-  if (reqLower !== domLower && !reqLower.endsWith(`.${domLower}`)) return false;
-  // 若目标本身在 xjtu.edu.cn 域内，则 Cookie Domain 不得比 xjtu.edu.cn 更宽
-  if (isXjtuDomainOrSubdomain(reqLower) && !isXjtuDomainOrSubdomain(domLower)) {
+  if (
+    !domLower ||
+    domLower.includes('..') ||
+    !domLower.includes('.') ||
+    (reqLower !== domLower && !reqLower.endsWith(`.${domLower}`))
+  ) {
     return false;
   }
-  return true;
+  return !(isXjtuDomainOrSubdomain(reqLower) && !isXjtuDomainOrSubdomain(domLower));
 }
 
+/**
+ * 检测字符串是否包含 CR/LF 或非法 ASCII 控制字符（允许水平制表符）。
+ */
 export function hasControlChars(value: string): boolean {
   return /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\r\n]/.test(value);
 }
 
+/**
+ * 检测 Cookie 键值或属性中是否包含任意 ASCII 控制字符（含制表符）。
+ */
 export function hasCookieControlChars(value: string): boolean {
   return /[\x00-\x1F\x7F]/.test(value);
 }
 
-const SENSITIVE_KV_REGEX =
-  /(["']?\b(?:token|cookie|set-cookie|password|passwd|authorization|ticket|castgc|tgc|jsessionid|gid|secstate|mfastate|employeeno)\b["']?)\s*(?:[:=]|%3[dD])\s*(?:"[^"]*"|'[^']*'|[^\s,;&"'}\]]+)/gi;
-const CAS_TICKET_TOKEN_REGEX = /\b(?:ST|TGT)-[A-Za-z0-9._-]{6,}/g;
-
 /**
- * 清理返回给前端的异常消息，避免透出 Cookie、Token、JSON 凭据、URL 编码 CAS ticket、学号参数或整页上游 HTML
+ * 清理返回给前端的异常消息，脱敏 Cookie、Token、凭据键值对、CAS Ticket 及上游整页 HTML。
  */
 export function sanitizeErrorMessage(err: unknown, fallback = '请求处理失败'): string {
   const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : fallback;
@@ -248,14 +269,14 @@ export function sanitizeErrorMessage(err: unknown, fallback = '请求处理失�
     .replace(CAS_TICKET_TOKEN_REGEX, '[REDACTED_TICKET]')
     .trim();
   if (!cleaned) return fallback;
-  return cleaned.length > 220 ? `${cleaned.slice(0, 220)}…` : cleaned;
+  return cleaned.length > MAX_SANITIZED_ERROR_LEN
+    ? `${cleaned.slice(0, MAX_SANITIZED_ERROR_LEN)}…`
+    : cleaned;
 }
 
-const LOCAL_HOST_PATTERN = /^(127\.0\.0\.1|localhost)(?::(\d{1,5}))?$/i;
-const LOCAL_ORIGIN_PATTERN = /^http:\/\/(127\.0\.0\.1|localhost)(?::(\d{1,5}))?$/i;
-
-export const DEFAULT_DEV_FRONTEND_PORT = 18720;
-
+/**
+ * 校验本地 Host 请求头是否指向 127.0.0.1 / localhost 且匹配预期监听端口（防御 DNS Rebinding）。
+ */
 export function isAllowedLocalHost(
   hostHeader: string | undefined,
   expectedPort?: number,
@@ -263,12 +284,14 @@ export function isAllowedLocalHost(
   if (!hostHeader) return false;
   const match = hostHeader.trim().match(LOCAL_HOST_PATTERN);
   if (!match) return false;
-  const port = match[2] ? Number(match[2]) : 80;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
-  if (expectedPort !== undefined && port !== expectedPort) return false;
-  return true;
+  const port = match[2] ? Number(match[2]) : HTTP_DEFAULT_PORT;
+  if (!Number.isInteger(port) || port < 1 || port > MAX_SAFE_PORT) return false;
+  return expectedPort === undefined || port === expectedPort;
 }
 
+/**
+ * 校验 Origin 请求头是否来自受信任的本机回环端口白名单。
+ */
 export function isAllowedLocalOrigin(
   originHeader: string | undefined,
   allowedPorts?: ReadonlySet<number>,
@@ -276,32 +299,14 @@ export function isAllowedLocalOrigin(
   if (!originHeader) return true;
   const match = originHeader.trim().match(LOCAL_ORIGIN_PATTERN);
   if (!match) return false;
-  if (match[2]) {
-    const port = Number(match[2]);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
-    if (allowedPorts && allowedPorts.size > 0) {
-      return allowedPorts.has(port);
-    }
-    return true;
-  }
-  if (allowedPorts && allowedPorts.size > 0) {
-    return allowedPorts.has(80);
-  }
-  return true;
-}
-
-export interface LocalSecurityOptions {
-  allowDevOrigin?: boolean;
-  devPort?: number;
-  extraAllowedPorts?: number[];
+  const port = match[2] ? Number(match[2]) : HTTP_DEFAULT_PORT;
+  if (!Number.isInteger(port) || port < 1 || port > MAX_SAFE_PORT) return false;
+  return !allowedPorts || allowedPorts.size === 0 || allowedPorts.has(port);
 }
 
 /**
- * 本地代理服务综合安全中间件：
- * 1) Host 头精确本地端口白名单校验（防御 DNS Rebinding 攻击）
- * 2) 严格精确端口 Origin 白名单 + CORS（阻止外部站点及本机其他任意端口服务跨域读写会话）
- * 3) Sec-Fetch-Site 与全量 API（除无敏 GET /api/health）强制 X-XJTU-Planner: 1 校验
- * 4) 全面浏览器安全响应头（静态页严格 CSP + API 响应 default-src 'none' CSP + no-store）
+ * 创建本地代理综合安全中间件：强制 Host 防 DNS Rebinding、精确端口级 Origin 白名单、
+ * Sec-Fetch-Site 与 X-XJTU-Planner 自定义头 CSRF 防护及浏览器安全响应头。
  */
 export function createLocalSecurityMiddleware(options: LocalSecurityOptions = {}) {
   const allowDevOrigin = options.allowDevOrigin ?? false;
@@ -309,7 +314,6 @@ export function createLocalSecurityMiddleware(options: LocalSecurityOptions = {}
   const extraPorts = options.extraAllowedPorts ?? [];
 
   return (req: Request, res: Response, next: NextFunction): void => {
-    // 1. 基础安全响应头
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -319,26 +323,11 @@ export function createLocalSecurityMiddleware(options: LocalSecurityOptions = {}
     const isApi = apiPath === '/api' || apiPath.startsWith('/api/');
     if (isApi) {
       res.setHeader('Cache-Control', 'no-store, max-age=0');
-      res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+      res.setHeader('Content-Security-Policy', API_CSP);
     } else {
-      res.setHeader(
-        'Content-Security-Policy',
-        [
-          "default-src 'self'",
-          "script-src 'self'",
-          "worker-src 'self'",
-          "style-src 'self' 'unsafe-inline'",
-          "img-src 'self' data: blob:",
-          "font-src 'self' data:",
-          "connect-src 'self'",
-          "frame-ancestors 'none'",
-          "base-uri 'self'",
-          "form-action 'self'",
-        ].join('; '),
-      );
+      res.setHeader('Content-Security-Policy', STATIC_PAGE_CSP);
     }
 
-    // 2. Host 校验（防 DNS Rebinding）
     const localPort =
       typeof req.socket?.localPort === 'number' && req.socket.localPort > 0
         ? req.socket.localPort
@@ -349,7 +338,6 @@ export function createLocalSecurityMiddleware(options: LocalSecurityOptions = {}
       return;
     }
 
-    // 3. 精确端口级 Origin 白名单与 CORS 回显（仅允许当前服务端口及显式开启的专属开发端口）
     const allowedPorts = new Set<number>(extraPorts);
     if (localPort !== undefined) allowedPorts.add(localPort);
     if (allowDevOrigin) allowedPorts.add(devPort);
@@ -371,7 +359,6 @@ export function createLocalSecurityMiddleware(options: LocalSecurityOptions = {}
       return;
     }
 
-    // 4. API 跨站与跨端口防护（Sec-Fetch-Site + 全量 API 自定义请求头校验，仅放行无敏只读 /api/health）
     if (isApi) {
       const fetchSite =
         typeof req.headers['sec-fetch-site'] === 'string'
@@ -390,13 +377,9 @@ export function createLocalSecurityMiddleware(options: LocalSecurityOptions = {}
       const method = req.method.toUpperCase();
       const isPublicHealthCheck =
         (method === 'GET' || method === 'HEAD') && apiPath === '/api/health';
-
-      if (!isPublicHealthCheck) {
-        const customHeader = req.headers['x-xjtu-planner'];
-        if (customHeader !== '1') {
-          res.status(403).json({ error: '缺少合法客户端请求头（CSRF / 跨端口防护）' });
-          return;
-        }
+      if (!isPublicHealthCheck && req.headers['x-xjtu-planner'] !== '1') {
+        res.status(403).json({ error: '缺少合法客户端请求头（CSRF / 跨端口防护）' });
+        return;
       }
     }
 
@@ -404,14 +387,8 @@ export function createLocalSecurityMiddleware(options: LocalSecurityOptions = {}
   };
 }
 
-export interface RateLimitOptions {
-  windowMs: number;
-  max: number;
-  message?: string;
-}
-
 /**
- * 轻量级内存滑动窗口限流中间件，防止高频重试认证/发短信/全量抓取触发学校风控
+ * 创建内存滑动窗口限流中间件，防止高频重试认证/发短信/全量抓取触发学校风控。
  */
 export function createRateLimiter(options: RateLimitOptions) {
   let hits: number[] = [];
@@ -424,12 +401,11 @@ export function createRateLimiter(options: RateLimitOptions) {
     while (head < hits.length && hits[head] <= cutoff) {
       head++;
     }
-    if (head > 64 && head * 2 >= hits.length) {
+    if (head > RATE_LIMIT_COMPACT_THRESHOLD && head * 2 >= hits.length) {
       hits = hits.slice(head);
       head = 0;
     }
-    const activeCount = hits.length - head;
-    if (activeCount >= max) {
+    if (hits.length - head >= max) {
       const retryAfterSec = Math.max(1, Math.ceil((hits[head] + windowMs - now) / 1000));
       res.setHeader('Retry-After', String(retryAfterSec));
       res.status(429).json({ error: message });
@@ -441,12 +417,11 @@ export function createRateLimiter(options: RateLimitOptions) {
 }
 
 /**
- * 解析并校验监听端口
+ * 解析并校验合法的非特权本地监听端口号（1024..65535），无效时回退至默认端口。
  */
-export function parseSafePort(raw: string | undefined, fallback = 18721): number {
-  if (!raw) return fallback;
-  if (!/^\d+$/.test(raw.trim())) return fallback;
-  const n = Number(raw.trim());
-  if (!Number.isInteger(n) || n < 1024 || n > 65535) return fallback;
-  return n;
+export function parseSafePort(raw: string | undefined, fallback = DEFAULT_SERVER_PORT): number {
+  const trimmed = raw?.trim() ?? '';
+  if (!/^\d+$/.test(trimmed)) return fallback;
+  const port = Number(trimmed);
+  return port >= MIN_SAFE_PORT && port <= MAX_SAFE_PORT ? port : fallback;
 }
