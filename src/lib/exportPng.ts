@@ -20,7 +20,7 @@ export interface PngExportOptions {
 /**
  * 纯 Canvas 2x 高清课表渲染导出器，生成干净美观的 PNG 课表图片。
  */
-export function exportTimetablePng(opts: PngExportOptions): void {
+export async function exportTimetablePng(opts: PngExportOptions): Promise<void> {
   const { planName, termLabel, classes, selectedWeek, season, showWeekend } = opts;
   const days = showWeekend ? 7 : 5;
   const periods = 11;
@@ -43,7 +43,7 @@ export function exportTimetablePng(opts: PngExportOptions): void {
   canvas.width = width * scale;
   canvas.height = height * scale;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) throw new Error('无法取得 Canvas 绘图环境');
 
   ctx.scale(scale, scale);
 
@@ -227,15 +227,21 @@ export function exportTimetablePng(opts: PngExportOptions): void {
 
   const filename = `${sanitizeFilename(planName, 'schedule')}-${sanitizeFilename(weekTag, 'all')}.png`;
   if (typeof canvas.toBlob === 'function') {
-    canvas.toBlob((blob) => {
-      if (!blob) return;
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.download = filename;
-      link.href = url;
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((result) => {
+        if (result) resolve(result);
+        else reject(new Error('无法生成 PNG 图片'));
+      }, 'image/png');
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.download = filename;
+    link.href = url;
+    try {
       link.click();
+    } finally {
       setTimeout(() => URL.revokeObjectURL(url), 10_000);
-    }, 'image/png');
+    }
     return;
   }
 
@@ -263,33 +269,31 @@ function drawRoundRect(
   ctx.closePath();
 }
 
-function wrapText(
-  ctx: CanvasRenderingContext2D,
+export function wrapText(
+  ctx: Pick<CanvasRenderingContext2D, 'measureText'>,
   text: string,
   maxWidth: number,
   maxLines: number,
 ): string[] {
+  if (maxLines <= 0 || maxWidth <= 0) return [];
   const lines: string[] = [];
   let line = '';
   for (const ch of text) {
-    const test = line + ch;
-    if (ctx.measureText(test).width > maxWidth && line.length > 0) {
-      lines.push(line);
-      line = ch;
-      if (lines.length >= maxLines - 1) break;
-    } else {
-      line = test;
-    }
-  }
-  if (line) {
-    let finalLine = line;
-    if (lines.length === maxLines - 1 && text.length > lines.join('').length + line.length) {
-      while (finalLine.length > 1 && ctx.measureText(`${finalLine}…`).width > maxWidth) {
-        finalLine = finalLine.slice(0, -1);
+    if (ctx.measureText(line + ch).width > maxWidth) {
+      if (lines.length === maxLines - 1) {
+        const chars = [...line];
+        while (chars.length && ctx.measureText(chars.join('') + '…').width > maxWidth) {
+          chars.pop();
+        }
+        if (ctx.measureText('…').width <= maxWidth) lines.push(chars.join('') + '…');
+        return lines;
       }
-      finalLine += '…';
+      if (line) lines.push(line);
+      line = ch;
+    } else {
+      line += ch;
     }
-    lines.push(finalLine);
   }
+  if (line) lines.push(line);
   return lines;
 }

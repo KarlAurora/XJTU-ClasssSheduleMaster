@@ -974,15 +974,19 @@ export default function App() {
     const classes = plan.selections
       .map((sel) => cmap.get(sel.teachingClassId))
       .filter((c): c is CourseClass => Boolean(c));
-    exportTimetablePng({
-      planName: plan.name,
-      termLabel: ws.catalog.termLabel,
-      classes,
-      selectedWeek,
-      season: ws.season,
-      showWeekend: ws.showWeekend,
-    });
-    showToast('已导出高清课表 PNG 图片');
+    try {
+      await exportTimetablePng({
+        planName: plan.name,
+        termLabel: ws.catalog.termLabel,
+        classes,
+        selectedWeek,
+        season: ws.season,
+        showWeekend: ws.showWeekend,
+      });
+      showToast('已导出高清课表 PNG 图片');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'PNG 导出失败');
+    }
   }, [selectedWeek, showToast]);
 
   const handleClickEmptySlot = useCallback((dayOfWeek: number, period: number) => {
