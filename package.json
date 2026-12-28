@@ -1,6 +1,6 @@
 {
   "name": "xjtu-class-schedule-master",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "description": "西安交通大学正式选课前模拟选课、培养计划追踪、跨选规划与课表预览工具",
   "type": "module",
