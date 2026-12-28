@@ -41,6 +41,30 @@ describe('CookieJar', () => {
     expect(jar.getCookieHeader(xkfwUrl)).not.toContain('JSESSIONID=');
   });
 
+  it('honors Max-Age over Expires in either order and ignores invalid Max-Age', () => {
+    const jar = new CookieJar();
+    const url = new URL('https://login.xjtu.edu.cn/cas/login');
+    const past = 'Thu, 01 Jan 1970 00:00:00 GMT';
+    const future = 'Fri, 01 Jan 2099 00:00:00 GMT';
+    for (const attributes of [
+      `Expires=${past}; Max-Age=60`,
+      `Max-Age=60; Expires=${past}`,
+    ]) {
+      jar.setFromHeader(`SESSION=valid; ${attributes}`, url);
+      expect(jar.getCookieHeader(url)).toContain('SESSION=valid');
+    }
+    for (const attributes of [
+      `Expires=${future}; Max-Age=0`,
+      `Max-Age=0; Expires=${future}`,
+    ]) {
+      jar.setFromHeader('SESSION=valid', url);
+      jar.setFromHeader(`SESSION=old; ${attributes}`, url);
+      expect(jar.getCookieHeader(url)).not.toContain('SESSION=');
+    }
+    jar.setFromHeader(`SESSION=valid; Max-Age=0oops; Expires=${future}`, url);
+    expect(jar.getCookieHeader(url)).toContain('SESSION=valid');
+  });
+
   it('enforces timeout and abortAll during stalled response body streaming and strips headers across cross-origin redirects', async () => {
     const origFetch = globalThis.fetch;
     try {
