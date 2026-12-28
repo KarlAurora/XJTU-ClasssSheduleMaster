@@ -647,3 +647,16 @@ export function isPracticeOrInternshipCourse(input: PracticeDetectionInput): boo
 export function isUnscheduledCourse(cls: Pick<CourseClass, 'sessions'>): boolean {
   return !cls.sessions || cls.sessions.length === 0;
 }
+
+/** 课程浏览默认展示主修推荐与方案内跨选，其他池仍可单独查看。 */
+export type CoursePoolFilter = 'ALL' | 'IN_PLAN' | 'PRESELECTED' | CoursePoolType;
+
+export function matchesCoursePoolFilter(
+  course: Pick<CourseClass, 'classType' | 'isPreselected'>,
+  filter: CoursePoolFilter,
+): boolean {
+  if (filter === 'ALL') return true;
+  if (filter === 'IN_PLAN') return course.classType === 'TJKC' || course.classType === 'FANKC';
+  if (filter === 'PRESELECTED') return Boolean(course.isPreselected);
+  return course.classType === filter;
+}

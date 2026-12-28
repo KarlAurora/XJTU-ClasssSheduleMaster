@@ -38,6 +38,8 @@ import {
   formatPeGroupName,
   isPracticeOrInternshipCourse,
   isUnscheduledCourse,
+  matchesCoursePoolFilter,
+  type CoursePoolFilter,
   resolveCourseNature,
 } from '@shared/courseClassification';
 import { PLAN_SCOPE_META } from '@shared/programPlan';
@@ -71,12 +73,12 @@ interface CourseExplorerProps {
   onSyncTrainingPlan?: () => Promise<void>;
 }
 
-type PoolFilter = 'ALL' | 'PRESELECTED' | CoursePoolType;
+type PoolFilter = CoursePoolFilter;
 type NatureFilter = 'ALL' | CourseNature;
 type PlanScopeFilter = 'ALL' | 'cross_year' | PlanScopeType;
 
 const POOL_TABS: Array<{ key: PoolFilter; label: string }> = [
-  { key: 'ALL', label: '全部' },
+  { key: 'IN_PLAN', label: '主修与方案内' },
   { key: 'TJKC', label: '主修推荐' },
   { key: 'FANKC', label: '方案内跨选' },
   { key: 'FAWKC', label: '跨专业跨选' },
@@ -84,6 +86,7 @@ const POOL_TABS: Array<{ key: PoolFilter; label: string }> = [
   { key: 'TYKC', label: '体育' },
   { key: 'MANUAL', label: '自定义' },
   { key: 'PRESELECTED', label: '系统已选' },
+  { key: 'ALL', label: '全部' },
 ];
 
 const POOL_PRIORITY: Record<CoursePoolType, number> = {
@@ -151,7 +154,7 @@ export const CourseExplorer = memo(function CourseExplorer({
   onOpenSchoolCourseSearch,
   onSyncTrainingPlan,
 }: CourseExplorerProps) {
-  const [poolFilter, setPoolFilter] = useState<PoolFilter>('ALL');
+  const [poolFilterChoice, setPoolFilter] = useState<PoolFilter | null>(null);
   const [natureFilter, setNatureFilter] = useState<NatureFilter>('ALL');
   const [planScopeFilter, setPlanScopeFilter] = useState<PlanScopeFilter>('ALL');
   const [sportFilter, setSportFilter] = useState<string>('ALL');
@@ -243,6 +246,7 @@ export const CourseExplorer = memo(function CourseExplorer({
   const poolCounts = useMemo(() => {
     const counts: Record<PoolFilter, number> = {
       ALL: allCourses.length,
+      IN_PLAN: 0,
       PRESELECTED: 0,
       TJKC: 0,
       FANKC: 0,
@@ -253,10 +257,13 @@ export const CourseExplorer = memo(function CourseExplorer({
     };
     for (const c of allCourses) {
       counts[c.classType]++;
+      if (matchesCoursePoolFilter(c, 'IN_PLAN')) counts.IN_PLAN++;
       if (c.isPreselected) counts.PRESELECTED++;
     }
     return counts;
   }, [allCourses]);
+  // 仅有全校教务目录时，默认展示全部，避免首屏为空。
+  const poolFilter = poolFilterChoice ?? (poolCounts.IN_PLAN > 0 ? 'IN_PLAN' : 'ALL');
 
   // 统计当前选课池下各细分性质课程数（复用预计算索引）
   const natureCounts = useMemo(() => {
@@ -272,10 +279,7 @@ export const CourseExplorer = memo(function CourseExplorer({
     };
     for (const item of indexedCourses) {
       const c = item.course;
-      if (poolFilter === 'PRESELECTED' && !c.isPreselected) continue;
-      if (poolFilter !== 'ALL' && poolFilter !== 'PRESELECTED' && c.classType !== poolFilter) {
-        continue;
-      }
+      if (!matchesCoursePoolFilter(c, poolFilter)) continue;
       counts.ALL++;
       counts[item.nature]++;
     }
@@ -343,11 +347,7 @@ export const CourseExplorer = memo(function CourseExplorer({
 
     for (const item of indexedCourses) {
       const c = item.course;
-      if (poolFilter === 'PRESELECTED') {
-        if (!c.isPreselected) continue;
-      } else if (poolFilter !== 'ALL' && c.classType !== poolFilter) {
-        continue;
-      }
+      if (!matchesCoursePoolFilter(c, poolFilter)) continue;
 
       if (natureFilter !== 'ALL' && item.nature !== natureFilter) {
         continue;
@@ -604,6 +604,7 @@ export const CourseExplorer = memo(function CourseExplorer({
         <div className="flex flex-wrap gap-1">
           {POOL_TABS.filter(
             (t) =>
+              t.key === poolFilter ||
               t.key === 'ALL' ||
               t.key === 'FANKC' ||
               t.key === 'FAWKC' ||
