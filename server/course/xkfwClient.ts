@@ -779,6 +779,9 @@ export class XkfwReadOnlyClient {
       }
     }
 
+    if (resp.status < 200 || resp.status >= 300) {
+      throw new Error(`选课系统请求失败（HTTP ${resp.status}）`);
+    }
     try {
       return JSON.parse(resp.bodyText) as T;
     } catch {
@@ -861,10 +864,6 @@ export class XkfwReadOnlyClient {
   }> {
     await this.ensureAlive();
     const opEpoch = this.cas.currentEpoch;
-    this.cas.batchCode = batchCode;
-    this.cas.batchType = this.batchTypeMap.get(batchCode) || '';
-    this.clearCache();
-
     // 并行触发进入轮次与字典拉取（xkxf.do 返回学生默认校区，dictionary.do 返回校区与课程性质字典）
     const [xkxfResult, dictResult] = await Promise.allSettled([
       this.requestJson<{ data?: { campus?: string } }>(
@@ -894,7 +893,13 @@ export class XkfwReadOnlyClient {
       throw new Error('会话已重置，操作已取消');
     }
 
-    if (xkxfResult.status === 'fulfilled' && xkxfResult.value.data?.campus) {
+    if (xkxfResult.status === 'rejected') {
+      throw new Error('进入选课轮次失败，请重试');
+    }
+    this.cas.batchCode = batchCode;
+    this.cas.batchType = this.batchTypeMap.get(batchCode) || '';
+    this.clearCache();
+    if (xkxfResult.value.data?.campus) {
       this.cas.campus = asString(xkxfResult.value.data.campus);
     }
 
@@ -1069,41 +1074,36 @@ export class XkfwReadOnlyClient {
     // 兼容部分选课接口（如体育课/公选课）在服务端强制限制 pageSize（如 10 或 20）的情况：
     // 首页返回条数小于请求页大小但 totalCount 更大时，先探测第 2 页验证真实分页大小再并发拉齐。
     if (firstRawLen < REQUEST_PAGE_SIZE) {
-      try {
-        const probeJson = await this.requestJson<unknown>(
-          url,
-          {
-            method: 'POST',
-            form: { querySetting: makeQuerySetting(1) },
-          },
-          opEpoch,
-        );
-        const { rawList: probeRawList } = extractXkfwPagePayload(probeJson);
-        const probeNormalized = normalizeXkfwRecords(
-          probeRawList,
-          classType,
-          campusMap,
-          campus,
-          this.dictionaryMaps,
-          strictVerifyPe,
-        );
-        let addedOnProbe = 0;
-        for (const c of probeNormalized) {
-          if (!merged.has(c.teachingClassId)) {
-            merged.set(c.teachingClassId, c);
-            addedOnProbe++;
-          }
+      const probeJson = await this.requestJson<unknown>(
+        url,
+        {
+          method: 'POST',
+          form: { querySetting: makeQuerySetting(1) },
+        },
+        opEpoch,
+      );
+      const { rawList: probeRawList } = extractXkfwPagePayload(probeJson);
+      const probeNormalized = normalizeXkfwRecords(
+        probeRawList,
+        classType,
+        campusMap,
+        campus,
+        this.dictionaryMaps,
+        strictVerifyPe,
+      );
+      let addedOnProbe = 0;
+      for (const c of probeNormalized) {
+        if (!merged.has(c.teachingClassId)) {
+          merged.set(c.teachingClassId, c);
+          addedOnProbe++;
         }
-        if (addedOnProbe === 0) {
-          // totalCount 统计的是嵌套教学班数而非父课程数，首页已拉全，直接结束
-          return Array.from(merged.values());
-        }
-        effectivePageSize = firstRawLen;
-        startPage = 2;
-      } catch (err) {
-        if (this.cas.currentEpoch !== opEpoch) throw err;
+      }
+      if (addedOnProbe === 0) {
+        // totalCount 统计的是嵌套教学班数而非父课程数，首页已拉全，直接结束
         return Array.from(merged.values());
       }
+      effectivePageSize = firstRawLen;
+      startPage = 2;
     } else {
       effectivePageSize = firstRawLen;
     }
@@ -1118,28 +1118,23 @@ export class XkfwReadOnlyClient {
         remainingPages,
         UPSTREAM_CONCURRENCY,
         async (page) => {
-          try {
-            const pj = await this.requestJson<unknown>(
-              url,
-              {
-                method: 'POST',
-                form: { querySetting: makeQuerySetting(page) },
-              },
-              opEpoch,
-            );
-            const { rawList } = extractXkfwPagePayload(pj);
-            return normalizeXkfwRecords(
-              rawList,
-              classType,
-              campusMap,
-              campus,
-              this.dictionaryMaps,
-              strictVerifyPe,
-            );
-          } catch (err) {
-            if (this.cas.currentEpoch !== opEpoch) throw err;
-            return [] as CourseClass[];
-          }
+          const pj = await this.requestJson<unknown>(
+            url,
+            {
+              method: 'POST',
+              form: { querySetting: makeQuerySetting(page) },
+            },
+            opEpoch,
+          );
+          const { rawList } = extractXkfwPagePayload(pj);
+          return normalizeXkfwRecords(
+            rawList,
+            classType,
+            campusMap,
+            campus,
+            this.dictionaryMaps,
+            strictVerifyPe,
+          );
         },
       );
       for (const pageCourses of pageLists) {
@@ -1166,9 +1161,11 @@ export class XkfwReadOnlyClient {
         : [{ endpoint: cfg.endpoint, isPublicCourse: cfg.isPublicCourse, isMajor: '1' }];
 
     let lastErr: unknown = null;
+    let hadSuccessfulAttempt = false;
     for (const attempt of attempts) {
       try {
         const list = await this.fetchEndpointPages(classType, campus, opEpoch, attempt);
+        hadSuccessfulAttempt = true;
         if (list.length > 0 || attempts.length === 1) {
           return list;
         }
@@ -1179,7 +1176,7 @@ export class XkfwReadOnlyClient {
       }
     }
 
-    if (lastErr && attempts.length === 1) throw lastErr;
+    if (lastErr && !hadSuccessfulAttempt) throw lastErr;
     return [];
   }
 
@@ -1214,6 +1211,7 @@ export class XkfwReadOnlyClient {
   public async syncCatalog(
     campusCodes?: string[],
     pools: Array<Exclude<CoursePoolType, 'MANUAL'>> = ALL_POOLS,
+    warnings: string[] = [],
   ): Promise<CatalogSnapshot> {
     if (this.syncInFlight) {
       throw new Error('正在同步课程目录，请等待当前同步完成');
@@ -1238,17 +1236,17 @@ export class XkfwReadOnlyClient {
         }
       }
 
-      const [selectedList, poolResults] = await Promise.all([
-        this.querySelected().catch(() => [] as CourseClass[]),
-        mapWithConcurrency(tasks, UPSTREAM_CONCURRENCY, async ({ campus, pool }) => {
-          try {
-            return await this.queryPool(pool, campus, '', true);
-          } catch {
-            // 某些轮次可能暂未开放某一分类（例如方案外跨选 FAWKC），跳过而不中断整体同步
-            return [] as CourseClass[];
-          }
-        }),
-      ]);
+      // 已选课查询失败时不能构造一个虚假的空已选列表。
+      const selectedList = await this.querySelected();
+      const poolResults = await mapWithConcurrency(tasks, UPSTREAM_CONCURRENCY, async ({ campus, pool }) => {
+        try {
+          return await this.queryPool(pool, campus, '', true);
+        } catch {
+          // 未开放或查询失败的课程池允许跳过，但须告知用户数据不完整。
+          warnings.push(`${this.getCampusMap().get(campus) || campus} · ${pool}`);
+          return [] as CourseClass[];
+        }
+      });
 
       if (this.cas.currentEpoch !== opEpoch) {
         throw new Error('会话已重置，同步已取消');

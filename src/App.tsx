@@ -818,7 +818,12 @@ export default function App() {
       });
       setSlotFilter(null);
       setSearchKeyword('');
-      if (meta?.jwxtIncluded && meta.mergeStats) {
+      if (meta?.syncWarnings?.length || meta?.jwxtWarning) {
+        const missing = meta.syncWarnings?.length
+          ? `未获取 ${meta.syncWarnings.length} 个课程池（${meta.syncWarnings.join('、')}）`
+          : '';
+        showToast([`已同步 ${snapshot.courses.length} 个教学班`, missing, meta.jwxtWarning].filter(Boolean).join('；'));
+      } else if (meta?.jwxtIncluded && meta.mergeStats) {
         const {
           xkfwCount,
           jwxtAddedInPlanCount = 0,

@@ -54,6 +54,7 @@ export interface UnifiedSyncResponse {
   jwxtNeedsSafetyVerify?: boolean;
   jwxtTermCode?: string;
   jwxtWarning?: string;
+  syncWarnings?: string[];
 }
 
 export interface JwxtMetadataResponse {
