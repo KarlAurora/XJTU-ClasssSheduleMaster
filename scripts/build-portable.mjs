@@ -277,10 +277,22 @@ function buildWindowsBat() {
     'if not exist "%~dp0app\\server.cjs" goto :missing_app',
     'if not exist "%~dp0app\\dist\\index.html" goto :missing_app',
     '',
+    'set "XJTU_PORTABLE_LAUNCHER=1"',
     '"%~dp0app\\runtime\\node.exe" "%~dp0app\\server.cjs" %*',
     'set "EXIT_CODE=%ERRORLEVEL%"',
+    'if "%EXIT_CODE%"=="75" goto :apply_update',
     'if not "%EXIT_CODE%"=="0" goto :failed',
     'endlocal & exit /b 0',
+    '',
+    ':apply_update',
+    '(',
+    '  echo.',
+    '  echo [INFO] 正在替换程序文件并重启到最新版本...',
+    '  "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0.update-pending\\apply-update.ps1" -TargetDir "%~dp0." -PayloadDir "%~dp0.update-pending\\payload"',
+    '  set "XJTU_SKIP_AUTO_UPDATE=1"',
+    '  "%~dp0app\\runtime\\node.exe" "%~dp0app\\server.cjs" %*',
+    '  exit /b',
+    ')',
     '',
     ':missing_runtime',
     'echo.',
@@ -313,9 +325,7 @@ function buildWindowsBat() {
 }
 
 function buildUnixLauncher(isMac) {
-  const pauseSnippet = isMac
-    ? '  read -r -p "按回车键退出..." _ || true\n'
-    : '';
+  const pauseLine = isMac ? '  read -r -p "按回车键退出..." _ || true' : '';
   return [
     '#!/usr/bin/env bash',
     'set -euo pipefail',
@@ -327,11 +337,32 @@ function buildUnixLauncher(isMac) {
     'if [[ ! -x "$NODE_BIN" ]] || [[ ! -f "$SERVER_ENTRY" ]]; then',
     '  echo ""',
     '  echo "[错误] 程序文件不完整，请确认已完整解压整个压缩包后再运行。"',
-    pauseSnippet ? pauseSnippet.trimEnd() : '',
+    pauseLine,
     '  exit 1',
     'fi',
     '',
-    'exec "$NODE_BIN" "$SERVER_ENTRY" "$@"',
+    'export XJTU_PORTABLE_LAUNCHER=1',
+    'set +e',
+    '"$NODE_BIN" "$SERVER_ENTRY" "$@"',
+    'EXIT_CODE=$?',
+    'set -e',
+    '',
+    'if [[ "$EXIT_CODE" -eq 75 ]] && [[ -f "$SCRIPT_DIR/.update-pending/apply-update.sh" ]]; then',
+    '  echo ""',
+    '  echo "[INFO] 正在替换程序文件并重启到最新版本..."',
+    '  if ! bash "$SCRIPT_DIR/.update-pending/apply-update.sh" "$SCRIPT_DIR" "$SCRIPT_DIR/.update-pending/payload"; then',
+    '    echo "[WARN] 自动替换更新文件失败，将继续启动当前版本..."',
+    '  fi',
+    '  export XJTU_SKIP_AUTO_UPDATE=1',
+    '  exec "$NODE_BIN" "$SERVER_ENTRY" "$@"',
+    'fi',
+    '',
+    'if [[ "$EXIT_CODE" -ne 0 ]]; then',
+    '  echo ""',
+    '  echo "[错误] 程序异常退出（错误码 $EXIT_CODE），请查看上方提示信息。"',
+    pauseLine,
+    'fi',
+    'exit "$EXIT_CODE"',
     '',
   ]
     .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
@@ -377,10 +408,11 @@ function buildUserGuide(version, spec) {
 
   lines.push(
     '',
-    '【安全与隐私说明】',
+    '【安全、隐私与自动更新说明】',
     '  - 严格只读：仅监听本机 127.0.0.1，底层硬拦截所有正式选课/退课接口，绝不提交选课操作',
     '  - 密码不落盘：仅在 CAS 统一认证瞬间经官方 RSA 公钥加密传输，认证结束后立即清零',
-    '  - 数据本地保存：排课方案存在浏览器 localStorage 中，建议定期点击右上角「导入/导出」备份快照',
+    '  - 启动自动更新：每次启动会自动检测 GitHub Release 最新版本；发现新版本时自动拉取官方压缩包、强制核验 SHA-256 完整性、替换更新并自动重启（离线或网络超时将自动跳过，不影响正常使用）',
+    '  - 数据本地保存：排课方案存在浏览器本地存储（IndexedDB / localStorage）中，更新重启后方案完全保留；建议定期点击右上角「导入/导出」备份快照',
     '',
     '【常见问题】',
     '  Q1：使用过程中可以关掉黑色命令行窗口吗？',
@@ -389,10 +421,10 @@ function buildUserGuide(version, spec) {
     '  Q2：浏览器没有自动弹出怎么办？',
     '  A2：请手动复制命令行窗口里显示的网址（通常是 http://127.0.0.1:18721）粘贴到 Chrome / Edge 打开。',
     '',
-    '  Q3：如何指定端口或不自动打开浏览器？',
+    '  Q3：如何指定端口、不自动打开浏览器或跳过启动自动更新？',
     spec.isWindows
-      ? '  A3：在命令行执行：双击启动-仙交排课大师.bat --port 18888 --no-browser'
-      : '  A3：在终端执行：./start.sh --port 18888 --no-browser',
+      ? '  A3：在命令行执行：双击启动-仙交排课大师.bat --port 18888 --no-browser --no-update'
+      : '  A3：在终端执行：./start.sh --port 18888 --no-browser --no-update',
     '',
     '项目主页：https://github.com/KarlAurora/XJTU-ClasssSheduleMaster',
     '',

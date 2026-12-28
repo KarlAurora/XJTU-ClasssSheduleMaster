@@ -1504,16 +1504,19 @@ describe('Security hardening checks', () => {
       expect(parsePortableArgs([], undefined)).toEqual({
         port: 18721,
         noBrowser: false,
+        noUpdate: false,
         help: false,
       });
       expect(parsePortableArgs(['--port', '19000', '--no-browser'], undefined)).toEqual({
         port: 19000,
         noBrowser: true,
+        noUpdate: false,
         help: false,
       });
       expect(parsePortableArgs(['--port=19001', '-NoBrowser'], undefined)).toEqual({
         port: 19001,
         noBrowser: true,
+        noUpdate: false,
         help: false,
       });
       expect(parsePortableArgs(['-Port', '19002'], undefined).port).toBe(19002);

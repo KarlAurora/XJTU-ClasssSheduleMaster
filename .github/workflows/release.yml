@@ -167,7 +167,7 @@ jobs:
 
           $psi = [System.Diagnostics.ProcessStartInfo]::new()
           $psi.FileName = "C:\Windows\System32\cmd.exe"
-          $psi.Arguments = "/c `"`"$batPath`" --port 19871 --no-browser`""
+          $psi.Arguments = "/c `"`"$batPath`" --port 19871 --no-browser --no-update`""
           $psi.WorkingDirectory = $pkgDir
           $psi.UseShellExecute = $false
           # Strip PATH completely so global node/pnpm/npm are unreachable
@@ -278,7 +278,7 @@ jobs:
           tar -xzf "release/XJTU-ClasssSheduleMaster-v${VER}-linux-x64.tar.gz" -C "$SMOKE_ROOT"
 
           PKG_DIR="${SMOKE_ROOT}/XJTU-ClasssSheduleMaster-v${VER}-linux-x64"
-          env -i PATH="/usr/bin:/bin" HOME="$HOME" "$PKG_DIR/start.sh" --port 19872 --no-browser &
+          env -i PATH="/usr/bin:/bin" HOME="$HOME" "$PKG_DIR/start.sh" --port 19872 --no-browser --no-update &
           PID=$!
           trap 'kill "$PID" 2>/dev/null || true; rm -rf "$SMOKE_ROOT"' EXIT
 
@@ -336,9 +336,10 @@ jobs:
           cat > /tmp/release-notes.md <<EOF
           ## 仙交排课大师 · XJTU-ClasssSheduleMaster ${TAG}
 
-          ### 🚀 免环境一键便携傻瓜包（无需安装 Node.js / pnpm / Python）
+          ### 🚀 免环境一键便携傻瓜包（内置自动更新 · 无需安装 Node.js / pnpm / Python）
 
           已内置官方原版签名 Node.js 运行时与全部前后端依赖，**下载解压即可双击运行**，彻底告别环境配置与 \`pnpm\` 缺失报错！
+          **新增启动自动更新**：便携傻瓜包启动时会自动检测 GitHub Release 新版本，发现更新后自动拉取官方对应平台安装包、强制核验 \`SHA-256\` 完整性、原子替换文件并自动重启（网络不可用或超时时自动跳过，不影响本地启动；可附加 \`--no-update\` 参数手动跳过）。
 
           | 操作系统 | 下载文件 | 使用方式 |
           | :--- | :--- | :--- |

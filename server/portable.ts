@@ -11,13 +11,22 @@ import {
   MIN_SAFE_PORT,
 } from '../shared/constants.js';
 import { createApp } from './index.js';
+import {
+  checkAndPreparePortableUpdate,
+  cleanupStaleUpdateDirs,
+  ENV_NO_AUTO_UPDATE,
+  ENV_PORTABLE_LAUNCHER,
+  ENV_SKIP_AUTO_UPDATE,
+  spawnDetachedApplyAndRelaunch,
+  UPDATE_RESTART_EXIT_CODE,
+} from './portableUpdater.js';
 import { parseSafePort, sanitizeErrorMessage } from './security.js';
 
 declare const __APP_VERSION__: string | undefined;
 declare const __PORTABLE_BUNDLE__: boolean | undefined;
 
 const APP_VERSION =
-  typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '1.0.0';
+  typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '1.1.0';
 const LOOPBACK_HOST = '127.0.0.1';
 const HEALTH_CHECK_TIMEOUT_MS = 1500;
 const HEALTH_CHECK_MAX_BYTES = 4096;
@@ -28,12 +37,15 @@ const FORCE_SHUTDOWN_TIMEOUT_MS = 2000;
 interface PortableCliOptions {
   port: number;
   noBrowser: boolean;
+  noUpdate: boolean;
   help: boolean;
 }
 
 function parseCliPortValue(raw: string | undefined): number {
   if (!raw || !/^\d+$/.test(raw)) {
-    throw new Error(`参数 --port 需要一个 ${MIN_SAFE_PORT}-${MAX_PORTABLE_CLI_PORT} 之间的整数端口号。`);
+    throw new Error(
+      `参数 --port 需要一个 ${MIN_SAFE_PORT}-${MAX_PORTABLE_CLI_PORT} 之间的整数端口号。`,
+    );
   }
   const parsed = Number(raw);
   if (!Number.isInteger(parsed) || parsed < MIN_SAFE_PORT || parsed > MAX_PORTABLE_CLI_PORT) {
@@ -43,7 +55,7 @@ function parseCliPortValue(raw: string | undefined): number {
 }
 
 /**
- * 解析便携版命令行启动参数（--port/-p、--no-browser、--help）。
+ * 解析便携版命令行启动参数（--port/-p、--no-browser、--no-update、--help）。
  */
 export function parsePortableArgs(
   argv: readonly string[],
@@ -51,12 +63,15 @@ export function parsePortableArgs(
 ): PortableCliOptions {
   let port = parseSafePort(envPort, DEFAULT_SERVER_PORT);
   let noBrowser = false;
+  let noUpdate = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--no-browser' || arg === '-NoBrowser') {
       noBrowser = true;
+    } else if (arg === '--no-update' || arg === '-NoUpdate') {
+      noUpdate = true;
     } else if (arg === '--help' || arg === '-h' || arg === '/?') {
       help = true;
     } else if (arg === '--port' || arg === '-p' || arg === '-Port') {
@@ -67,7 +82,7 @@ export function parsePortableArgs(
     }
   }
 
-  return { port, noBrowser, help };
+  return { port, noBrowser, noUpdate, help };
 }
 
 function resolveAppDir(): string {
@@ -149,7 +164,9 @@ async function findFreePort(startPort: number, maxOffset = PORT_SCAN_MAX_OFFSET)
   for (let port = startPort; port <= maxPort; port++) {
     if (await isPortFree(port)) return port;
   }
-  throw new Error(`端口 ${startPort}-${maxPort} 均已被占用，请通过 --port 参数指定其他空闲端口。`);
+  throw new Error(
+    `端口 ${startPort}-${maxPort} 均已被占用，请通过 --port 参数指定其他空闲端口。`,
+  );
 }
 
 function openBrowser(url: string): void {
@@ -185,13 +202,19 @@ function printBanner(): void {
 function printHelp(): void {
   printBanner();
   console.log('用法：');
-  console.log('  双击启动-仙交排课大师.bat [--port <端口>] [--no-browser]');
+  console.log('  双击启动-仙交排课大师.bat [--port <端口>] [--no-browser] [--no-update]');
   console.log('');
   console.log('可选参数：');
-  console.log(`  --port, -p <N>   指定本地监听端口（默认 ${DEFAULT_SERVER_PORT}，被占用时自动顺延）`);
+  console.log(
+    `  --port, -p <N>   指定本地监听端口（默认 ${DEFAULT_SERVER_PORT}，被占用时自动顺延）`,
+  );
   console.log('  --no-browser     仅启动本地服务，不自动打开浏览器');
+  console.log('  --no-update      跳过启动时的 GitHub Release 自动检查更新');
   console.log('  --help, -h       显示此帮助信息');
 }
+
+const isBundledPortable =
+  typeof __PORTABLE_BUNDLE__ !== 'undefined' && __PORTABLE_BUNDLE__ === true;
 
 async function runPortableServer(): Promise<void> {
   const opts = parsePortableArgs(process.argv.slice(2));
@@ -214,7 +237,38 @@ async function runPortableServer(): Promise<void> {
     return;
   }
 
-  const distDir = resolvePortableDistDir(resolveAppDir());
+  const appDir = resolveAppDir();
+  const portableRoot = path.resolve(appDir, '..');
+
+  if (isBundledPortable) {
+    const shouldSkipUpdate =
+      opts.noUpdate ||
+      process.env[ENV_NO_AUTO_UPDATE] === '1' ||
+      process.env[ENV_SKIP_AUTO_UPDATE] === '1';
+
+    if (!shouldSkipUpdate) {
+      const updateResult = await checkAndPreparePortableUpdate({
+        currentVersion: APP_VERSION,
+        portableRoot,
+      });
+      if (updateResult.status === 'ready-to-restart') {
+        if (process.env[ENV_PORTABLE_LAUNCHER] === '1') {
+          process.exit(UPDATE_RESTART_EXIT_CODE);
+        }
+        spawnDetachedApplyAndRelaunch(
+          updateResult.applyScriptPath,
+          portableRoot,
+          updateResult.payloadDir,
+          { port: opts.port, noBrowser: opts.noBrowser },
+        );
+        process.exit(0);
+      }
+    }
+
+    cleanupStaleUpdateDirs(portableRoot);
+  }
+
+  const distDir = resolvePortableDistDir(appDir);
   if (!fs.existsSync(path.join(distDir, 'index.html'))) {
     throw new Error(
       `未找到前端界面文件（${path.join(distDir, 'index.html')}）。请确认已完整解压整个压缩包后再运行。`,
@@ -270,8 +324,6 @@ async function runPortableServer(): Promise<void> {
   process.on('SIGTERM', shutdown);
 }
 
-const isBundledPortable =
-  typeof __PORTABLE_BUNDLE__ !== 'undefined' && __PORTABLE_BUNDLE__ === true;
 const isDirectEsmEntry = (() => {
   if (isBundledPortable) return true;
   try {
