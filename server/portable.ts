@@ -26,7 +26,7 @@ declare const __APP_VERSION__: string | undefined;
 declare const __PORTABLE_BUNDLE__: boolean | undefined;
 
 const APP_VERSION =
-  typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '1.1.0';
+  typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '1.1.1';
 const LOOPBACK_HOST = '127.0.0.1';
 const HEALTH_CHECK_TIMEOUT_MS = 1500;
 const HEALTH_CHECK_MAX_BYTES = 4096;
