@@ -16,6 +16,7 @@ import {
   resolveCourseNature,
 } from '@shared/courseClassification';
 import { analyzePlan } from '@shared/conflictEngine';
+import { addCourseSelection } from '@shared/planSelections';
 import { deriveTrainingPlanFromCatalog } from '@shared/demoData';
 import {
   createDefaultWorkspace,
@@ -345,42 +346,18 @@ export default function App() {
         return;
       }
 
-      // 检查是否已选同门课的其他教学班 -> 一键平滑换班
-      const cmap = courseMapRef.current;
-      const sameCourseSelection = curPlan.selections.find((s) => {
-        const c = cmap.get(s.teachingClassId);
-        return c && c.courseKey === cls.courseKey;
-      });
-
-      if (sameCourseSelection) {
-        if (sameCourseSelection.locked) {
-          showToast('同门课已有锁定教学班，请先解锁后再换班');
-          return;
-        }
-        updateActivePlan((plan) => ({
-          ...plan,
-          selections: plan.selections.map((s) =>
-            s.teachingClassId === sameCourseSelection.teachingClassId
-              ? { ...s, teachingClassId: cls.teachingClassId }
-              : s,
-          ),
-        }));
-        showToast(`已将《${cls.courseName}》切换至 ${cls.teacherName} 教学班`);
+      const result = addCourseSelection(curPlan.selections, cls, courseMapRef.current, cls.isPreselected ? '' : '1');
+      if (result.status === 'locked') {
+        showToast('同门课已有锁定教学班，请先解锁后再换班');
         return;
       }
-
       updateActivePlan((plan) => ({
         ...plan,
-        selections: [
-          ...plan.selections,
-          {
-            teachingClassId: cls.teachingClassId,
-            locked: false,
-            volunteerRank: cls.isPreselected ? '' : '1',
-          },
-        ],
+        selections: addCourseSelection(plan.selections, cls, courseMapRef.current, cls.isPreselected ? '' : '1').selections,
       }));
-      showToast(`已加入《${cls.courseName}》（${cls.teacherName}）`);
+      showToast(result.status === 'replaced'
+        ? `已将《${cls.courseName}》切换至 ${cls.teacherName} 教学班`
+        : `已加入《${cls.courseName}》（${cls.teacherName}）`);
     },
     [showToast, updateActivePlan],
   );
@@ -655,6 +632,9 @@ export default function App() {
                 ? '跨专业跨选（教务全校课表）'
                 : cls.courseTypeName,
       };
+      const current = workspaceRef.current;
+      const currentPlan = current.plans.find((p) => p.id === current.activePlanId) ?? current.plans[0];
+      const selection = addToPlan ? addCourseSelection(currentPlan.selections, normalizedCls, courseMapRef.current) : null;
       setWorkspace((prev) => {
         const alreadyInCross = prev.crossSelectCourses.some(
           (c) => c.teachingClassId === normalizedCls.teachingClassId,
@@ -682,16 +662,11 @@ export default function App() {
         const nextPlans = addToPlan
           ? prev.plans.map((p) => {
               if (p.id !== targetId) return p;
-              if (p.selections.some((s) => s.teachingClassId === normalizedCls.teachingClassId)) {
-                return p;
-              }
-              return {
+              const result = addCourseSelection(p.selections, normalizedCls, courseMapRef.current);
+              return result.selections === p.selections ? p : {
                 ...p,
                 updatedAt: new Date().toISOString(),
-                selections: [
-                  ...p.selections,
-                  { teachingClassId: normalizedCls.teachingClassId, locked: false, volunteerRank: '' },
-                ],
+                selections: result.selections,
               };
             })
           : prev.plans;
@@ -705,9 +680,13 @@ export default function App() {
       });
       const poolLabel = COURSE_POOL_META[resolvedPool].label;
       showToast(
-        addToPlan
-          ? `已按「${poolLabel}」导入并排入《${normalizedCls.courseName}》`
-          : `已将《${normalizedCls.courseName}》加入「${poolLabel}」目录`,
+        selection?.status === 'locked'
+          ? '已加入目录；同门课已有锁定教学班，请先解锁后再换班'
+          : selection?.status === 'replaced'
+            ? `已将《${normalizedCls.courseName}》切换至 ${normalizedCls.teacherName} 教学班`
+            : addToPlan
+              ? `已按「${poolLabel}」导入并排入《${normalizedCls.courseName}》`
+              : `已将《${normalizedCls.courseName}》加入「${poolLabel}」目录`,
       );
     },
     [inPlanCourseNumbers, showToast],
