@@ -113,9 +113,10 @@ export const SelectedListPanel = memo(function SelectedListPanel({
             const unscheduled = isUnscheduledCourse(cls);
             const isPractice = isPracticeOrInternshipCourse(cls);
             const isCrossYear =
-              cls.planScope === 'advance' ||
-              cls.planScope === 'retake' ||
-              cls.planScope === 'cross_term';
+              cls.classType === 'FANKC' &&
+              (cls.planScope === 'advance' ||
+                cls.planScope === 'retake' ||
+                cls.planScope === 'cross_term');
 
             return (
               <div

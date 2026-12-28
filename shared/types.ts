@@ -457,6 +457,7 @@ export interface CatalogSnapshot {
   exportedAt: string;
   source: 'xkfw' | 'demo' | 'snapshot';
   termLabel: string;
+  termCode?: string; // 选课对应的目标学年学期代码（如 "2025-2026-2"）
   batchCode?: string;
   batchName?: string;
   studentCode?: string;

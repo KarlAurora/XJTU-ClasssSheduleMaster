@@ -999,9 +999,10 @@ export const CourseExplorer = memo(function CourseExplorer({
               const allFromJwxt = group.classes.every((c) => c.dataSource === 'jwxt');
               const groupPlanScope = group.classes.find(
                 (c) =>
-                  c.planScope === 'advance' ||
-                  c.planScope === 'retake' ||
-                  c.planScope === 'cross_term',
+                  c.classType === 'FANKC' &&
+                  (c.planScope === 'advance' ||
+                    c.planScope === 'retake' ||
+                    c.planScope === 'cross_term'),
               )?.planScope;
               const groupPlanTermLabel = group.classes.find((c) => c.planTermLabel)?.planTermLabel;
               const allUnscheduled = group.classes.every((c) => isUnscheduledCourse(c));
@@ -1212,7 +1213,8 @@ export const CourseExplorer = memo(function CourseExplorer({
                                     教务课表
                                   </span>
                                 )}
-                                {cls.planScope &&
+                                {cls.classType === 'FANKC' &&
+                                  cls.planScope &&
                                   (cls.planScope === 'advance' ||
                                     cls.planScope === 'retake' ||
                                     cls.planScope === 'cross_term') && (

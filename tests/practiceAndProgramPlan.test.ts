@@ -6,13 +6,21 @@ import {
 } from '../shared/courseClassification.js';
 import { deriveTrainingPlanFromCatalog } from '../shared/demoData.js';
 import {
+  sanitizeCourseClass,
   sanitizeSnapshotForSharing,
   validateCatalogSnapshot,
 } from '../shared/exporters.js';
 import {
   applyProgramPlanToCourses,
   classifyPlanScope,
+  inferTargetTermCodeFromTjkc,
+  resolveSelectionTermCode,
 } from '../shared/programPlan.js';
+import {
+  extractBatchTermCodes,
+  extractTermCodeFromCourses,
+  inferTermCodeFromBatch,
+} from '../shared/termCode.js';
 import type { CourseClass, MajorProgramPlan } from '../shared/types.js';
 import { XjtuCasSession } from '../server/auth/casClient.js';
 import {
@@ -161,6 +169,58 @@ describe('Issue 1: practice/internship and unscheduled preselected courses', () 
     };
     const synced = applyCatalogSync(ws, nextSnap);
     expect(synced.scheduleOverrides).toEqual(cleaned);
+  });
+
+  it('parses slash-delimited practice course schedules directly into timetable sessions and auto-repairs cached records', () => {
+    const campusMap = new Map([['1', '兴庆校区']]);
+    const selected = normalizeSelectedRecords(
+      [
+        {
+          teachingClassID: '202520262ENGI200201',
+          courseNumber: 'ENGI2002',
+          courseName: '综合工程训练2',
+          teacherName: '许鹏国,崔琦',
+          credit: 1,
+          campus: '1',
+          teachingPlace: '1-4周/星期三/第5节-第8节/许鹏国,崔琦/测量室',
+          teachingTimeList: [],
+        },
+      ],
+      campusMap,
+    );
+
+    expect(selected).toHaveLength(1);
+    expect(isUnscheduledCourse(selected[0])).toBe(false);
+    expect(selected[0].sessions).toHaveLength(1);
+    expect(selected[0].sessions[0]).toMatchObject({
+      dayOfWeek: 3,
+      startPeriod: 5,
+      endPeriod: 8,
+      weeks: [1, 2, 3, 4],
+      weekText: '1-4周',
+      location: '测量室',
+    });
+    expect(selected[0].classTime).toBe('1-4周 周三 5-8节');
+    expect(selected[0].teachingPlace).toBe('测量室');
+
+    // 旧缓存里 sessions 为空、classTime 保存了原始斜杠排课串时，加载时自动重解析修复上课表
+    const repaired = sanitizeCourseClass({
+      ...selected[0],
+      sessions: [],
+      classTime: '1-4周/星期三/第5节-第8节/许鹏国,崔琦/测量室',
+      teachingPlace: '',
+    });
+    expect(repaired).not.toBeNull();
+    expect(repaired!.sessions).toHaveLength(1);
+    expect(repaired!.sessions[0]).toMatchObject({
+      dayOfWeek: 3,
+      startPeriod: 5,
+      endPeriod: 8,
+      weeks: [1, 2, 3, 4],
+      location: '测量室',
+    });
+    expect(repaired!.classTime).toBe('1-4周 周三 5-8节');
+    expect(repaired!.teachingPlace).toBe('测量室');
   });
 });
 
@@ -693,6 +753,202 @@ describe('Issue 2: full major training plan and cross-year FANKC matching', () =
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('classifies planScope against the target selection semester (never currentTerm) and heals stale caches', () => {
+    // 1) 兼容更多西交选课批次命名格式
+    expect(extractBatchTermCodes('2025-2026春季本科生选课', '')).toEqual(['2025-2026-2']);
+    expect(extractBatchTermCodes('2025-2026(2)预选', '')).toEqual(['2025-2026-2']);
+    expect(extractBatchTermCodes('2025-2026下学期选课', '')).toEqual(['2025-2026-2']);
+    expect(extractBatchTermCodes('2026春本科生正选', '')).toEqual(['2025-2026-2']);
+    expect(extractBatchTermCodes('2026秋本科生选课', '')).toEqual(['2026-2027-1']);
+
+    // 2) 当批次名无年份、批次号为 UUID、教务当前学期仍是上学期 2025-2026-1（大二上）时，
+    //    应从 xkfw 教学班号（202520262...）识别出选课目标学期 2025-2026-2（大二下），绝不误落回大二上
+    const terms = [
+      { code: '2025-2026-2', name: '2025-2026学年 第二学期' },
+      { code: '2025-2026-1', name: '2025-2026学年 第一学期' },
+    ];
+    const xkfwSpringCourses: CourseClass[] = [
+      {
+        teachingClassId: '202520262ENGI200201',
+        courseNumber: 'ENGI2002',
+        courseKey: 'ENGI2002',
+        courseName: '综合工程训练2',
+        teacherName: '许鹏国,崔琦',
+        credit: 1,
+        classType: 'TJKC',
+        courseTypeName: '专业必修',
+        dataSource: 'xkfw',
+        campus: '1',
+        campusName: '兴庆校区',
+        teachingPlace: '测量室',
+        classTime: '1-4周 周三 5-8节',
+        sessions: [
+          {
+            dayOfWeek: 3,
+            startPeriod: 5,
+            endPeriod: 8,
+            weeks: [1, 2, 3, 4],
+            weekText: '1-4周',
+            location: '测量室',
+          },
+        ],
+        isPreselected: true,
+      },
+      {
+        teachingClassId: '202520262COMP201001',
+        courseNumber: 'COMP2010',
+        courseKey: 'COMP2010',
+        courseName: '数据结构与算法',
+        teacherName: '张老师',
+        credit: 3.5,
+        classType: 'TJKC',
+        courseTypeName: '专业必修',
+        dataSource: 'xkfw',
+        campus: '1',
+        campusName: '兴庆校区',
+        teachingPlace: '中2-1200',
+        classTime: '1-16周 周一 3-4节',
+        sessions: [
+          {
+            dayOfWeek: 1,
+            startPeriod: 3,
+            endPeriod: 4,
+            weeks: [1, 2, 3, 4],
+            weekText: '1-4周',
+            location: '中2-1200',
+          },
+        ],
+      },
+    ];
+
+    expect(extractTermCodeFromCourses(xkfwSpringCourses)).toBe('2025-2026-2');
+    expect(
+      inferTermCodeFromBatch('本科生第一轮选课', 'a9f82c1d-uuid', terms, '2025-2026-1', xkfwSpringCourses),
+    ).toBe('2025-2026-2');
+
+    const planWithEngi: MajorProgramPlan = {
+      ...samplePlan,
+      courses: [
+        ...samplePlan.courses,
+        {
+          courseNumber: 'ENGI2002',
+          courseName: '综合工程训练2',
+          credit: 1,
+          groupName: '实践环节',
+          plannedTermCode: '2025-2026-2',
+          plannedSemester: 4,
+          plannedTermLabel: '大二下 · 2025-2026学年第二学期',
+          courseNature: 'major_required',
+          required: true,
+        },
+      ],
+    };
+
+    // 3) 即使教学班号也不带年份，也应根据本轮 TJKC 众数反推出选课目标学期 2025-2026-2
+    const opaqueTjkc = xkfwSpringCourses.map((c, idx) => ({
+      ...c,
+      teachingClassId: `OPAQUE-${idx + 1}`,
+    }));
+    expect(inferTargetTermCodeFromTjkc(opaqueTjkc, planWithEngi)).toBe('2025-2026-2');
+    expect(
+      resolveSelectionTermCode({
+        batchName: '本科生选课',
+        batchCode: 'uuid-only',
+        courses: opaqueTjkc,
+        programPlan: planWithEngi,
+      }),
+    ).toBe('2025-2026-2');
+
+    // 4) mergeXkfwAndJwxtCourses 中 TJKC 及其 FANKC 平行班永远是 current_term（绝不误标跨学期）
+    const jwxtParallelAndCross = normalizeJwxtSchoolCourseRows(
+      [
+        {
+          JXBID: '202520262ENGI200202',
+          KCH: 'ENGI2002',
+          KCM: '综合工程训练2',
+          KXH: '02',
+          SKJS: '李指导',
+          XF: '1',
+          XXXQDM: '1',
+          YPSJDD: '5-8周/星期三/第5节-第8节/李指导/测量室',
+          SFXGXK: '0',
+        },
+        {
+          JXBID: '202520262COMP200101',
+          KCH: 'COMP2001',
+          KCM: '计算机组成原理',
+          KXH: '01',
+          SKJS: '周老师',
+          XF: '3',
+          XXXQDM: '1',
+          YPSJDD: '1-16周 星期二 1-2节 中2-1200',
+          SFXGXK: '0',
+        },
+      ],
+      '2025-2026-2',
+    );
+    const merged = mergeXkfwAndJwxtCourses(xkfwSpringCourses, jwxtParallelAndCross, {
+      programPlan: planWithEngi,
+      currentTermCode: '2025-2026-2',
+    });
+    const mergedById = new Map(merged.courses.map((c) => [c.teachingClassId, c]));
+    expect(mergedById.get('202520262ENGI200201')?.planScope).toBe('current_term');
+    expect(mergedById.get('202520262ENGI200202')).toMatchObject({
+      classType: 'FANKC',
+      planScope: 'current_term',
+      teachingPlace: '测量室',
+    });
+    // 真正的大二上课程 COMP2001 在大二下选课中才是 cross_term
+    expect(mergedById.get('202520262COMP200101')).toMatchObject({
+      classType: 'FANKC',
+      planScope: 'cross_term',
+    });
+    expect(merged.stats.jwxtAddedCrossYearInPlanCount).toBe(1);
+
+    // 5) sanitizeWorkspaceData 自动修复旧缓存里被误标为「跨学期 · 大二下」的本轮 TJKC 课程与未解析斜杠排课串
+    const staleWorkspace = createDefaultWorkspace({
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      source: 'xkfw',
+      termLabel: '本科生预选',
+      batchCode: 'uuid-batch',
+      batchName: '本科生预选',
+      campuses: [{ code: '1', name: '兴庆校区' }],
+      courses: [
+        {
+          ...xkfwSpringCourses[0],
+          sessions: [],
+          classTime: '1-4周/星期三/第5节-第8节/许鹏国,崔琦/测量室',
+          teachingPlace: '',
+          planScope: 'cross_term',
+          planTermLabel: '大二下 · 2025-2026学年第二学期',
+        },
+        {
+          ...xkfwSpringCourses[1],
+          planScope: 'cross_term',
+        },
+        {
+          ...mergedById.get('202520262COMP200101')!,
+          planScope: 'current_term', // 旧缓存误以大二上为当前学期导致大二上被标成 current_term
+        },
+      ],
+      selectedIds: ['202520262ENGI200201'],
+      programPlan: planWithEngi,
+    });
+
+    const healed = sanitizeWorkspaceData(staleWorkspace);
+    expect(healed.catalog.termCode).toBe('2025-2026-2');
+    const healedById = new Map(healed.catalog.courses.map((c) => [c.teachingClassId, c]));
+    expect(healedById.get('202520262ENGI200201')).toMatchObject({
+      planScope: 'current_term',
+      classTime: '1-4周 周三 5-8节',
+      teachingPlace: '测量室',
+    });
+    expect(healedById.get('202520262ENGI200201')?.sessions).toHaveLength(1);
+    expect(healedById.get('202520262COMP201001')?.planScope).toBe('current_term');
+    expect(healedById.get('202520262COMP200101')?.planScope).toBe('cross_term');
   });
 });
 

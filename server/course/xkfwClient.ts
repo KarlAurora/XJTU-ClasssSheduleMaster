@@ -19,6 +19,10 @@ import {
   extractCourseSchedule,
   type RawTeachingTimeItem,
 } from '../../shared/scheduleParser.js';
+import {
+  extractBatchTermCodes,
+  extractTermCodeFromCourses,
+} from '../../shared/termCode.js';
 import { XKFW_BASE_URL, XjtuCasSession } from '../auth/casClient.js';
 import type { HttpRequestOptions } from '../http/cookieJar.js';
 
@@ -501,11 +505,13 @@ export function normalizeXkfwRecords(
         new Set([hints.courseNatureName, hints.publicCourseTypeName, hints.typeName].filter(Boolean)),
       ).join(' · ');
 
+      const teacherName = asString(tc.teacherName ?? parent.teacherName);
       const schedule = extractCourseSchedule({
         teachingTimeList: rawTimeList,
         teachingPlace: rawPlace,
         timeText: rawTimeText,
         locationText: rawLocationText,
+        teacherName,
       });
       const isPracticeCourse = isPracticeOrInternshipCourse({
         courseName,
@@ -603,11 +609,13 @@ export function normalizeSelectedRecords(
     );
     const rawTimeList = raw.teachingTimeList as RawTeachingTimeItem[] | undefined;
 
+    const teacherName = asString(raw.teacherName ?? raw.skjs ?? raw.SKJS);
     const schedule = extractCourseSchedule({
       teachingTimeList: rawTimeList,
       teachingPlace: rawPlace,
       timeText: rawTimeText,
       locationText: rawLocationText,
+      teacherName,
     });
 
     const rawType = asString(raw.teachingClassType || raw.courseType).toUpperCase();
@@ -1374,17 +1382,23 @@ export class XkfwReadOnlyClient {
 
       const batchName =
         this.batchNameMap.get(this.cas.batchCode) || this.cas.batchCode || '当前选课轮次';
+      const courses = Array.from(merged.values());
+      const termCode =
+        extractBatchTermCodes(batchName, this.cas.batchCode)[0] ||
+        extractTermCodeFromCourses(courses) ||
+        undefined;
       return {
         version: 1,
         exportedAt: new Date().toISOString(),
         source: 'xkfw',
+        ...(termCode ? { termCode } : {}),
         termLabel: batchName,
         batchCode: this.cas.batchCode,
         batchName,
         studentCode: this.cas.studentCode,
         defaultCampus: this.cas.campus,
         campuses: this.campusList,
-        courses: Array.from(merged.values()),
+        courses,
         selectedIds,
       };
     } finally {

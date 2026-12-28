@@ -39,7 +39,7 @@ const COMPOUND_WEEK_SOURCE = String.raw`${WRAPPED_OR_BARE_WEEK_CLAUSE}(?:\s*[,�
 const WEEK_BOUNDARY_PREFIX = String.raw`(?:^|[\s,，;；/|()（）\[\]【】{}:：]|(?<=[\u4e00-\u9fff]))`;
 const COMPOUND_WEEK_FIND_REGEX = new RegExp(`(${COMPOUND_WEEK_SOURCE})`, 'g');
 const COMPOUND_WEEK_TRAILING_REGEX = new RegExp(
-  `(?:${WEEK_BOUNDARY_PREFIX}|(?=[（(\\[【{]))(${COMPOUND_WEEK_SOURCE})\\s*$`,
+  `(?:${WEEK_BOUNDARY_PREFIX}|(?=[（(\\[【{]))(${COMPOUND_WEEK_SOURCE})(?:\\s*/\\s*|\\s*)$`,
 );
 const PURE_WEEK_CHARS_REGEX = /^[\d\s\-~～—–−至到,，、()（）\[\]【】{}单双全第周]+$/;
 const LEADING_PARITY_REGEX = new RegExp(
@@ -50,7 +50,7 @@ const MAX_SCHEDULE_INPUT_LEN = 1024;
 const MAX_WEEK_INPUT_LEN = 256;
 
 // 星期 + (可选内联周次) + 节次锚点正则
-// 支持：星期一 1-2节、周一 第1节-第2节、星期一、星期三 1-2节、星期一 1-16周 3-4节、星期一(1-2节)、星期一 第1,2,3节、星期一 1-2节,3-4节、星期一 1-2 中2-1200
+// 支持：星期一 1-2节、周一 第1节-第2节、星期一、星期三 1-2节、星期一 1-16周 3-4节、星期一(1-2节)、星期一 第1,2,3节、星期一 1-2节,3-4节、星期一 1-2 中2-1200、1-4周/星期三/第5节-第8节/许鹏国,崔琦/测量室
 // 注意：PERIOD_ATOM_WITH_JIE 严格拆分为「带连字符的第X节-第Y节」与「无内嵌节字的区间/逗号序列」，
 // 彻底消除与外层 PERIOD_MULTI_WITH_JIE 的语法歧义，确保最坏情况保持严格线性 O(N) 无 ReDoS。
 const DAY_GROUP_SOURCE = String.raw`(?:(?:星期|礼拜)\s*[一二三四五六日天七1-7]|(?<![\d单双全)）\]】])周\s*[一二三四五六日天七]|(?<![\d单双全)）\]】\u4e00-\u9fff])周[1-7](?![\d-]*周))(?:\s*[,，、/]\s*(?:(?:星期|礼拜|周)\s*)?[一二三四五六日天七])*`;
@@ -61,9 +61,13 @@ const PERIOD_NO_JIE_RANGE = String.raw`(?:[（(\[【]\s*\d{1,2}\s*-\s*\d{1,2}\s*
 const PERIOD_GROUP_SOURCE = String.raw`(?:${PERIOD_WRAPPED_WITH_JIE}|${PERIOD_MULTI_WITH_JIE}|${PERIOD_NO_JIE_RANGE})`;
 
 const ANCHOR_REGEX = new RegExp(
-  `(${DAY_GROUP_SOURCE})(?:[\\s:：]*(${COMPOUND_WEEK_SOURCE}))?(?:[\\s:：]*)(${PERIOD_GROUP_SOURCE})`,
+  `(${DAY_GROUP_SOURCE})(?:[\\s:：/]*(${COMPOUND_WEEK_SOURCE}))?(?:[\\s:：/]*)(${PERIOD_GROUP_SOURCE})`,
   'g',
 );
+
+const PLACE_KEYWORD_REGEX =
+  /(?:校区|教学|主楼|中[一二三123]|东[一二三123]|西[一二三123]|教[一二三123]|楼|馆|室|场|厅|中心|基地|实验|实训|机房|车间|厂|园|港|工程坊|操场|多媒体|在线|线上|线下|校外|待定|学院|医院|附院|区|所|站|廊|台|池|房|棚|库|亭|桥|路|街|广场|体育)/;
+const CHINESE_PERSON_NAME_REGEX = /^[\u4e00-\u9fff·]{2,4}$/;
 
 // 弱引用缓存：针对不可变 weeks 数组实现 O(1) 位掩码复用，零内存泄漏
 const weeksMaskCache = new WeakMap<readonly number[], number>();
@@ -540,7 +544,48 @@ function stripOuterParens(raw: string): string {
   return s;
 }
 
-function cleanLocationText(raw: string): string {
+function matchesTeacherNameTokens(seg: string, teacherName?: string): boolean {
+  if (!teacherName || !teacherName.trim()) return false;
+  const segTokens = seg
+    .trim()
+    .split(/[,，、\s]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (segTokens.length === 0) return false;
+
+  const teacherTokens = new Set(
+    teacherName
+      .split(/[,，、/\s]+/)
+      .map((t) => t.trim())
+      .filter(Boolean),
+  );
+  return teacherTokens.size > 0 && segTokens.every((t) => teacherTokens.has(t));
+}
+
+function isLikelyTeacherSegment(
+  seg: string,
+  teacherName?: string,
+  allowHeuristic = true,
+): boolean {
+  const trimmed = seg.trim();
+  if (!trimmed) return false;
+  if (matchesTeacherNameTokens(trimmed, teacherName)) return true;
+  if (!allowHeuristic) return false;
+
+  const segTokens = trimmed
+    .split(/[,，、\s]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (segTokens.length === 0) return false;
+
+  if (/\d/.test(trimmed) || PLACE_KEYWORD_REGEX.test(trimmed)) {
+    return false;
+  }
+
+  return segTokens.length <= 6 && segTokens.every((t) => CHINESE_PERSON_NAME_REGEX.test(t));
+}
+
+function cleanLocationText(raw: string, teacherName?: string): string {
   if (!raw) return '';
   let s = raw
     .trim()
@@ -548,7 +593,31 @@ function cleanLocationText(raw: string): string {
     .trim();
   s = stripOuterParens(s);
   s = s.replace(/^[\s,，;；:：/|、]+|[\s,，;；:：/|、]+$/g, '').trim();
-  s = s.replace(/\s{2,}/g, ' ');
+
+  // 兼容西交实践/工程训练等斜杠分隔串（如 "/许鹏国,崔琦/测量室"），自动剥离其中的教师名段，保留干净地点
+  // 注意：最后一段仅在显式命中 teacherName 时才剥离，避免把 "热加工"/"钳工" 等短工坊名误判为人名
+  if (s.includes('/')) {
+    const parts = s
+      .split('/')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length >= 2) {
+      const nonTeacherParts = parts.filter(
+        (p, idx) => !isLikelyTeacherSegment(p, teacherName, idx < parts.length - 1),
+      );
+      if (nonTeacherParts.length < parts.length) {
+        s = (nonTeacherParts.length > 0 ? nonTeacherParts : [parts[parts.length - 1]]).join(' ');
+      }
+    } else if (parts.length === 1) {
+      s = parts[0];
+    }
+  }
+
+  if (matchesTeacherNameTokens(s, teacherName)) {
+    return '';
+  }
+
+  s = s.replace(/\s{2,}/g, ' ').trim();
   return s;
 }
 
@@ -594,7 +663,10 @@ function peelTrailingWeek(text: string): { rest: string; weekPart: string } {
   return { rest: trimmed, weekPart: '' };
 }
 
-function extractWeeksAndLocation(raw: string): { weekPart: string; location: string } {
+function extractWeeksAndLocation(
+  raw: string,
+  teacherName?: string,
+): { weekPart: string; location: string } {
   const trimmed = stripOuterParens(raw).trim();
   if (!trimmed) return { weekPart: '', location: '' };
 
@@ -615,7 +687,10 @@ function extractWeeksAndLocation(raw: string): { weekPart: string; location: str
     const before = trimmed.slice(0, idx).trim();
     const after = trimmed.slice(idx + match[0].length).trim();
     const combinedLoc = cleanLocationText(
-      [cleanLocationText(before), cleanLocationText(after)].filter(Boolean).join(' '),
+      [cleanLocationText(before, teacherName), cleanLocationText(after, teacherName)]
+        .filter(Boolean)
+        .join(' '),
+      teacherName,
     );
     return { weekPart, location: combinedLoc };
   }
@@ -624,7 +699,7 @@ function extractWeeksAndLocation(raw: string): { weekPart: string; location: str
     return { weekPart: trimmed, location: '' };
   }
 
-  return { weekPart: '', location: cleanLocationText(trimmed) };
+  return { weekPart: '', location: cleanLocationText(trimmed, teacherName) };
 }
 
 interface ParsedAnchor {
@@ -675,7 +750,10 @@ function splitHardChunks(normalized: string): string[] {
  * - 共享简写：1-16周 星期一、星期三 1-2节 中2-1200 / 同串内后续缺省周次继承
  * - 括号保护：保留 "中2-1200(多媒体)" 完整括号，同时剥离外层包裹 "(中2-1200)"
  */
-export function parseTeachingPlaceString(raw: string | undefined | null): TeachingSession[] {
+export function parseTeachingPlaceString(
+  raw: string | undefined | null,
+  teacherName?: string,
+): TeachingSession[] {
   if (!raw || !raw.trim()) return [];
 
   const bounded = raw.length > MAX_SCHEDULE_INPUT_LEN ? raw.slice(0, MAX_SCHEDULE_INPUT_LEN) : raw;
@@ -691,7 +769,7 @@ export function parseTeachingPlaceString(raw: string | undefined | null): Teachi
     // 预分析首段前缀与末段后缀，判断整段是否采用 "地点前置 (地点 [周次] 星期 节次)" 语序
     const rawPrefix0 = chunk.slice(0, anchors[0].start).trim();
     const rawSuffixLast = chunk.slice(anchors[anchors.length - 1].end).trim();
-    const parsedPrefix0 = extractWeeksAndLocation(rawPrefix0);
+    const parsedPrefix0 = extractWeeksAndLocation(rawPrefix0, teacherName);
     const isPrefixLocationStyle = Boolean(parsedPrefix0.location) && !rawSuffixLast;
 
     // 为每个锚点准备专属的 prefixText 与 suffixText
@@ -705,28 +783,30 @@ export function parseTeachingPlaceString(raw: string | undefined | null): Teachi
       const trimmedBetween = between.trim();
       if (!trimmedBetween) continue;
 
-      // 情况 1：锚点 i 后紧跟逗号/斜杠分隔符（说明锚点 i 无后缀文本，整段归属下一个锚点 i+1 的前缀）
-      if (/^[,，/]/.test(trimmedBetween)) {
-        prefixTexts[i + 1] = trimmedBetween.replace(/^[,，/]+/, '').trim();
+      // 情况 1：锚点 i 后紧跟逗号分隔符，或斜杠后仅剩纯周次（说明锚点 i 无后缀文本，整段归属锚点 i+1 的前缀）
+      if (/^[,，]/.test(trimmedBetween)) {
+        prefixTexts[i + 1] = trimmedBetween.replace(/^[,，]+/, '').trim();
         continue;
       }
-
-      // 情况 2：锚点 i+1 之前以逗号/斜杠结尾（说明整段归属锚点 i 的后缀）
-      if (/[,，/]$/.test(trimmedBetween)) {
-        suffixTexts[i] = trimmedBetween.replace(/[,，/]+$/, '').trim();
-        continue;
+      if (/^\/+/.test(trimmedBetween)) {
+        const afterSlash = trimmedBetween.replace(/^\/+/, '').replace(/\/+$/, '').trim();
+        const parsedSlash = extractWeeksAndLocation(afterSlash, teacherName);
+        if (parsedSlash.weekPart && !parsedSlash.location) {
+          prefixTexts[i + 1] = afterSlash;
+          continue;
+        }
       }
 
       // 检查当前锚点 i 是否已拥有周次（前缀或内联），以及下一个锚点 i+1 是否已有内联或后缀周次
       const curHasWeek =
         Boolean(anchors[i].inlineWeek) ||
-        Boolean(extractWeeksAndLocation(prefixTexts[i]).weekPart);
+        Boolean(extractWeeksAndLocation(prefixTexts[i], teacherName).weekPart);
       const nextSuffixLooksWeek =
         i + 1 === anchors.length - 1 &&
-        Boolean(extractWeeksAndLocation(rawSuffixLast).weekPart);
+        Boolean(extractWeeksAndLocation(rawSuffixLast, teacherName).weekPart);
       const nextHasInlineWeek = Boolean(anchors[i + 1].inlineWeek) || nextSuffixLooksWeek;
 
-      // 尝试剥离末尾属于锚点 i+1 的周次前缀（例如 "中2-1200 1-16周" 或 "中2-1200,1-5周,7-9周"）
+      // 尝试剥离末尾属于锚点 i+1 的周次前缀（例如 "中2-1200 1-16周" 或 "/许鹏国,崔琦/测量室,5-8周/"）
       const { rest, weekPart } = peelTrailingWeek(trimmedBetween);
       const canAssignTrailingWeekToNext =
         Boolean(weekPart) &&
@@ -736,20 +816,23 @@ export function parseTeachingPlaceString(raw: string | undefined | null): Teachi
         if (isPrefixLocationStyle) {
           prefixTexts[i + 1] = trimmedBetween;
         } else if (/[,，/]\s*$/.test(rest)) {
-          // 例如 "兴庆校区,中2-1200, 1-16周" -> 逗号前的整段归属锚点 i
+          // 例如 "兴庆校区,中2-1200, 1-16周" 或 "/许鹏国,崔琦/测量室,5-8周/" -> 分隔符前的整段归属锚点 i
           suffixTexts[i] = rest.replace(/[,，/]+\s*$/, '').trim();
           prefixTexts[i + 1] = weekPart;
         } else {
-          // 例如 "中2-1200, 兴庆校区 主楼B202 1-16周" -> 最后一个逗号前归属锚点 i，之后连同周次归属锚点 i+1
-          const lastSep = Math.max(rest.lastIndexOf(','), rest.lastIndexOf('，'));
-          if (lastSep > 0) {
-            suffixTexts[i] = rest.slice(0, lastSep).trim();
-            prefixTexts[i + 1] = `${rest.slice(lastSep + 1).trim()} ${weekPart}`.trim();
+          // 例如 "中2-1200, 兴庆校区 主楼B202 1-16周" -> 仅当最后一个逗号位于最后一个斜杠之后才切分，避免切进 "/许鹏国,崔琦/测量室"
+          const lastComma = Math.max(rest.lastIndexOf(','), rest.lastIndexOf('，'));
+          const lastSlash = rest.lastIndexOf('/');
+          if (lastComma > 0 && lastComma > lastSlash) {
+            suffixTexts[i] = rest.slice(0, lastComma).trim();
+            prefixTexts[i + 1] = `${rest.slice(lastComma + 1).trim()} ${weekPart}`.trim();
           } else {
             suffixTexts[i] = rest.trim();
             prefixTexts[i + 1] = weekPart;
           }
         }
+      } else if (/[,，/]$/.test(trimmedBetween)) {
+        suffixTexts[i] = trimmedBetween.replace(/[,，/]+$/, '').trim();
       } else if (isPrefixLocationStyle) {
         prefixTexts[i + 1] = trimmedBetween;
       } else {
@@ -759,7 +842,7 @@ export function parseTeachingPlaceString(raw: string | undefined | null): Teachi
 
     for (let i = 0; i < anchors.length; i++) {
       const anchor = anchors[i];
-      const pref = extractWeeksAndLocation(prefixTexts[i]);
+      const pref = extractWeeksAndLocation(prefixTexts[i], teacherName);
 
       // 处理紧跟节次后的独立单双周标注（如 "1-15周 星期一 1-2节(单) 中2-1200"）
       let rawSuff = suffixTexts[i];
@@ -770,7 +853,7 @@ export function parseTeachingPlaceString(raw: string | undefined | null): Teachi
         rawSuff = rawSuff.slice(leadingParity[0].length).trim();
       }
 
-      const suff = extractWeeksAndLocation(rawSuff);
+      const suff = extractWeeksAndLocation(rawSuff, teacherName);
 
       let weekPart = anchor.inlineWeek || pref.weekPart || suff.weekPart;
       if (weekPart && trailingParityHint && !/[单双]/.test(weekPart)) {
@@ -791,6 +874,7 @@ export function parseTeachingPlaceString(raw: string | undefined | null): Teachi
 
       const location = cleanLocationText(
         [pref.location, suff.location].filter(Boolean).join(' '),
+        teacherName,
       );
       const weekText = formatWeeks(weeks);
 
@@ -934,6 +1018,7 @@ export interface RawScheduleInput {
   teachingPlace?: string;
   timeText?: string;
   locationText?: string;
+  teacherName?: string;
 }
 
 export interface ExtractedScheduleResult {
@@ -951,18 +1036,21 @@ export function extractCourseSchedule(input: RawScheduleInput): ExtractedSchedul
   const rawPlace = (input.teachingPlace || '').trim();
   const rawTimeText = (input.timeText || '').trim();
   const rawLocText = (input.locationText || '').trim();
+  const teacherName = (input.teacherName || '').trim() || undefined;
 
   const structuredSessions = parseTeachingTimeList(input.teachingTimeList);
-  const parsedFromPlace = rawPlace ? parseTeachingPlaceString(rawPlace) : [];
+  const parsedFromPlace = rawPlace ? parseTeachingPlaceString(rawPlace, teacherName) : [];
   const parsedFromTime =
-    rawTimeText && rawTimeText !== rawPlace ? parseTeachingPlaceString(rawTimeText) : [];
+    rawTimeText && rawTimeText !== rawPlace
+      ? parseTeachingPlaceString(rawTimeText, teacherName)
+      : [];
 
   const pureLocationText =
-    rawLocText && parseTeachingPlaceString(rawLocText).length === 0
-      ? cleanLocationText(rawLocText)
+    rawLocText && parseTeachingPlaceString(rawLocText, teacherName).length === 0
+      ? cleanLocationText(rawLocText, teacherName)
       : '';
   const purePlaceLocation =
-    rawPlace && parsedFromPlace.length === 0 ? cleanLocationText(rawPlace) : '';
+    rawPlace && parsedFromPlace.length === 0 ? cleanLocationText(rawPlace, teacherName) : '';
   const pureLocationFallback = pureLocationText || purePlaceLocation;
 
   let sessions: TeachingSession[] = [];

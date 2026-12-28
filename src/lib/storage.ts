@@ -9,7 +9,8 @@ import type {
   TeachingSession,
   TrainingPlanEntry,
 } from '@shared/types';
-import { extractBatchTermCodes } from '@shared/termCode';
+import { extractBatchTermCodes, extractTermCodeFromCourses } from '@shared/termCode';
+import { applyProgramPlanToCourses, resolveSelectionTermCode } from '@shared/programPlan';
 import { createDemoSnapshot, deriveTrainingPlanFromCatalog } from '@shared/demoData';
 import {
   sanitizeCourseClass,
@@ -356,12 +357,12 @@ export function sanitizeWorkspaceData(raw: unknown): PersistedWorkspace {
     rawSource === 'xkfw' || rawSource === 'demo' || rawSource === 'snapshot'
       ? rawSource
       : 'snapshot';
-  const catalog: CatalogSnapshot = {
+  let catalog: CatalogSnapshot = {
     ...validatedCatalog,
     source: preservedSource,
   };
 
-  const crossSelectCourses: CourseClass[] = [];
+  let crossSelectCourses: CourseClass[] = [];
   if (Array.isArray(obj.crossSelectCourses)) {
     const seenCrossIds = new Set<string>();
     const bounded = obj.crossSelectCourses.slice(0, MAX_CROSS_SELECT_COURSES);
@@ -370,6 +371,70 @@ export function sanitizeWorkspaceData(raw: unknown): PersistedWorkspace {
       if (!clean || seenCrossIds.has(clean.teachingClassId)) continue;
       seenCrossIds.add(clean.teachingClassId);
       crossSelectCourses.push(clean);
+    }
+  }
+
+  // 自动修复旧版本缓存中被误以「当前在读学期」而非「选课目标学期」标注的 planScope（如本轮主修课被误标跨学期）
+  const hasBadTjkcScope = (list: CourseClass[]) =>
+    list.some(
+      (c) =>
+        c.classType === 'TJKC' &&
+        (c.planScope === 'advance' || c.planScope === 'retake' || c.planScope === 'cross_term'),
+    );
+
+  if (catalog.programPlan && catalog.programPlan.courses.length > 0) {
+    const resolvedTerm = resolveSelectionTermCode({
+      explicitTermCode: catalog.termCode,
+      batchName: catalog.batchName || catalog.termLabel,
+      batchCode: catalog.batchCode,
+      courses: catalog.courses,
+      programPlan: catalog.programPlan,
+    });
+    const needsScopeRepair =
+      hasBadTjkcScope(catalog.courses) ||
+      hasBadTjkcScope(crossSelectCourses) ||
+      (!catalog.termCode && Boolean(resolvedTerm));
+    if (needsScopeRepair) {
+      const repairedCatalog = applyProgramPlanToCourses(
+        catalog.courses,
+        catalog.programPlan,
+        resolvedTerm || undefined,
+        { promoteCurrentTermToTjkc: Boolean(catalog.batchCode?.startsWith('JWXT-')) },
+      );
+      const repairedCross =
+        crossSelectCourses.length > 0
+          ? applyProgramPlanToCourses(
+              crossSelectCourses,
+              catalog.programPlan,
+              resolvedTerm || undefined,
+            ).courses
+          : crossSelectCourses;
+      catalog = {
+        ...catalog,
+        ...(resolvedTerm ? { termCode: resolvedTerm } : {}),
+        courses: repairedCatalog.courses,
+      };
+      crossSelectCourses = repairedCross;
+    }
+  } else {
+    if (hasBadTjkcScope(catalog.courses)) {
+      catalog = {
+        ...catalog,
+        courses: catalog.courses.map((c) =>
+          c.classType === 'TJKC' &&
+          (c.planScope === 'advance' || c.planScope === 'retake' || c.planScope === 'cross_term')
+            ? { ...c, planScope: 'current_term' }
+            : c,
+        ),
+      };
+    }
+    if (hasBadTjkcScope(crossSelectCourses)) {
+      crossSelectCourses = crossSelectCourses.map((c) =>
+        c.classType === 'TJKC' &&
+        (c.planScope === 'advance' || c.planScope === 'retake' || c.planScope === 'cross_term')
+          ? { ...c, planScope: 'current_term' }
+          : c,
+      );
     }
   }
 
@@ -584,10 +649,21 @@ export function createDefaultWorkspace(catalogInput?: CatalogSnapshot): Persiste
   };
 }
 
-function resolveCatalogTermCodes(catalog: Pick<CatalogSnapshot, 'termLabel' | 'batchName' | 'batchCode'>): string[] {
+function resolveCatalogTermCodes(
+  catalog: Pick<CatalogSnapshot, 'termCode' | 'termLabel' | 'batchName' | 'batchCode' | 'courses'>,
+): string[] {
   const primary = extractBatchTermCodes(catalog.termLabel, catalog.batchCode ?? '');
   if (primary.length > 0) return primary;
-  return catalog.batchName ? extractBatchTermCodes(catalog.batchName, '') : [];
+  if (catalog.batchName) {
+    const fromBatchName = extractBatchTermCodes(catalog.batchName, '');
+    if (fromBatchName.length > 0) return fromBatchName;
+  }
+  if (catalog.termCode) {
+    const fromTermCode = extractBatchTermCodes('', catalog.termCode);
+    if (fromTermCode.length > 0) return fromTermCode;
+  }
+  const fromCourses = extractTermCodeFromCourses(catalog.courses);
+  return fromCourses ? [fromCourses] : [];
 }
 
 /** 已明确切换学期或账户时才重新建立方案；同学期的不同选课轮次仍保留方案。 */
@@ -682,6 +758,9 @@ export function applyCatalogSync(ws: PersistedWorkspace, catalog: CatalogSnapsho
     ...ws,
     catalog: {
       ...catalog,
+      ...(catalog.termCode || previous.termCode
+        ? { termCode: catalog.termCode || previous.termCode }
+        : {}),
       courses,
       selectedIds,
       studentCode: catalog.studentCode || previous.studentCode,

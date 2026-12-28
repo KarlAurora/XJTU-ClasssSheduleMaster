@@ -16,7 +16,12 @@ import type {
 import { XJTU_BELL_SCHEDULE } from './types.js';
 import { buildNormalizedCourseKey, classifyCourseNature } from './courseClassification.js';
 import { hasTimeConflict } from './conflictEngine.js';
-import { formatLocationsSummary, formatSessionsSummary, formatWeeks } from './scheduleParser.js';
+import {
+  extractCourseSchedule,
+  formatLocationsSummary,
+  formatSessionsSummary,
+  formatWeeks,
+} from './scheduleParser.js';
 
 const VALID_POOL_TYPES = new Set<CoursePoolType>([
   'TJKC',
@@ -388,9 +393,29 @@ export function sanitizeCourseClass(raw: unknown): CourseClass | null {
 
   const campus = asSafeStr(obj.campus, 16) || '1';
   const campusName = asSafeStr(obj.campusName, 40) || campus;
+  const teacherName = asSafeStr(obj.teacherName, 80);
   const rawSchedule = asSafeStr(obj.rawSchedule, 400) || undefined;
-  const teachingPlace = asSafeStr(obj.teachingPlace, 200) || formatLocationsSummary(sessions);
-  const classTime = asSafeStr(obj.classTime, 240) || formatSessionsSummary(sessions);
+  const rawTeachingPlace = asSafeStr(obj.teachingPlace, 200);
+  const rawClassTime = asSafeStr(obj.classTime, 240);
+
+  // 对历史缓存中未能解析的斜杠分隔时间串（如 "1-4周/星期三/第5节-第8节/教师/测量室"）自动触发二次解析修复
+  let resolvedSessions = sessions;
+  let teachingPlace = rawTeachingPlace || formatLocationsSummary(sessions);
+  let classTime = rawClassTime || formatSessionsSummary(sessions);
+  if (resolvedSessions.length === 0 && (rawSchedule || rawClassTime || rawTeachingPlace)) {
+    const reparsed = extractCourseSchedule({
+      teachingPlace: rawSchedule || rawTeachingPlace,
+      timeText: rawClassTime,
+      locationText: rawTeachingPlace,
+      teacherName,
+    });
+    if (reparsed.sessions.length > 0) {
+      resolvedSessions = reparsed.sessions;
+      teachingPlace = reparsed.teachingPlace;
+      classTime = reparsed.classTime;
+    }
+  }
+
   const rawPlanScope = asSafeStr(obj.planScope, 24) as PlanScopeType;
   const planScope = VALID_PLAN_SCOPES.has(rawPlanScope) ? rawPlanScope : undefined;
   const plannedSemester = asSafeOptNumber(obj.plannedSemester, 1, 12);
@@ -400,7 +425,7 @@ export function sanitizeCourseClass(raw: unknown): CourseClass | null {
     courseNumber,
     courseKey,
     courseName,
-    teacherName: asSafeStr(obj.teacherName, 80),
+    teacherName,
     credit: asSafeOptNumber(obj.credit, 0, 30) ?? 0,
     hours: asSafeOptNumber(obj.hours, 0, 500),
     classType,
@@ -419,7 +444,7 @@ export function sanitizeCourseClass(raw: unknown): CourseClass | null {
     teachingPlace,
     classTime,
     rawSchedule,
-    sessions,
+    sessions: resolvedSessions,
     capacity: asSafeOptNumber(obj.capacity, 0, 10000),
     selectedCount: asSafeOptNumber(obj.selectedCount, 0, 10000),
     firstVolunteerCount: asSafeOptNumber(obj.firstVolunteerCount, 0, 50000),
@@ -533,12 +558,15 @@ export function validateCatalogSnapshot(raw: unknown): CatalogSnapshot {
     : [];
 
   const programPlan = sanitizeProgramPlan(obj.programPlan);
+  const rawTermCode = asSafeStr(obj.termCode, 32);
+  const termCode = /^\d{4}-\d{4}-[1234]$/.test(rawTermCode) ? rawTermCode : undefined;
 
   return {
     version: typeof obj.version === 'number' && Number.isFinite(obj.version) ? obj.version : 1,
     exportedAt: asSafeStr(obj.exportedAt, 40) || new Date().toISOString(),
     source: 'snapshot',
     termLabel: asSafeStr(obj.termLabel, 100) || '导入快照',
+    ...(termCode ? { termCode } : {}),
     batchCode: asSafeStr(obj.batchCode, 64) || undefined,
     batchName: asSafeStr(obj.batchName, 120) || undefined,
     studentCode: asSafeStr(obj.studentCode, 32) || undefined,

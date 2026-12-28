@@ -45,6 +45,7 @@ interface SchoolCourseSearchModalProps {
   allowDemoImport: boolean;
   batchName: string;
   batchCode: string;
+  defaultTermCode?: string;
   selectedClasses: CourseClass[];
   existingCourseIds: Set<string>;
   inPlanCourseNumbers: Set<string>;
@@ -77,6 +78,7 @@ export function SchoolCourseSearchModal({
   allowDemoImport,
   batchName,
   batchCode,
+  defaultTermCode,
   selectedClasses,
   existingCourseIds,
   inPlanCourseNumbers,
@@ -163,7 +165,12 @@ export function SchoolCourseSearchModal({
           const meta = await xkfwApi.jwxtMeta();
           if (cancelled) return;
           setTerms(meta.terms.length > 0 ? meta.terms : DEMO_TERMS);
-          setTermCode(inferTermCodeFromBatch(batchName, batchCode, meta.terms, meta.currentTerm));
+          const preferredTerm =
+            defaultTermCode &&
+            (meta.terms.length === 0 || meta.terms.some((t) => t.code === defaultTermCode))
+              ? defaultTermCode
+              : inferTermCodeFromBatch(batchName, batchCode, meta.terms, meta.currentTerm);
+          setTermCode(preferredTerm || meta.terms[0]?.code || '2025-2026-2');
           setDepartments(meta.departments);
           setCampuses(meta.campuses.length > 0 ? meta.campuses : DEMO_CAMPUSES);
           if (meta.electiveCategories.length > 0) {
@@ -196,7 +203,7 @@ export function SchoolCourseSearchModal({
     return () => {
       cancelled = true;
     };
-  }, [open, slotFilter, demoCatalog, batchName, batchCode]);
+  }, [open, slotFilter, demoCatalog, batchName, batchCode, defaultTermCode]);
 
   if (!open) return null;
 

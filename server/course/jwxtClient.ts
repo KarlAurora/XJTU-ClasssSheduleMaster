@@ -29,6 +29,7 @@ import {
   inferPlanCourseNature,
   parseGradeYear,
   resolvePlanCourseTiming,
+  resolveSelectionTermCode,
 } from '../../shared/programPlan.js';
 import {
   backfillSessionLocations,
@@ -216,6 +217,7 @@ export function normalizeJwxtSchoolCourseRows(
       teachingPlace: rawTimePlace,
       timeText: rawTimeFallback,
       locationText: rawLocFallback,
+      teacherName: asString(raw.SKJS),
     });
 
     const classGroup = asString(raw.SKBJ);
@@ -629,9 +631,21 @@ export function mergeXkfwAndJwxtCourses(
 ): { courses: CourseClass[]; stats: UnifiedMergeStats } {
   const programPlan = options?.programPlan ?? null;
   const programPlanIndex = buildProgramPlanCourseIndex(programPlan);
-  const currentTermCode = options?.currentTermCode;
+  const selectionTermCode =
+    resolveSelectionTermCode({
+      explicitTermCode: options?.currentTermCode,
+      courses: xkfwCourses,
+      programPlan,
+    }) || options?.currentTermCode;
   const studentGrade = programPlan?.grade || options?.studentProfile?.grade;
   const isStandaloneJwxt = xkfwCourses.length === 0;
+
+  const xkfwTjkcCourseNos = new Set<string>();
+  for (const xc of xkfwCourses) {
+    if (xc.classType === 'TJKC' && xc.courseNumber) {
+      xkfwTjkcCourseNos.add(normalizeCourseNumber(xc.courseNumber));
+    }
+  }
 
   const unscheduledById = new Map<string, UnscheduledCourseHint>();
   const unscheduledByNo = new Map<string, UnscheduledCourseHint>();
@@ -742,13 +756,24 @@ export function mergeXkfwAndJwxtCourses(
     }
 
     // 用完整个人专业培养方案补强已有 TJKC / FANKC 课程的跨学年/模块/性质元数据
+    // 注意：本选课轮次的主修推荐 (TJKC) 及同课号 FANKC 平行班始终归属「本选课学期 (current_term)」，绝不误标为跨学期
     const xkfwPlanMatch = cno ? programPlanIndex.get(cno) : undefined;
     if (xkfwPlanMatch) {
-      const scopeInfo = classifyPlanScope(xkfwPlanMatch, currentTermCode, studentGrade);
+      const scopeInfo = classifyPlanScope(xkfwPlanMatch, selectionTermCode, studentGrade);
       const planGroupName = xkfwPlanMatch.groupName || xkfwPlanMatch.groupPath || undefined;
-      if (!updated.planScope && (updated.classType === 'TJKC' || updated.classType === 'FANKC')) {
-        updated.planScope = scopeInfo.planScope;
-        didEnrich = true;
+      if (
+        updated.classType === 'TJKC' ||
+        (updated.classType === 'FANKC' && cno && xkfwTjkcCourseNos.has(cno))
+      ) {
+        if (updated.planScope !== 'current_term') {
+          updated.planScope = 'current_term';
+          didEnrich = true;
+        }
+      } else if (updated.classType === 'FANKC') {
+        if (updated.planScope !== scopeInfo.planScope) {
+          updated.planScope = scopeInfo.planScope;
+          didEnrich = true;
+        }
       }
       if (!updated.planTermLabel && scopeInfo.planTermLabel) {
         updated.planTermLabel = scopeInfo.planTermLabel;
@@ -1070,9 +1095,12 @@ export function mergeXkfwAndJwxtCourses(
           : planNature !== 'unknown'
             ? planNature
             : 'unknown';
-      const scopeInfo = planCourse
-        ? classifyPlanScope(planCourse, currentTermCode, studentGrade)
+      const isTjkcParallel =
+        inPlanRef.classType === 'TJKC' || Boolean(cno && xkfwTjkcCourseNos.has(cno));
+      const rawScopeInfo = planCourse
+        ? classifyPlanScope(planCourse, selectionTermCode, studentGrade)
         : { planScope: 'current_term' as const, planTermLabel: '', plannedSemester: undefined };
+      const effectivePlanScope = isTjkcParallel ? 'current_term' : rawScopeInfo.planScope;
       const planGroupName = planCourse?.groupName || planCourse?.groupPath || undefined;
       const refLabel =
         inPlanRef.courseTypeName && !GENERIC_XKFW_TYPE_NAMES.has(inPlanRef.courseTypeName)
@@ -1085,10 +1113,10 @@ export function mergeXkfwAndJwxtCourses(
         courseNature: resolvedNature,
         courseNatureSource: inPlanRef.courseNatureSource ?? 'xkfw',
         courseTypeName: refLabel,
-        planScope: scopeInfo.planScope,
-        planTermLabel: scopeInfo.planTermLabel || undefined,
+        planScope: effectivePlanScope,
+        planTermLabel: rawScopeInfo.planTermLabel || undefined,
         planGroupName,
-        plannedSemester: scopeInfo.plannedSemester,
+        plannedSemester: rawScopeInfo.plannedSemester,
         remark: [
           jc.classGroup ? `面向班级：${jc.classGroup}` : '',
           '本专业培养方案内同课程其他教学班（来自教务全校课表，可用于提前规划方案内跨选）',
@@ -1098,9 +1126,9 @@ export function mergeXkfwAndJwxtCourses(
       });
       jwxtAddedInPlanCount++;
       if (
-        scopeInfo.planScope === 'advance' ||
-        scopeInfo.planScope === 'retake' ||
-        scopeInfo.planScope === 'cross_term'
+        effectivePlanScope === 'advance' ||
+        effectivePlanScope === 'retake' ||
+        effectivePlanScope === 'cross_term'
       ) {
         jwxtAddedCrossYearInPlanCount++;
       }
@@ -1109,7 +1137,7 @@ export function mergeXkfwAndJwxtCourses(
 
     // 3b) 课程号命中学生完整个人专业培养方案（覆盖大一~大四全部学年）-> 识别跨学年/跨学期「方案内跨选 (FANKC)」
     if (planCourse && programPlan) {
-      const scopeInfo = classifyPlanScope(planCourse, currentTermCode, studentGrade);
+      const scopeInfo = classifyPlanScope(planCourse, selectionTermCode, studentGrade);
       const planGroupName = planCourse.groupName || planCourse.groupPath || undefined;
       const planNature = inferPlanCourseNature(planCourse);
       const jcNature = resolveCourseNature(jc);
@@ -2037,6 +2065,7 @@ export class JwxtSchoolCourseClient {
         version: 1,
         exportedAt: new Date().toISOString(),
         source: 'xkfw',
+        termCode: resolvedTerm,
         termLabel: `${termName}（教务全校课表）`,
         batchCode: `JWXT-${resolvedTerm}`,
         batchName: `${termName}（教务全校课表）`,

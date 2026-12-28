@@ -248,6 +248,85 @@ describe('scheduleParser', () => {
     expect(performance.now() - t1).toBeLessThan(30);
     expect(res).toHaveLength(1);
   });
+
+  it('parses slash-delimited XJTU practice/engineering-training schedules and strips teacher segments cleanly', () => {
+    // 1) 西交综合工程训练/实习课真实格式：周次/星期/节次/教师1,教师2/教室
+    const practiceWithTeacher = parseTeachingPlaceString(
+      '1-4周/星期三/第5节-第8节/许鹏国,崔琦/测量室',
+      '许鹏国,崔琦',
+    );
+    expect(practiceWithTeacher).toHaveLength(1);
+    expect(practiceWithTeacher[0]).toMatchObject({
+      dayOfWeek: 3,
+      startPeriod: 5,
+      endPeriod: 8,
+      weeks: [1, 2, 3, 4],
+      weekText: '1-4周',
+      location: '测量室',
+    });
+
+    // 不传 teacherName 时也能启发式剥离斜杠中的教师段，并保留末尾工坊/教室名
+    const practiceWithoutTeacher = parseTeachingPlaceString(
+      '1-4周/星期三/第5节-第8节/许鹏国,崔琦/热加工',
+    );
+    expect(practiceWithoutTeacher).toHaveLength(1);
+    expect(practiceWithoutTeacher[0]).toMatchObject({
+      dayOfWeek: 3,
+      startPeriod: 5,
+      endPeriod: 8,
+      weeks: [1, 2, 3, 4],
+      location: '热加工',
+    });
+
+    // 2) 带校区 + 教师 + 教室
+    const withCampus = parseTeachingPlaceString(
+      '1-4周/星期三/第5节-第8节/兴庆校区/许鹏国,崔琦/测量室',
+      '许鹏国,崔琦',
+    );
+    expect(withCampus).toHaveLength(1);
+    expect(withCampus[0].location).toBe('兴庆校区 测量室');
+
+    // 3) 多段斜杠排课（逗号、分号、空格分隔），教师名内含逗号不得误切
+    const multiComma = parseTeachingPlaceString(
+      '1-4周/星期三/第5节-第8节/许鹏国,崔琦/测量室,5-8周/星期五/第1节-第4节/许鹏国/机加工室',
+      '许鹏国,崔琦',
+    );
+    expect(multiComma).toHaveLength(2);
+    expect(multiComma[0]).toMatchObject({
+      dayOfWeek: 3,
+      startPeriod: 5,
+      endPeriod: 8,
+      weeks: [1, 2, 3, 4],
+      location: '测量室',
+    });
+    expect(multiComma[1]).toMatchObject({
+      dayOfWeek: 5,
+      startPeriod: 1,
+      endPeriod: 4,
+      weeks: [5, 6, 7, 8],
+      location: '机加工室',
+    });
+
+    const multiSpace = parseTeachingPlaceString(
+      '1-4周/星期三/第5节-第8节/许鹏国,崔琦/测量室 5-8周/星期五/第1节-第4节/许鹏国/机加工室',
+      '许鹏国,崔琦',
+    );
+    expect(multiSpace).toHaveLength(2);
+    expect(multiSpace[0].location).toBe('测量室');
+    expect(multiSpace[1].location).toBe('机加工室');
+
+    // 4) 无教室只有教师时地点清空；合法斜杠教室名保持原样
+    const teacherOnly = parseTeachingPlaceString(
+      '1-4周/星期三/第5节-第8节/许鹏国,崔琦/',
+      '许鹏国,崔琦',
+    );
+    expect(teacherOnly).toHaveLength(1);
+    expect(teacherOnly[0].location).toBe('');
+
+    const legitSlashRoom = parseTeachingPlaceString('1-16周 星期一 1-2节 主楼A/B-102', '张老师');
+    expect(legitSlashRoom).toHaveLength(1);
+    expect(legitSlashRoom[0].location).toBe('主楼A/B-102');
+  });
 });
 
 describe('conflictEngine', () => {

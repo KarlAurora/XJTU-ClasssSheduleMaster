@@ -3,6 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CoursePoolType, SchoolCourseSearchParams } from '../shared/types.js';
+import {
+  inferTargetTermCodeFromTjkc,
+  resolveSelectionTermCode,
+} from '../shared/programPlan.js';
+import {
+  extractBatchTermCodes,
+  extractTermCodeFromCourses,
+} from '../shared/termCode.js';
 import { XjtuCasSession, type LoginTarget } from './auth/casClient.js';
 import {
   inferTermCodeFromBatch,
@@ -338,14 +346,49 @@ export function createApp(options: CreateAppOptions = {}) {
         if (sso.ready) {
           try {
             const meta = await jwxt.getMetadata();
-            jwxtTermCode =
-              requestedTermCode ||
-              inferTermCodeFromBatch(
+            const studentProfile = xkfw.getStudentProfile();
+            const directTermCandidates = extractBatchTermCodes(
+              snapshot.batchName || snapshot.termLabel,
+              snapshot.batchCode || '',
+            );
+            const courseTermCandidate = extractTermCodeFromCourses(snapshot.courses);
+            if (courseTermCandidate && !directTermCandidates.includes(courseTermCandidate)) {
+              directTermCandidates.push(courseTermCandidate);
+            }
+
+            let prefetchedPlanOutcome:
+              | { ok: true; res: Awaited<ReturnType<typeof jwxt.fetchTrainingPlan>> }
+              | { ok: false; err: unknown }
+              | null = null;
+
+            if (requestedTermCode) {
+              jwxtTermCode = requestedTermCode;
+            } else if (directTermCandidates.length > 0) {
+              jwxtTermCode = inferTermCodeFromBatch(
                 snapshot.batchName || snapshot.termLabel,
                 snapshot.batchCode || '',
                 meta.terms,
-                meta.currentTerm,
+                '',
+                snapshot.courses,
               );
+            } else {
+              // 轮次名、批次号与教学班号均不含学年学期时，优先读取培养方案并按本轮 TJKC 众数反推选课对应学期，避免误落回当前在读学期
+              prefetchedPlanOutcome = await jwxt
+                .fetchTrainingPlan({ studentProfile })
+                .then((res) => ({ ok: true as const, res }))
+                .catch((err) => ({ ok: false as const, err }));
+              const prefetchedPlan = prefetchedPlanOutcome.ok
+                ? prefetchedPlanOutcome.res.plan
+                : null;
+              const tjkcTerm = inferTargetTermCodeFromTjkc(snapshot.courses, prefetchedPlan);
+              const termCodeSet = new Set(meta.terms.map((t) => t.code));
+              if (tjkcTerm) {
+                jwxtTermCode =
+                  termCodeSet.size === 0 || termCodeSet.has(tjkcTerm) ? tjkcTerm : '';
+              } else {
+                jwxtTermCode = meta.currentTerm || meta.terms[0]?.code || '';
+              }
+            }
 
             if (!jwxtTermCode) {
               jwxtWarning = '选课轮次对应的教务学期尚不可用，已保留选课系统数据';
@@ -357,7 +400,6 @@ export function createApp(options: CreateAppOptions = {}) {
                 .map((code) => mapCampusToJwxtCode(code, campusNameByCode.get(code) || ''))
                 .filter(Boolean);
 
-              const studentProfile = xkfw.getStudentProfile();
               const hasUnscheduledPreselected = snapshot.courses.some(
                 (c) => c.isPreselected && c.sessions.length === 0,
               );
@@ -369,10 +411,12 @@ export function createApp(options: CreateAppOptions = {}) {
                   campusCodes: jwxtCampuses,
                   departmentCodes: jwxtDepartments,
                 }),
-                jwxt
-                  .fetchTrainingPlan({ studentProfile })
-                  .then((res) => ({ ok: true as const, res }))
-                  .catch((err) => ({ ok: false as const, err })),
+                prefetchedPlanOutcome
+                  ? Promise.resolve(prefetchedPlanOutcome)
+                  : jwxt
+                      .fetchTrainingPlan({ studentProfile })
+                      .then((res) => ({ ok: true as const, res }))
+                      .catch((err) => ({ ok: false as const, err })),
                 hasUnscheduledPreselected
                   ? jwxt.fetchUnscheduledSelectedCourses(jwxtTermCode)
                   : Promise.resolve([]),
@@ -390,13 +434,28 @@ export function createApp(options: CreateAppOptions = {}) {
                 );
               }
 
+              const resolvedSelectionTerm =
+                requestedTermCode ||
+                resolveSelectionTermCode({
+                  explicitTermCode: jwxtTermCode || snapshot.termCode,
+                  batchName: snapshot.batchName || snapshot.termLabel,
+                  batchCode: snapshot.batchCode,
+                  courses: snapshot.courses,
+                  programPlan,
+                }) ||
+                jwxtTermCode ||
+                snapshot.termCode;
+
               const merged = mergeXkfwAndJwxtCourses(snapshot.courses, jwxtCourses, {
                 studentProfile,
                 programPlan,
-                currentTermCode: jwxtTermCode,
+                currentTermCode: resolvedSelectionTerm,
                 unscheduledHints,
               });
               snapshot.courses = merged.courses;
+              if (resolvedSelectionTerm) {
+                snapshot.termCode = resolvedSelectionTerm;
+              }
               if (programPlan) {
                 snapshot.programPlan = programPlan;
               }

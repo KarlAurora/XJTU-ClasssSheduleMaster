@@ -8,6 +8,7 @@ import type {
   ProgramPlanCourse,
 } from './types.js';
 import { classifyCourseNature, resolveCourseNature } from './courseClassification.js';
+import { extractBatchTermCodes, extractTermCodeFromCourses } from './termCode.js';
 
 export interface ParsedTermInfo {
   startYear: number;
@@ -397,6 +398,77 @@ export function formatPlanScopeCourseTypeName(
   return `方案内跨选 · ${scopeLabel}`;
 }
 
+/**
+ * 通过选课系统返回的本轮「主修推荐 (TJKC)」课程在完整培养方案中的建议修读学期众数，
+ * 反推本轮选课对应的目标学期（当轮次名称和教学班号均不含年份时的可靠兜底，避免误用教务当前学期）。
+ */
+export function inferTargetTermCodeFromTjkc(
+  courses: ReadonlyArray<Pick<CourseClass, 'classType' | 'courseNumber'>>,
+  programPlan?: MajorProgramPlan | null,
+): string {
+  if (!programPlan?.courses?.length || courses.length === 0) return '';
+  const planIndex = buildProgramPlanCourseIndex(programPlan);
+  if (planIndex.size === 0) return '';
+
+  const counts = new Map<string, number>();
+  const seenCourseNos = new Set<string>();
+  let matchedTotal = 0;
+
+  for (const c of courses) {
+    if (c.classType !== 'TJKC') continue;
+    const cno = (c.courseNumber || '').trim().toUpperCase();
+    if (!cno || seenCourseNos.has(cno)) continue;
+    seenCourseNos.add(cno);
+
+    const pc = planIndex.get(cno);
+    if (!pc) continue;
+    const timing = resolvePlanCourseTiming(pc, programPlan.grade);
+    if (!timing.plannedTermCode) continue;
+    matchedTotal++;
+    counts.set(timing.plannedTermCode, (counts.get(timing.plannedTermCode) ?? 0) + 1);
+  }
+
+  if (matchedTotal < 2) return '';
+  let bestTerm = '';
+  let bestCount = 0;
+  for (const [term, cnt] of counts.entries()) {
+    if (cnt > bestCount) {
+      bestTerm = term;
+      bestCount = cnt;
+    }
+  }
+  return bestCount >= 2 && bestCount * 2 >= matchedTotal ? bestTerm : '';
+}
+
+/**
+ * 统一推导「选课对应的目标学年学期」：
+ * 优先级：显式指定学期码 > 轮次名称/批次号 > 课程教学班号前缀 > TJKC 主修推荐在培养方案中的众数学期。
+ * 绝不用教务「当前在读学期」替代选课目标学期，避免本选课学期的课程被误标为「跨学期」。
+ */
+export function resolveSelectionTermCode(opts: {
+  explicitTermCode?: string;
+  batchName?: string;
+  batchCode?: string;
+  courses?: ReadonlyArray<Pick<CourseClass, 'teachingClassId' | 'dataSource' | 'classType' | 'courseNumber'>>;
+  programPlan?: MajorProgramPlan | null;
+}): string {
+  const explicit = (opts.explicitTermCode || '').trim();
+  if (parseTermCodeParts(explicit)) return parseTermCodeParts(explicit)!.termCode;
+
+  const fromBatch = extractBatchTermCodes(opts.batchName || '', opts.batchCode || '')[0];
+  if (fromBatch) return fromBatch;
+
+  const fromCourses = extractTermCodeFromCourses(opts.courses);
+  if (fromCourses) return fromCourses;
+
+  if (opts.courses && opts.programPlan) {
+    const fromTjkc = inferTargetTermCodeFromTjkc(opts.courses, opts.programPlan);
+    if (fromTjkc) return fromTjkc;
+  }
+
+  return '';
+}
+
 export interface ApplyProgramPlanResult {
   courses: CourseClass[];
   promotedCount: number;
@@ -406,20 +478,34 @@ export interface ApplyProgramPlanResult {
 
 /**
  * 将个人完整专业培养方案（覆盖大一~大四全部学年）应用到课程目录：
- * - 自动将原被归入「跨专业跨选 (FAWKC)」但实属本专业培养方案的课程晋升为「方案内跨选 (FANKC)」，
- *   精准标注 跨学年提前修 / 跨学年补修 / 跨学期 / 培养方案模块 及真实课程性质；
- * - 同步补强已有 TJKC / FANKC 课程的培养方案模块与计划修读学期信息；
+ * - 以「选课对应目标学期」为基准判定 跨学年提前修 / 跨学年补修 / 跨学期 / 本学期，绝不以当前在读学期误标本轮主修课；
+ * - TJKC（本轮主修推荐）及其同课程号 FANKC 平行班始终视为本选课学期课程 (`current_term`)；
+ * - 自动将原被归入「跨专业跨选 (FAWKC)」但实属本专业培养方案的课程晋升为「方案内跨选 (FANKC)」；
  * - 绝不改动 TYKC（体育）、XGXK（基础通识）与 MANUAL（自定义）的池归属。
  */
 export function applyProgramPlanToCourses(
   courses: CourseClass[],
   programPlan: MajorProgramPlan,
-  currentTermCode?: string,
+  targetTermCode?: string,
   options?: { promoteCurrentTermToTjkc?: boolean },
 ): ApplyProgramPlanResult {
   const planIndex = buildProgramPlanCourseIndex(programPlan);
   if (planIndex.size === 0) {
     return { courses, promotedCount: 0, crossYearCount: 0, enrichedCount: 0 };
+  }
+
+  const effectiveTermCode =
+    resolveSelectionTermCode({
+      explicitTermCode: targetTermCode,
+      courses,
+      programPlan,
+    }) || undefined;
+
+  const tjkcCourseNos = new Set<string>();
+  for (const c of courses) {
+    if (c.classType === 'TJKC' && c.courseNumber) {
+      tjkcCourseNos.add(c.courseNumber.trim().toUpperCase());
+    }
   }
 
   let promotedCount = 0;
@@ -433,11 +519,13 @@ export function applyProgramPlanToCourses(
     const planCourse = planIndex.get(cno);
     if (!planCourse) return cls;
 
-    const { planScope, planTermLabel, plannedSemester } = classifyPlanScope(
-      planCourse,
-      currentTermCode,
-      programPlan.grade,
-    );
+    const rawScopeInfo = classifyPlanScope(planCourse, effectiveTermCode, programPlan.grade);
+    const isCurrentRoundRecommended = cls.classType === 'TJKC' || tjkcCourseNos.has(cno);
+    const planScope: PlanScopeType = isCurrentRoundRecommended
+      ? 'current_term'
+      : rawScopeInfo.planScope;
+    const planTermLabel = rawScopeInfo.planTermLabel;
+    const plannedSemester = rawScopeInfo.plannedSemester;
     const planGroupName = planCourse.groupName || planCourse.groupPath || undefined;
     const planNature = inferPlanCourseNature(planCourse);
 
@@ -453,14 +541,14 @@ export function applyProgramPlanToCourses(
       };
     }
 
-    // 主修推荐 (TJKC) 保持主修归属，补强方案模块、计划学期与未知课程性质
+    // 主修推荐 (TJKC) 始终属于本选课学期，补强方案模块、计划修读标签与未知课程性质，绝不标成跨学期/跨学年
     if (cls.classType === 'TJKC') {
       const curNature = resolveCourseNature(cls);
       const upgradeNature = curNature === 'unknown' && planNature !== 'unknown';
       enrichedCount++;
       return {
         ...cls,
-        planScope: cls.planScope ?? planScope,
+        planScope: 'current_term' as const,
         planTermLabel: planTermLabel || cls.planTermLabel,
         planGroupName: planGroupName || cls.planGroupName,
         plannedSemester: plannedSemester ?? cls.plannedSemester,
@@ -518,7 +606,7 @@ export function applyProgramPlanToCourses(
       };
     }
 
-    // 已在 FANKC 中：补齐跨学年/跨学期标识、模块名与课程性质
+    // 已在 FANKC 中：按最新选课目标学期重算跨学年/跨学期标识、模块名与课程性质（覆盖旧缓存中的错误标注）
     const curNature = resolveCourseNature(cls);
     const nextNature =
       (curNature === 'unknown' || curNature === 'cross_elective') && planNature !== 'unknown'
@@ -532,7 +620,7 @@ export function applyProgramPlanToCourses(
     enrichedCount++;
     return {
       ...cls,
-      planScope: cls.planScope ?? planScope,
+      planScope,
       planTermLabel: planTermLabel || cls.planTermLabel,
       planGroupName: planGroupName || cls.planGroupName,
       plannedSemester: plannedSemester ?? cls.plannedSemester,

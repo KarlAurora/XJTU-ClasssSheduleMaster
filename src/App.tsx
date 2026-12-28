@@ -17,9 +17,11 @@ import {
   resolveCourseNature,
   type CoursePoolFilter,
 } from '@shared/courseClassification';
-import { applyProgramPlanToCourses } from '@shared/programPlan';
+import {
+  applyProgramPlanToCourses,
+  resolveSelectionTermCode,
+} from '@shared/programPlan';
 import { formatLocationsSummary, formatSessionsSummary } from '@shared/scheduleParser';
-import { extractBatchTermCodes } from '@shared/termCode';
 import { analyzePlan } from '@shared/conflictEngine';
 import { addCourseSelection } from '@shared/planSelections';
 import { selectionsForSchedule } from '@shared/scheduleSelections';
@@ -650,26 +652,30 @@ export default function App() {
       }
       const plan = res.plan;
       const ws = workspaceRef.current;
-      const termCandidates = extractBatchTermCodes(
-        ws.catalog.batchName || ws.catalog.termLabel,
-        ws.catalog.batchCode || '',
-      );
-      const currentTermCode = termCandidates[0];
+      const targetTermCode =
+        resolveSelectionTermCode({
+          explicitTermCode: ws.catalog.termCode,
+          batchName: ws.catalog.batchName || ws.catalog.termLabel,
+          batchCode: ws.catalog.batchCode,
+          courses: ws.catalog.courses,
+          programPlan: plan,
+        }) || undefined;
       const catApplied = applyProgramPlanToCourses(
         ws.catalog.courses,
         plan,
-        currentTermCode,
+        targetTermCode,
         { promoteCurrentTermToTjkc: Boolean(ws.catalog.batchCode?.startsWith('JWXT-')) },
       );
       const crossApplied = applyProgramPlanToCourses(
         ws.crossSelectCourses,
         plan,
-        currentTermCode,
+        targetTermCode,
       );
       setWorkspace((prev) => ({
         ...prev,
         catalog: {
           ...prev.catalog,
+          ...(targetTermCode ? { termCode: targetTermCode } : {}),
           courses: catApplied.courses,
           programPlan: plan,
         },
@@ -1392,6 +1398,13 @@ export default function App() {
             allowDemoImport={workspace.catalog.source === 'demo'}
             batchName={workspace.catalog.batchName || workspace.catalog.termLabel}
             batchCode={workspace.catalog.batchCode || ''}
+            defaultTermCode={resolveSelectionTermCode({
+              explicitTermCode: workspace.catalog.termCode,
+              batchName: workspace.catalog.batchName || workspace.catalog.termLabel,
+              batchCode: workspace.catalog.batchCode,
+              courses: workspace.catalog.courses,
+              programPlan: workspace.catalog.programPlan,
+            })}
             selectedClasses={activeClasses}
             existingCourseIds={existingCourseIds}
             inPlanCourseNumbers={inPlanCourseNumbers}
