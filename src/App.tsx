@@ -19,6 +19,7 @@ import { analyzePlan } from '@shared/conflictEngine';
 import { deriveTrainingPlanFromCatalog } from '@shared/demoData';
 import {
   createDefaultWorkspace,
+  applyCatalogSync,
   flushHotUserToLocalStorage,
   hasIndexedDbCatalogHint,
   loadWorkspace,
@@ -802,20 +803,7 @@ export default function App() {
 
   const handleCatalogSynced = useCallback(
     (snapshot: CatalogSnapshot, meta?: UnifiedSyncResponse) => {
-      setWorkspace((prev) => {
-        const fresh = createDefaultWorkspace(snapshot);
-        return {
-          ...fresh,
-          crossSelectCourses: prev.crossSelectCourses,
-          manualCourses: prev.manualCourses,
-          natureOverrides: prev.natureOverrides,
-          poolOverrides: prev.poolOverrides,
-          season: prev.season,
-          showWeekend: prev.showWeekend,
-          creditGoal: prev.creditGoal,
-          termStartMonday: prev.termStartMonday,
-        };
-      });
+      setWorkspace(prev => applyCatalogSync(prev, snapshot));
       setSlotFilter(null);
       setSearchKeyword('');
       if (meta?.syncWarnings?.length || meta?.jwxtWarning) {
